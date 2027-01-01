@@ -1885,6 +1885,216 @@ object AgyJsonParser {
     }
 
     /**
+     * Pure-JVM RFC 8259 parser for Roundtable 2.0 record payloads (zero `org.json` dependency so
+     * unit tests verify the exact production parser across 7-state seats, 5-state round_phase,
+     * `structured_sections`, `summary_card.dissents`, `event_seq` & legacy server compatibility).
+     */
+    fun parseRoundtableRecordFromJson(raw: String): io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableRecord {
+        val root = PureJsonReader(raw).parseRootObject()
+        val target = root.objField("roundtable") ?: root
+        return parseRoundtableRecordMap(target)
+    }
+
+    fun parseRoundtableListFromJson(raw: String): List<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableRecord> {
+        val root = PureJsonReader(raw).parseRootObject()
+        val arr = if (root.containsKey("roundtables")) root.listField("roundtables") else root.listField("items")
+        val out = ArrayList<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableRecord>(arr.size)
+        for (entry in arr) {
+            @Suppress("UNCHECKED_CAST")
+            val m = entry as? Map<String, Any?> ?: continue
+            out.add(parseRoundtableRecordMap(m))
+        }
+        return out
+    }
+
+    fun parseRoundtableInterjectResultFromJson(raw: String): io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableInterjectResult {
+        val root = PureJsonReader(raw).parseRootObject()
+        val rtMap = root.objField("roundtable") ?: root
+        val msgMap = root.objField("message")
+        return io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableInterjectResult(
+            ok = root.boolField("ok", true),
+            roundtable = parseRoundtableRecordMap(rtMap),
+            message = msgMap?.let { parseRoundtableMessageMap(it) },
+            triggeredRound = root.intField("triggered_round", 0)
+        )
+    }
+
+    fun parseRoundtableUpdateEventFromJson(raw: String): io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableUpdateEvent? {
+        val root = runCatching { PureJsonReader(raw).parseRootObject() }.getOrNull() ?: return null
+        if (root.strField("type", "") != "roundtable_updated") return null
+        val rtId = root.strField("roundtable_id", "").trim()
+        if (rtId.isEmpty()) return null
+        val seats = if (root.containsKey("seats") && root["seats"] != null) {
+            parseRoundtableSeatList(root.listField("seats"))
+        } else {
+            null
+        }
+        val latestMsg = root.objField("latest_message")?.let { parseRoundtableMessageMap(it) }
+        val summaryCard = root.objField("summary_card")?.let { parseRoundtableSummaryMap(it) }
+        return io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableUpdateEvent(
+            roundtableId = rtId,
+            eventSeq = root.longField("event_seq", 0L).coerceAtLeast(0L),
+            status = root.strField("status", "").trim(),
+            roundPhase = root.strField("round_phase", "").trim(),
+            currentRound = root.intField("current_round", 0).coerceAtLeast(0),
+            maxRounds = root.intField("max_rounds", 0).coerceAtLeast(0),
+            roundDeadlineMs = root.longField("round_deadline_ms", 0L).coerceAtLeast(0L),
+            changedSeatId = root.strField("changed_seat_id", "").trim(),
+            seats = seats,
+            latestMsgId = root.strField("latest_msg_id", "").trim(),
+            latestMessage = latestMsg,
+            summaryCard = summaryCard
+        )
+    }
+
+    private fun parseRoundtableSeatList(arr: List<Any?>): List<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableSeat> {
+        val seats = ArrayList<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableSeat>(arr.size)
+        for (entry in arr) {
+            @Suppress("UNCHECKED_CAST")
+            val s = entry as? Map<String, Any?> ?: continue
+            seats.add(
+                io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableSeat(
+                    seatId = s.strField("seat_id", ""),
+                    wtPid = s.longField("wt_pid", 0L),
+                    conversationId = s.strField("conversation_id", ""),
+                    shortCode = s.strField("short_code", ""),
+                    alias = s.strField("alias", ""),
+                    roleBadge = s.strField("role_badge", ""),
+                    colorSlot = s.strField("color_slot", "slate").ifBlank { "slate" },
+                    provider = s.strField("provider", ""),
+                    hostHandle = s.strField("host_handle", ""),
+                    state = io.qzz.ifly.agychat.RoundtableV2Logic.normalizeSeatState(s.strField("state", "pending")),
+                    errorReason = s.strField("error_reason", ""),
+                    lastReqId = s.strField("last_req_id", ""),
+                    replyCount = s.intField("reply_count", 0)
+                )
+            )
+        }
+        return seats
+    }
+
+    private fun parseRoundtableStringList(arr: List<Any?>): List<String> {
+        val out = ArrayList<String>(arr.size)
+        for (entry in arr) {
+            val s = entry?.toString()?.trim().orEmpty()
+            if (s.isNotEmpty()) out.add(s)
+        }
+        return out
+    }
+
+    private fun parseRoundtableMessageMap(m: Map<String, Any?>): io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableMessage {
+        val secObj = m.objField("structured_sections")
+        val sections = secObj?.let {
+            val parsed = io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableDebateSections(
+                agrees = parseRoundtableStringList(it.listField("agrees")),
+                disagrees = parseRoundtableStringList(it.listField("disagrees")),
+                additions = parseRoundtableStringList(it.listField("additions"))
+            )
+            if (parsed.isEmpty) null else parsed
+        }
+        return io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableMessage(
+            msgId = m.strField("msg_id", ""),
+            round = m.intField("round", 1).coerceAtLeast(1),
+            seatId = m.strField("seat_id", ""),
+            alias = m.strField("alias", ""),
+            roleBadge = m.strField("role_badge", ""),
+            colorSlot = m.strField("color_slot", "slate").ifBlank { "slate" },
+            kind = m.strField("kind", "opinion").ifBlank { "opinion" },
+            content = m.strField("content", ""),
+            reqId = m.strField("req_id", ""),
+            createdAtMs = m.longField("created_at_ms", 0L),
+            structuredSections = sections,
+            stance = m.strField("stance", "").trim()
+        )
+    }
+
+    private fun parseRoundtableSummaryMap(sc: Map<String, Any?>): io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableSummaryCard {
+        val consensus = parseRoundtableStringList(sc.listField("consensus"))
+        val decisions = parseRoundtableStringList(sc.listField("decisions_needed"))
+        val divs = mutableListOf<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableDivergence>()
+        for (entry in sc.listField("divergences")) {
+            @Suppress("UNCHECKED_CAST")
+            val d = entry as? Map<String, Any?> ?: continue
+            val posList = mutableListOf<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtablePosition>()
+            for (pEntry in d.listField("positions")) {
+                @Suppress("UNCHECKED_CAST")
+                val p = pEntry as? Map<String, Any?> ?: continue
+                posList.add(
+                    io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtablePosition(
+                        seat = p.strField("seat", ""),
+                        colorSlot = p.strField("color_slot", "slate").ifBlank { "slate" },
+                        stance = p.strField("stance", "")
+                    )
+                )
+            }
+            divs.add(
+                io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableDivergence(
+                    point = d.strField("point", ""),
+                    positions = posList
+                )
+            )
+        }
+        val dissents = mutableListOf<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableDissent>()
+        for (entry in sc.listField("dissents")) {
+            @Suppress("UNCHECKED_CAST")
+            val ds = entry as? Map<String, Any?> ?: continue
+            dissents.add(
+                io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableDissent(
+                    seat = ds.strField("seat", ""),
+                    colorSlot = ds.strField("color_slot", "slate").ifBlank { "slate" },
+                    point = ds.strField("point", ""),
+                    reason = ds.strField("reason", "")
+                )
+            )
+        }
+        return io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableSummaryCard(
+            consensus = consensus,
+            divergences = divs,
+            dissents = dissents,
+            decisionsNeeded = decisions,
+            recommendedNextAction = sc.strField("recommended_next_action", ""),
+            generatedBy = sc.strField("generated_by", "")
+        )
+    }
+
+    private fun parseRoundtableRecordMap(obj: Map<String, Any?>): io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableRecord {
+        val seats = parseRoundtableSeatList(obj.listField("seats"))
+        val messages = mutableListOf<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableMessage>()
+        for (entry in obj.listField("messages")) {
+            @Suppress("UNCHECKED_CAST")
+            val m = entry as? Map<String, Any?> ?: continue
+            messages.add(parseRoundtableMessageMap(m))
+        }
+        val summaryCard = obj.objField("summary_card")?.let { parseRoundtableSummaryMap(it) }
+        val autoAdv = obj.boolField("auto_advance", false)
+        val autoConv = if (obj.containsKey("auto_converge") && obj["auto_converge"] != null) {
+            obj.boolField("auto_converge", autoAdv)
+        } else {
+            autoAdv
+        }
+        return io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableRecord(
+            roundtableId = obj.strField("roundtable_id", ""),
+            topic = obj.strField("topic", ""),
+            mode = obj.strField("mode", "review").ifBlank { "review" },
+            status = obj.strField("status", "RUNNING").ifBlank { "RUNNING" },
+            roundPhase = obj.strField("round_phase", "").trim(),
+            currentRound = obj.intField("current_round", 1).coerceAtLeast(1),
+            maxRounds = obj.intField("max_rounds", 2).coerceAtLeast(1),
+            autoAdvance = autoAdv,
+            autoConverge = autoConv,
+            interjectCount = obj.intField("interject_count", 0).coerceAtLeast(0),
+            eventSeq = obj.longField("event_seq", 0L).coerceAtLeast(0L),
+            roundTimeoutSec = obj.intField("round_timeout_sec", 180),
+            roundDeadlineMs = obj.longField("round_deadline_ms", 0L),
+            createdAtMs = obj.longField("created_at_ms", 0L),
+            updatedAtMs = obj.longField("updated_at_ms", 0L),
+            seats = seats,
+            messages = messages,
+            summaryCard = summaryCard
+        )
+    }
+
+    /**
      * Pure-JVM RFC 8259 parser for `GET /api/agy/session-files` responses (no Android `org.json`
      * stub dependency so unit tests execute the exact production parser directly).
      */

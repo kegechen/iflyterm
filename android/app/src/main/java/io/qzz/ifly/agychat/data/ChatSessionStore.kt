@@ -2345,7 +2345,20 @@ object ChatSessionStore {
         onError?.invoke(msg)
     }
 
-    private fun handleWsSendControlFrame(session: WarmSession, rawText: String): Boolean {
+    private fun handleWsSendControlFrame(session: WarmSession, rawText: String, myEpoch: Long): Boolean {
+        if (rawText.contains("\"roundtable_updated\"")) {
+            val ev = AgyJsonParser.parseRoundtableUpdateEventFromJson(rawText)
+            if (ev != null) {
+                val targetHostId = session.hostId
+                mainHandler.post {
+                    val app = AgyChatApp.instance
+                    if (app.getActiveHostId() == targetHostId && app.currentHostEpoch() == myEpoch) {
+                        io.qzz.ifly.agychat.RoundtableV2Logic.dispatchEvent(targetHostId, ev)
+                    }
+                }
+                return true
+            }
+        }
         if (!rawText.contains("\"send_ack\"") && !rawText.contains("\"send_error\"")) return false
         val obj = runCatching { JSONObject(rawText) }.getOrNull() ?: return false
         val type = obj.optString("type", "")
@@ -2817,7 +2830,7 @@ object ChatSessionStore {
 
                     override fun onMessage(webSocket: WebSocket, text: String) {
                         if (session.wsGeneration != myGen || app.currentHostEpoch() != myEpoch) return
-                        if (handleWsSendControlFrame(session, text)) return
+                        if (handleWsSendControlFrame(session, text, myEpoch)) return
                         val snap = runCatching { AgyJsonParser.parseChatSnapshot(text) }.getOrNull() ?: return
                         mainHandler.post {
                             if (session.wsGeneration != myGen || session.ws !== webSocket) return@post

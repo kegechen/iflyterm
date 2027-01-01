@@ -3942,14 +3942,7 @@ class AgyApiClient(
                 val obj = runCatching { JSONObject(raw) }.getOrNull()
                 throw IOException(obj?.optString("error", "").orEmpty().ifBlank { "HTTP ${resp.code}" })
             }
-            val obj = JSONObject(raw)
-            val arr = obj.optJSONArray("roundtables") ?: obj.optJSONArray("items") ?: return emptyList()
-            val out = mutableListOf<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableRecord>()
-            for (i in 0 until arr.length()) {
-                val item = arr.optJSONObject(i) ?: continue
-                out.add(parseRoundtableJson(item))
-            }
-            return out
+            return AgyJsonParser.parseRoundtableListFromJson(raw)
         }
     }
 
@@ -3966,8 +3959,7 @@ class AgyApiClient(
                 val obj = runCatching { JSONObject(raw) }.getOrNull()
                 throw IOException(obj?.optString("error", "").orEmpty().ifBlank { "HTTP ${resp.code}" })
             }
-            val obj = JSONObject(raw)
-            return parseRoundtableJson(obj.optJSONObject("roundtable") ?: obj)
+            return AgyJsonParser.parseRoundtableRecordFromJson(raw)
         }
     }
 
@@ -3976,7 +3968,8 @@ class AgyApiClient(
         selectors: List<String>,
         mode: String = "review",
         maxRounds: Int = 2,
-        autoAdvance: Boolean = false,
+        autoAdvance: Boolean = true,
+        autoConverge: Boolean = true,
         roundTimeoutSec: Int = 180,
         hostTag: HostTag = hostTagProvider()
     ): io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableRecord {
@@ -3989,6 +3982,7 @@ class AgyApiClient(
             put("mode", if (mode == "brainstorm") "brainstorm" else "review")
             put("max_rounds", maxRounds.coerceIn(1, 3))
             put("auto_advance", autoAdvance)
+            put("auto_converge", autoConverge)
             put("round_timeout_sec", roundTimeoutSec.coerceIn(60, 300))
         }
         val req = newReq("$base/api/collab/roundtables", hostTag)
@@ -4000,7 +3994,7 @@ class AgyApiClient(
             if (!resp.isSuccessful || obj == null) {
                 throw IOException(obj?.optString("error", "").orEmpty().ifBlank { "HTTP ${resp.code}" })
             }
-            return parseRoundtableJson(obj.optJSONObject("roundtable") ?: obj)
+            return AgyJsonParser.parseRoundtableRecordFromJson(raw)
         }
     }
 
@@ -4019,7 +4013,7 @@ class AgyApiClient(
             if (!resp.isSuccessful || obj == null) {
                 throw IOException(obj?.optString("error", "").orEmpty().ifBlank { "HTTP ${resp.code}" })
             }
-            return parseRoundtableJson(obj.optJSONObject("roundtable") ?: obj)
+            return AgyJsonParser.parseRoundtableRecordFromJson(raw)
         }
     }
 
@@ -4030,8 +4024,8 @@ class AgyApiClient(
         val base = requireBaseUrl()
         val safeId = URLEncoder.encode(roundtableId.trim(), "UTF-8")
         val convergeClient = client.newBuilder()
-            .readTimeout(20, TimeUnit.SECONDS)
-            .callTimeout(25, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .callTimeout(30, TimeUnit.SECONDS)
             .build()
         val req = newReq("$base/api/collab/roundtables/$safeId/converge", hostTag)
             .post("{}".toRequestBody(jsonMedia))
@@ -4042,7 +4036,7 @@ class AgyApiClient(
             if (!resp.isSuccessful || obj == null) {
                 throw IOException(obj?.optString("error", "").orEmpty().ifBlank { "HTTP ${resp.code}" })
             }
-            return parseRoundtableJson(obj.optJSONObject("roundtable") ?: obj)
+            return AgyJsonParser.parseRoundtableRecordFromJson(raw)
         }
     }
 
@@ -4063,113 +4057,121 @@ class AgyApiClient(
             if (!resp.isSuccessful || obj == null) {
                 throw IOException(obj?.optString("error", "").orEmpty().ifBlank { "HTTP ${resp.code}" })
             }
-            return parseRoundtableJson(obj.optJSONObject("roundtable") ?: obj)
+            return AgyJsonParser.parseRoundtableRecordFromJson(raw)
         }
     }
 
-    private fun parseRoundtableJson(obj: JSONObject): io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableRecord {
-        val seats = mutableListOf<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableSeat>()
-        val sArr = obj.optJSONArray("seats")
-        if (sArr != null) {
-            for (i in 0 until sArr.length()) {
-                val s = sArr.optJSONObject(i) ?: continue
-                seats.add(
-                    io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableSeat(
-                        seatId = s.optString("seat_id", ""),
-                        wtPid = s.optLong("wt_pid", 0L),
-                        conversationId = s.optString("conversation_id", ""),
-                        shortCode = s.optString("short_code", ""),
-                        alias = s.optString("alias", ""),
-                        roleBadge = s.optString("role_badge", ""),
-                        colorSlot = s.optString("color_slot", "slate"),
-                        provider = s.optString("provider", ""),
-                        hostHandle = s.optString("host_handle", ""),
-                        state = s.optString("state", "pending"),
-                        lastReqId = s.optString("last_req_id", ""),
-                        replyCount = s.optInt("reply_count", 0)
-                    )
-                )
-            }
+    /**
+     * `POST /api/collab/roundtables/{id}/interject` — sends a human group-chat interjection,
+     * decision, or targeted `@seat` follow-up (optionally re-opening a new round when settled).
+     */
+    fun interjectRoundtable(
+        roundtableId: String,
+        content: String,
+        targetSeats: List<String> = emptyList(),
+        triggerRound: Boolean = true,
+        autoConverge: Boolean = true,
+        hostTag: HostTag = hostTagProvider()
+    ): io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableInterjectResult {
+        val base = requireBaseUrl()
+        val safeId = URLEncoder.encode(roundtableId.trim(), "UTF-8")
+        val targetArr = JSONArray()
+        targetSeats.forEach { t ->
+            val clean = t.trim()
+            if (clean.isNotEmpty()) targetArr.put(clean)
         }
-        val messages = mutableListOf<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableMessage>()
-        val mArr = obj.optJSONArray("messages")
-        if (mArr != null) {
-            for (i in 0 until mArr.length()) {
-                val m = mArr.optJSONObject(i) ?: continue
-                messages.add(
-                    io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableMessage(
-                        msgId = m.optString("msg_id", ""),
-                        round = m.optInt("round", 1),
-                        seatId = m.optString("seat_id", ""),
-                        alias = m.optString("alias", ""),
-                        roleBadge = m.optString("role_badge", ""),
-                        colorSlot = m.optString("color_slot", "slate"),
-                        kind = m.optString("kind", "opinion"),
-                        content = m.optString("content", ""),
-                        reqId = m.optString("req_id", ""),
-                        createdAtMs = m.optLong("created_at_ms", 0L)
-                    )
-                )
-            }
+        val payload = JSONObject().apply {
+            put("content", content.trim())
+            put("target_seats", targetArr)
+            put("trigger_round", triggerRound)
+            put("auto_converge", autoConverge)
         }
-        val sumObj = obj.optJSONObject("summary_card")
-        val summaryCard = sumObj?.let { sc ->
-            val consensus = mutableListOf<String>()
-            sc.optJSONArray("consensus")?.let { arr ->
-                for (i in 0 until arr.length()) arr.optString(i, "").trim().takeIf { it.isNotEmpty() }?.let(consensus::add)
+        val req = newReq("$base/api/collab/roundtables/$safeId/interject", hostTag)
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (resp.code == 404 || resp.code == 405) {
+                throw IOException("当前电脑端版本暂不支持群聊插话续轮，请升级电脑端")
             }
-            val decisions = mutableListOf<String>()
-            sc.optJSONArray("decisions_needed")?.let { arr ->
-                for (i in 0 until arr.length()) arr.optString(i, "").trim().takeIf { it.isNotEmpty() }?.let(decisions::add)
+            val obj = runCatching { JSONObject(raw) }.getOrNull()
+            if (!resp.isSuccessful || obj == null) {
+                val code = obj?.optString("code", "").orEmpty().trim()
+                val errMsg = obj?.optString("error", "").orEmpty().trim()
+                val readable = when {
+                    errMsg.isNotEmpty() -> errMsg
+                    code == "round_in_progress" -> "本轮尚有席位发言中，请稍候或先点提前总结再追问"
+                    code == "already_converging" -> "正在汇总结论，请稍候再发送"
+                    code == "forbidden_in_temp_web" -> "当前会话权限不支持触发新一轮扇出"
+                    else -> "HTTP ${resp.code}"
+                }
+                throw IOException(readable)
             }
-            val divs = mutableListOf<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableDivergence>()
-            sc.optJSONArray("divergences")?.let { arr ->
-                for (i in 0 until arr.length()) {
-                    val d = arr.optJSONObject(i) ?: continue
-                    val posList = mutableListOf<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtablePosition>()
-                    d.optJSONArray("positions")?.let { pArr ->
-                        for (j in 0 until pArr.length()) {
-                            val p = pArr.optJSONObject(j) ?: continue
-                            posList.add(
-                                io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtablePosition(
-                                    seat = p.optString("seat", ""),
-                                    colorSlot = p.optString("color_slot", "slate"),
-                                    stance = p.optString("stance", "")
-                                )
-                            )
-                        }
-                    }
-                    divs.add(
-                        io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableDivergence(
-                            point = d.optString("point", ""),
-                            positions = posList
-                        )
+            return AgyJsonParser.parseRoundtableInterjectResultFromJson(raw)
+        }
+    }
+
+    /**
+     * Retries a single failed/timed-out seat.
+     * - When [allowDirectRetry] is true and `seat.seatId` is present, calls the dedicated
+     *   `POST /api/collab/roundtables/{id}/seats/{seat_id}/retry` endpoint (in-place `-T1` retry
+     *   without consuming `interject_count` or the 6-round cap), falling back to targeted
+     *   `/interject` only when an older server returns HTTP 404/405.
+     * - When [allowDirectRetry] is false (e.g. `DONE` roundtable follow-up), sends a targeted
+     *   `/interject` directly.
+     */
+    fun retryRoundtableSeat(
+        roundtableId: String,
+        seat: io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableSeat,
+        topic: String,
+        allowDirectRetry: Boolean = true,
+        hostTag: HostTag = hostTagProvider()
+    ): io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableInterjectResult {
+        val safeId = URLEncoder.encode(roundtableId.trim(), "UTF-8")
+        val rawSeatId = seat.seatId.trim()
+        if (allowDirectRetry && rawSeatId.isNotEmpty()) {
+            val base = requireBaseUrl()
+            val safeSeatId = URLEncoder.encode(rawSeatId, "UTF-8")
+            val retryClient = client.newBuilder()
+                .readTimeout(25, TimeUnit.SECONDS)
+                .callTimeout(30, TimeUnit.SECONDS)
+                .build()
+            val req = newReq("$base/api/collab/roundtables/$safeId/seats/$safeSeatId/retry", hostTag)
+                .post("{}".toRequestBody(jsonMedia))
+                .build()
+            retryClient.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (resp.isSuccessful) {
+                    return io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableInterjectResult(
+                        ok = true,
+                        roundtable = AgyJsonParser.parseRoundtableRecordFromJson(raw)
                     )
                 }
+                if (resp.code != 404 && resp.code != 405) {
+                    val obj = runCatching { JSONObject(raw) }.getOrNull()
+                    val code = obj?.optString("code", "").orEmpty().trim()
+                    val errMsg = obj?.optString("error", "").orEmpty().trim()
+                    val readable = when {
+                        errMsg.isNotEmpty() -> errMsg
+                        code == "forbidden_in_temp_web" -> "公网临时网页会话不支持单席重试派发"
+                        code == "invalid_state" -> "当前圆桌状态不支持原地重试，请在下方追问"
+                        else -> "HTTP ${resp.code}"
+                    }
+                    throw IOException(readable)
+                }
+                // HTTP 404/405: legacy server lacks `/seats/{seat_id}/retry`, fall back to targeted `/interject`.
             }
-            io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableSummaryCard(
-                consensus = consensus,
-                divergences = divs,
-                decisionsNeeded = decisions,
-                recommendedNextAction = sc.optString("recommended_next_action", ""),
-                generatedBy = sc.optString("generated_by", "")
-            )
         }
-        return io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableRecord(
-            roundtableId = obj.optString("roundtable_id", ""),
-            topic = obj.optString("topic", ""),
-            mode = obj.optString("mode", "review"),
-            status = obj.optString("status", "RUNNING"),
-            currentRound = obj.optInt("current_round", 1),
-            maxRounds = obj.optInt("max_rounds", 2),
-            autoAdvance = obj.optBoolean("auto_advance", false),
-            roundTimeoutSec = obj.optInt("round_timeout_sec", 180),
-            roundDeadlineMs = obj.optLong("round_deadline_ms", 0L),
-            createdAtMs = obj.optLong("created_at_ms", 0L),
-            updatedAtMs = obj.optLong("updated_at_ms", 0L),
-            seats = seats,
-            messages = messages,
-            summaryCard = summaryCard
+        val target = seat.alias.trim().trimStart('@').ifEmpty { rawSeatId }
+        val mention = if (target.isNotEmpty()) "@$target " else ""
+        val prompt = "${mention}上一轮未收到你的回复，请围绕议题「${topic.take(60)}」补充你的核心观点与建议。"
+        return interjectRoundtable(
+            roundtableId = roundtableId,
+            content = prompt,
+            targetSeats = if (target.isNotEmpty()) listOf(target) else emptyList(),
+            triggerRound = true,
+            autoConverge = true,
+            hostTag = hostTag
         )
     }
 

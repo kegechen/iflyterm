@@ -271,6 +271,16 @@ object DiagSyncAgent {
                     )
                     return@runCatching
                 }
+                if (msgType == "roundtable_updated") {
+                    if (!isStillValid(hostId, epoch, gen)) return@runCatching
+                    val ev = AgyJsonParser.parseRoundtableUpdateEventFromJson(raw) ?: return@runCatching
+                    mainHandler.post {
+                        if (isStillValid(hostId, epoch, gen)) {
+                            io.qzz.ifly.agychat.RoundtableV2Logic.dispatchEvent(hostId, ev)
+                        }
+                    }
+                    return@runCatching
+                }
                 if (msgType != "pull") return@runCatching
                 val reqId = obj.optString("req_id")
                 val action = obj.optString("action", "snapshot")

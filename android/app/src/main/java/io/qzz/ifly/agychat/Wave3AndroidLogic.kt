@@ -214,6 +214,8 @@ object Wave3AndroidLogic {
     const val ROUNDTABLE_MIN_ROUNDS = 1
     const val ROUNDTABLE_MAX_ROUNDS = 3
     const val ROUNDTABLE_DEFAULT_ROUNDS = 2
+    const val ROUNDTABLE_INTERJECT_HARD_MAX_ROUNDS = 6
+    const val ROUNDTABLE_INTERJECT_HARD_MAX_COUNT = 4
 
     data class RoundtableSeat(
         val seatId: String,
@@ -225,10 +227,20 @@ object Wave3AndroidLogic {
         val colorSlot: String = "slate",
         val provider: String = "",
         val hostHandle: String = "",
-        val state: String = "pending", // "pending" | "thinking" | "replied" | "timed_out" | "stopped"
+        val state: String = "pending", // "queued" | "thinking" | "replied" | "failed" | "timed_out" | "skipped" | "pending" | "stopped"
+        val errorReason: String = "",
         val lastReqId: String = "",
         val replyCount: Int = 0
     )
+
+    data class RoundtableDebateSections(
+        val agrees: List<String> = emptyList(),
+        val disagrees: List<String> = emptyList(),
+        val additions: List<String> = emptyList()
+    ) {
+        val isEmpty: Boolean
+            get() = agrees.isEmpty() && disagrees.isEmpty() && additions.isEmpty()
+    }
 
     data class RoundtableMessage(
         val msgId: String,
@@ -237,10 +249,12 @@ object Wave3AndroidLogic {
         val alias: String = "",
         val roleBadge: String = "",
         val colorSlot: String = "slate",
-        val kind: String = "opinion", // "topic" | "opinion" | "rebuttal" | "summary" | "system"
+        val kind: String = "opinion", // "topic" | "opinion" | "rebuttal" | "user_interject" | "summary" | "system"
         val content: String = "",
         val reqId: String = "",
-        val createdAtMs: Long = 0L
+        val createdAtMs: Long = 0L,
+        val structuredSections: RoundtableDebateSections? = null,
+        val stance: String = ""
     )
 
     data class RoundtablePosition(
@@ -254,12 +268,20 @@ object Wave3AndroidLogic {
         val positions: List<RoundtablePosition> = emptyList()
     )
 
+    data class RoundtableDissent(
+        val seat: String,
+        val colorSlot: String = "slate",
+        val point: String = "",
+        val reason: String = ""
+    )
+
     data class RoundtableSummaryCard(
         val consensus: List<String> = emptyList(),
         val divergences: List<RoundtableDivergence> = emptyList(),
+        val dissents: List<RoundtableDissent> = emptyList(),
         val decisionsNeeded: List<String> = emptyList(),
         val recommendedNextAction: String = "",
-        val generatedBy: String = "" // "voice_llm" | "rule_fallback"
+        val generatedBy: String = "" // "voice_llm" | "markdown_fallback" | "rule_fallback"
     )
 
     data class RoundtableRecord(
@@ -267,15 +289,41 @@ object Wave3AndroidLogic {
         val topic: String,
         val mode: String = "review", // "review" | "brainstorm"
         val status: String = "RUNNING", // "RUNNING" | "CONVERGING" | "DONE" | "STOPPED" | "TIMED_OUT"
+        val roundPhase: String = "", // "initial_opinions" | "cross_debate" | "followup" | "converging" | "completed"
         val currentRound: Int = 1,
         val maxRounds: Int = ROUNDTABLE_DEFAULT_ROUNDS,
-        val autoAdvance: Boolean = false,
+        val autoAdvance: Boolean = true,
+        val autoConverge: Boolean = true,
+        val interjectCount: Int = 0,
+        val eventSeq: Long = 0L,
         val roundTimeoutSec: Int = 180,
         val roundDeadlineMs: Long = 0L,
         val createdAtMs: Long = 0L,
         val updatedAtMs: Long = 0L,
         val seats: List<RoundtableSeat> = emptyList(),
         val messages: List<RoundtableMessage> = emptyList(),
+        val summaryCard: RoundtableSummaryCard? = null
+    )
+
+    data class RoundtableInterjectResult(
+        val ok: Boolean = true,
+        val roundtable: RoundtableRecord,
+        val message: RoundtableMessage? = null,
+        val triggeredRound: Int = 0
+    )
+
+    data class RoundtableUpdateEvent(
+        val roundtableId: String,
+        val eventSeq: Long = 0L,
+        val status: String = "",
+        val roundPhase: String = "",
+        val currentRound: Int = 0,
+        val maxRounds: Int = 0,
+        val roundDeadlineMs: Long = 0L,
+        val changedSeatId: String = "",
+        val seats: List<RoundtableSeat>? = null,
+        val latestMsgId: String = "",
+        val latestMessage: RoundtableMessage? = null,
         val summaryCard: RoundtableSummaryCard? = null
     )
 
