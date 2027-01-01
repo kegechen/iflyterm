@@ -110,9 +110,16 @@ type voiceServerPerf struct {
 	ToolCallsCount       int    `json:"tool_calls_count,omitempty"`
 	FallbackCount        int    `json:"fallback_count,omitempty"`
 	DeferredToPush       bool   `json:"deferred_to_push,omitempty"`
-	ReplyChars           int    `json:"reply_chars,omitempty"`
-	ReasoningChars       int    `json:"reasoning_chars,omitempty"`
-	MainSessionWaitMs    int64  `json:"main_session_wait_ms,omitempty"`
+	ReplyChars           int      `json:"reply_chars,omitempty"`
+	ReasoningChars       int      `json:"reasoning_chars,omitempty"`
+	PromptTokens         int      `json:"prompt_tokens,omitempty"`
+	CompletionTokens     int      `json:"completion_tokens,omitempty"`
+	CachedTokens         int      `json:"cached_tokens,omitempty"`
+	ToolNames            []string `json:"tool_names,omitempty"`
+	ToolMode             string   `json:"tool_mode,omitempty"`
+	FinishReason         string   `json:"finish_reason,omitempty"`
+	ThinkingStrategy     string   `json:"thinking_strategy,omitempty"`
+	MainSessionWaitMs    int64    `json:"main_session_wait_ms,omitempty"`
 	SummaryLlmMs         int64  `json:"summary_llm_ms,omitempty"`
 	PushSentMs           int64  `json:"push_sent_ms,omitempty"`
 	TtsCalls             int    `json:"tts_calls,omitempty"`
@@ -596,6 +603,25 @@ func clampVoicePerfRecordValues(rec *voicePerfRecord) {
 		sv.FallbackCount = clampCountInt(sv.FallbackCount, voicePerfMaxCount)
 		sv.ReplyChars = clampCountInt(sv.ReplyChars, voicePerfMaxCount)
 		sv.ReasoningChars = clampCountInt(sv.ReasoningChars, voicePerfMaxCount)
+		sv.PromptTokens = clampCountInt(sv.PromptTokens, voicePerfMaxCount)
+		sv.CompletionTokens = clampCountInt(sv.CompletionTokens, voicePerfMaxCount)
+		sv.CachedTokens = clampCountInt(sv.CachedTokens, voicePerfMaxCount)
+		sv.ToolMode = sanitizeVoicePerfTag(sv.ToolMode, 24)
+		sv.FinishReason = sanitizeVoicePerfTag(sv.FinishReason, 32)
+		sv.ThinkingStrategy = sanitizeVoicePerfTag(sv.ThinkingStrategy, 48)
+		if len(sv.ToolNames) > 0 {
+			maxNames := 16
+			cleanNames := make([]string, 0, minInt(len(sv.ToolNames), maxNames))
+			for _, tn := range sv.ToolNames {
+				if ct := sanitizeVoicePerfTag(tn, 64); ct != "" {
+					cleanNames = append(cleanNames, ct)
+					if len(cleanNames) >= maxNames {
+						break
+					}
+				}
+			}
+			sv.ToolNames = cleanNames
+		}
 		sv.TtsCalls = clampCountInt(sv.TtsCalls, voicePerfMaxCount)
 		sv.TtsBytes = clampCountInt(sv.TtsBytes, voicePerfMaxBytes)
 		sv.TtsErrors = clampCountInt(sv.TtsErrors, voicePerfMaxCount)
@@ -644,10 +670,17 @@ type voiceServerSpan struct {
 	toolCallsCount  int
 	fallbackCount   int
 	deferredToPush  bool
-	replyChars      int
-	reasoningChars  int
-	errorStage      string
-	errorKind       string
+	replyChars       int
+	reasoningChars   int
+	promptTokens     int
+	completionTokens int
+	cachedTokens     int
+	toolNames        []string
+	toolMode         string
+	finishReason     string
+	thinkingStrategy string
+	errorStage       string
+	errorKind        string
 	skipPersist     bool
 	flushed         bool
 }
@@ -814,6 +847,84 @@ func (sp *voiceServerSpan) AddReasoningChars(n int) {
 	sp.mu.Unlock()
 }
 
+func (sp *voiceServerSpan) AddUsage(promptTokens, completionTokens, cachedTokens int) {
+	if sp == nil {
+		return
+	}
+	sp.mu.Lock()
+	if promptTokens > 0 {
+		sp.promptTokens = clampCountInt(sp.promptTokens+promptTokens, voicePerfMaxCount)
+	}
+	if completionTokens > 0 {
+		sp.completionTokens = clampCountInt(sp.completionTokens+completionTokens, voicePerfMaxCount)
+	}
+	if cachedTokens > 0 {
+		sp.cachedTokens = clampCountInt(sp.cachedTokens+cachedTokens, voicePerfMaxCount)
+	}
+	sp.mu.Unlock()
+}
+
+func isVoiceTruncationFinishReason(r string) bool {
+	return r == "length" || r == "max_tokens"
+}
+
+func (sp *voiceServerSpan) SetFinishReason(reason string) {
+	if sp == nil {
+		return
+	}
+	r := sanitizeVoicePerfTag(reason, 32)
+	if r == "" {
+		return
+	}
+	sp.mu.Lock()
+	// Always preserve truncation signal ("length" / Anthropic "max_tokens") if any step in the turn hit the token cap.
+	if isVoiceTruncationFinishReason(r) || !isVoiceTruncationFinishReason(sp.finishReason) {
+		sp.finishReason = r
+	}
+	sp.mu.Unlock()
+}
+
+func (sp *voiceServerSpan) SetThinkingStrategy(strat string) {
+	if sp == nil {
+		return
+	}
+	s := sanitizeVoicePerfTag(strat, 48)
+	if s == "" {
+		return
+	}
+	sp.mu.Lock()
+	sp.thinkingStrategy = s
+	sp.mu.Unlock()
+}
+
+func (sp *voiceServerSpan) SetToolMode(mode string) {
+	if sp == nil {
+		return
+	}
+	m := sanitizeVoicePerfTag(mode, 24)
+	if m == "" {
+		return
+	}
+	sp.mu.Lock()
+	sp.toolMode = m
+	sp.mu.Unlock()
+}
+
+func (sp *voiceServerSpan) RecordToolName(name string) {
+	if sp == nil {
+		return
+	}
+	tn := sanitizeVoicePerfTag(name, 64)
+	if tn == "" {
+		return
+	}
+	sp.mu.Lock()
+	if len(sp.toolNames) < 16 {
+		sp.toolNames = append(sp.toolNames, tn)
+	}
+	sp.mu.Unlock()
+}
+
 func (sp *voiceServerSpan) IncToolCall() {
 	if sp == nil {
 		return
@@ -877,20 +988,31 @@ func (sp *voiceServerSpan) Finish() {
 	}
 	sp.flushed = true
 	now := time.Now()
+	var toolNamesCopy []string
+	if len(sp.toolNames) > 0 {
+		toolNamesCopy = append([]string(nil), sp.toolNames...)
+	}
 	srv := &voiceServerPerf{
-		ReqReceivedMs:  sp.reqReceivedMs,
-		RespEndMs:      now.UnixMilli(),
-		HasSnapshot:    sp.hasSnapshot,
-		SnapshotMs:     clampDurationMs(sp.snapshotMs),
-		ToolExecMs:     clampDurationMs(sp.toolExecMs),
-		ServerTotalMs:  clampDurationMs(now.Sub(sp.startedAt).Milliseconds()),
-		ToolCallsCount: clampCountInt(sp.toolCallsCount, voicePerfMaxCount),
-		FallbackCount:  clampCountInt(sp.fallbackCount, voicePerfMaxCount),
-		DeferredToPush: sp.deferredToPush,
-		ReplyChars:     clampCountInt(sp.replyChars, voicePerfMaxCount),
-		ReasoningChars: clampCountInt(sp.reasoningChars, voicePerfMaxCount),
-		ErrorStage:     sp.errorStage,
-		ErrorKind:      sp.errorKind,
+		ReqReceivedMs:    sp.reqReceivedMs,
+		RespEndMs:        now.UnixMilli(),
+		HasSnapshot:      sp.hasSnapshot,
+		SnapshotMs:       clampDurationMs(sp.snapshotMs),
+		ToolExecMs:       clampDurationMs(sp.toolExecMs),
+		ServerTotalMs:    clampDurationMs(now.Sub(sp.startedAt).Milliseconds()),
+		ToolCallsCount:   clampCountInt(sp.toolCallsCount, voicePerfMaxCount),
+		FallbackCount:    clampCountInt(sp.fallbackCount, voicePerfMaxCount),
+		DeferredToPush:   sp.deferredToPush,
+		ReplyChars:       clampCountInt(sp.replyChars, voicePerfMaxCount),
+		ReasoningChars:   clampCountInt(sp.reasoningChars, voicePerfMaxCount),
+		PromptTokens:     clampCountInt(sp.promptTokens, voicePerfMaxCount),
+		CompletionTokens: clampCountInt(sp.completionTokens, voicePerfMaxCount),
+		CachedTokens:     clampCountInt(sp.cachedTokens, voicePerfMaxCount),
+		ToolNames:        toolNamesCopy,
+		ToolMode:         sp.toolMode,
+		FinishReason:     sp.finishReason,
+		ThinkingStrategy: sp.thinkingStrategy,
+		ErrorStage:       sp.errorStage,
+		ErrorKind:        sp.errorKind,
 	}
 	if !sp.authEndAt.IsZero() {
 		srv.AuthMs = clampDurationMs(sp.authEndAt.Sub(sp.startedAt).Milliseconds())
@@ -1296,6 +1418,27 @@ func mergeVoiceServerPerf(dst, src *voiceServerPerf) {
 	if src.ReasoningChars > 0 {
 		dst.ReasoningChars = src.ReasoningChars
 	}
+	if src.PromptTokens > 0 {
+		dst.PromptTokens = src.PromptTokens
+	}
+	if src.CompletionTokens > 0 {
+		dst.CompletionTokens = src.CompletionTokens
+	}
+	if src.CachedTokens > 0 {
+		dst.CachedTokens = src.CachedTokens
+	}
+	if len(src.ToolNames) > 0 {
+		dst.ToolNames = append([]string(nil), src.ToolNames...)
+	}
+	if src.ToolMode != "" {
+		dst.ToolMode = src.ToolMode
+	}
+	if src.FinishReason != "" {
+		dst.FinishReason = src.FinishReason
+	}
+	if src.ThinkingStrategy != "" {
+		dst.ThinkingStrategy = src.ThinkingStrategy
+	}
 	if src.MainSessionWaitMs > 0 {
 		dst.MainSessionWaitMs = src.MainSessionWaitMs
 	}
@@ -1342,6 +1485,9 @@ func cloneVoicePerfRecord(r *voicePerfRecord) voicePerfRecord {
 	}
 	if r.Server != nil {
 		sv := *r.Server
+		if len(r.Server.ToolNames) > 0 {
+			sv.ToolNames = append([]string(nil), r.Server.ToolNames...)
+		}
 		cp.Server = &sv
 	}
 	return cp

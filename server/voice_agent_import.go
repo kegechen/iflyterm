@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,7 +13,70 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
+
+const (
+	voiceAutoCandidatesCacheTTL = 20 * time.Second
+	voiceAutoCandidatesCacheMax = 32
+)
+
+type voiceAutoCandidatesCacheEntry struct {
+	Candidates []voiceRouteCandidate
+	ExpiresAt  time.Time
+	UpdatedAt  time.Time
+}
+
+var (
+	autoLightCandidatesMu    sync.Mutex
+	autoLightCandidatesCache = make(map[string]*voiceAutoCandidatesCacheEntry)
+	autoLightCandidatesNowFn = time.Now
+)
+
+func invalidateAutoLightVoiceCandidatesCache() {
+	autoLightCandidatesMu.Lock()
+	autoLightCandidatesCache = make(map[string]*voiceAutoCandidatesCacheEntry)
+	autoLightCandidatesMu.Unlock()
+}
+
+func cloneVoiceRouteCandidates(src []voiceRouteCandidate, isBlockedPort func(uint16) bool) []voiceRouteCandidate {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]voiceRouteCandidate, 0, len(src))
+	for _, c := range src {
+		if isBlockedPort != nil && strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.Config.APIBase)), "http://") {
+			if u, err := url.Parse(strings.TrimSpace(c.Config.APIBase)); err == nil && isLoopbackVoiceURLBlocked(u, isBlockedPort) {
+				continue
+			}
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+func autoLightCandidatesCacheKey(targetProvider string, fallbackCfg VoiceConfig) string {
+	home, _ := os.UserHomeDir()
+	keyHash := ""
+	if fallbackCfg.APIKey != "" {
+		sum := sha256.Sum256([]byte(fallbackCfg.APIKey))
+		keyHash = hex.EncodeToString(sum[:8])
+	}
+	return strings.Join([]string{
+		strings.TrimSpace(home),
+		strings.ToLower(strings.TrimSpace(targetProvider)),
+		strconv.FormatBool(fallbackCfg.Enabled),
+		strings.TrimRight(strings.TrimSpace(fallbackCfg.APIBase), "/"),
+		strings.TrimSpace(fallbackCfg.Model),
+		strings.ToLower(strings.TrimSpace(fallbackCfg.APIFormat)),
+		strings.TrimSpace(fallbackCfg.Provider),
+		strconv.FormatBool(fallbackCfg.NoKey),
+		strings.ToLower(strings.TrimSpace(fallbackCfg.ToolMode)),
+		strings.ToLower(strings.TrimSpace(fallbackCfg.ThinkingOffMode)),
+		keyHash,
+	}, "|")
+}
 
 // voiceRouteCandidate represents one validated, SSRF-checked lightweight HTTP model route.
 type voiceRouteCandidate struct {
@@ -135,11 +200,70 @@ func isLoopbackVoiceURLBlocked(u *url.URL, isBlockedPort func(uint16) bool) bool
 
 // resolveAutoLightVoiceCandidates discovers all valid, SSRF-checked lightweight HTTP model
 // routes across local agent configs (pi / claude / codex) sorted by lightness + target affinity.
+// Results are cached in RAM for 20s (deep-copied on return) to avoid per-request disk scans.
 // Note: agy CLI subprocess fallback is intentionally excluded (P0-2: read-only sandbox & latency).
 func resolveAutoLightVoiceCandidates(
 	targetProvider string,
 	fallbackCfg VoiceConfig,
 	isBlockedPort func(uint16) bool,
+) []voiceRouteCandidate {
+	cacheKey := autoLightCandidatesCacheKey(targetProvider, fallbackCfg)
+	now := autoLightCandidatesNowFn()
+	autoLightCandidatesMu.Lock()
+	if entry, ok := autoLightCandidatesCache[cacheKey]; ok && entry != nil {
+		if now.Before(entry.ExpiresAt) {
+			cached := cloneVoiceRouteCandidates(entry.Candidates, isBlockedPort)
+			autoLightCandidatesMu.Unlock()
+			return cached
+		}
+		delete(autoLightCandidatesCache, cacheKey)
+	}
+	autoLightCandidatesMu.Unlock()
+
+	cands := discoverAutoLightVoiceCandidatesUncached(targetProvider, fallbackCfg)
+
+	autoLightCandidatesMu.Lock()
+	if autoLightCandidatesCache == nil {
+		autoLightCandidatesCache = make(map[string]*voiceAutoCandidatesCacheEntry)
+	}
+	if _, exists := autoLightCandidatesCache[cacheKey]; !exists && len(autoLightCandidatesCache) >= voiceAutoCandidatesCacheMax {
+		for k, v := range autoLightCandidatesCache {
+			if v == nil || !now.Before(v.ExpiresAt) {
+				delete(autoLightCandidatesCache, k)
+			}
+		}
+		for len(autoLightCandidatesCache) >= voiceAutoCandidatesCacheMax {
+			var oldestKey string
+			var oldestAt time.Time
+			for k, v := range autoLightCandidatesCache {
+				if v == nil {
+					oldestKey = k
+					break
+				}
+				if oldestKey == "" || v.UpdatedAt.Before(oldestAt) {
+					oldestKey = k
+					oldestAt = v.UpdatedAt
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(autoLightCandidatesCache, oldestKey)
+		}
+	}
+	autoLightCandidatesCache[cacheKey] = &voiceAutoCandidatesCacheEntry{
+		Candidates: cloneVoiceRouteCandidates(cands, nil),
+		ExpiresAt:  now.Add(voiceAutoCandidatesCacheTTL),
+		UpdatedAt:  now,
+	}
+	autoLightCandidatesMu.Unlock()
+
+	return cloneVoiceRouteCandidates(cands, isBlockedPort)
+}
+
+func discoverAutoLightVoiceCandidatesUncached(
+	targetProvider string,
+	fallbackCfg VoiceConfig,
 ) []voiceRouteCandidate {
 	norm := strings.ToLower(strings.TrimSpace(targetProvider))
 	order := []string{"pi", "claude", "codex"}
@@ -160,9 +284,6 @@ func resolveAutoLightVoiceCandidates(
 		}
 		u, err := validateVoiceBaseURL(cfg.APIBase, cfg.NoKey)
 		if err != nil {
-			return
-		}
-		if isLoopbackVoiceURLBlocked(u, isBlockedPort) {
 			return
 		}
 		apiFmt := strings.ToLower(strings.TrimSpace(cfg.APIFormat))
@@ -213,15 +334,17 @@ func resolveAutoLightVoiceCandidates(
 			bonus = 25
 		}
 		addCandidate("agent:"+src, VoiceConfig{
-			Enabled:   true,
-			APIBase:   fc.APIBase,
-			Model:     fc.Model,
-			APIFormat: fc.APIFormat,
-			Provider:  fc.Provider,
-			APIKey:    fc.APIKey,
-			NoKey:     fc.NoKey,
-			Mode:      "auto",
-			AutoRoute: true,
+			Enabled:         true,
+			APIBase:         fc.APIBase,
+			Model:           fc.Model,
+			APIFormat:       fc.APIFormat,
+			Provider:        fc.Provider,
+			APIKey:          fc.APIKey,
+			NoKey:           fc.NoKey,
+			ToolMode:        fallbackCfg.ToolMode,
+			ThinkingOffMode: fallbackCfg.ThinkingOffMode,
+			Mode:            "auto",
+			AutoRoute:       true,
 		}, bonus)
 	}
 

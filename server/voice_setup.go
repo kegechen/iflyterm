@@ -62,6 +62,29 @@ func mergePreservedSTTIntoFileConfig(dst *voiceFileConfig, src voiceFileConfig) 
 	}
 }
 
+// mergePreservedVoiceOptionalConfig preserves optional non-LLM settings (STT*, tool_mode,
+// thinking_off_mode) when setup/import rewrites only the core LLM endpoint/credentials.
+func mergePreservedVoiceOptionalConfig(dst *voiceFileConfig, src voiceFileConfig) {
+	if dst == nil {
+		return
+	}
+	mergePreservedSTTIntoFileConfig(dst, src)
+	if strings.TrimSpace(dst.ToolMode) == "" && strings.TrimSpace(src.ToolMode) != "" {
+		dst.ToolMode = strings.ToLower(strings.TrimSpace(src.ToolMode))
+	}
+	if strings.TrimSpace(dst.ThinkingOffMode) == "" && strings.TrimSpace(src.ThinkingOffMode) != "" {
+		dst.ThinkingOffMode = normalizeVoiceThinkingOffMode(src.ThinkingOffMode)
+	}
+}
+
+func readEnvVoiceOptionalConfig(getenv func(string) string) (toolMode, thinkingOffMode string) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	return strings.ToLower(strings.TrimSpace(getenv("IFLYTERM_VOICE_TOOL_MODE"))),
+		normalizeVoiceThinkingOffMode(getenv("IFLYTERM_VOICE_THINKING_OFF_MODE"))
+}
+
 func readVoiceFileConfigBestEffort(path string) (voiceFileConfig, bool) {
 	p := strings.TrimSpace(path)
 	if p == "" {
@@ -318,23 +341,28 @@ func (vc *voiceConciergeManager) registerConfigRoutes(
 		cfgPath := vc.resolveConfigPath()
 		if cfgPath != "" {
 			if prevFile, ok := readVoiceFileConfigBestEffort(cfgPath); ok {
-				mergePreservedSTTIntoFileConfig(&fc, prevFile)
+				mergePreservedVoiceOptionalConfig(&fc, prevFile)
 			}
 		}
-		if !hasAnySTTFields(fc.STTMode, fc.STTAPIBase, fc.STTModel, fc.STTAPIKey) &&
-			hasAnySTTFields(existing.STTMode, existing.STTAPIBase, existing.STTModel, existing.STTAPIKey) {
-			mergePreservedSTTIntoFileConfig(&fc, voiceFileConfig{
-				STTMode:    existing.STTMode,
-				STTAPIBase: existing.STTAPIBase,
-				STTModel:   existing.STTModel,
-				STTAPIKey:  existing.STTAPIKey,
-			})
-		}
+		mergePreservedVoiceOptionalConfig(&fc, voiceFileConfig{
+			STTMode:         existing.STTMode,
+			STTAPIBase:      existing.STTAPIBase,
+			STTModel:        existing.STTModel,
+			STTAPIKey:       existing.STTAPIKey,
+			ToolMode:        existing.ToolMode,
+			ThinkingOffMode: existing.ThinkingOffMode,
+		})
 		if hasAnySTTFields(fc.STTMode, fc.STTAPIBase, fc.STTModel, fc.STTAPIKey) {
 			newCfg.STTMode = fc.STTMode
 			newCfg.STTAPIBase = fc.STTAPIBase
 			newCfg.STTModel = fc.STTModel
 			newCfg.STTAPIKey = fc.STTAPIKey
+		}
+		if strings.TrimSpace(fc.ToolMode) != "" {
+			newCfg.ToolMode = fc.ToolMode
+		}
+		if strings.TrimSpace(fc.ThinkingOffMode) != "" {
+			newCfg.ThinkingOffMode = fc.ThinkingOffMode
 		}
 		if cfgPath != "" {
 			if err := saveVoiceConfigFile(cfgPath, fc); err != nil {
@@ -382,9 +410,10 @@ func (vc *voiceConciergeManager) registerConfigRoutes(
 				return
 			}
 		}
-		// Explicitly replace runtime config so stale STT* from deleted voice.json is cleared
-		// instead of lingering in memory; only environment-injected STT* survives reset-auto.
+		// Explicitly replace runtime config so stale STT* / optional fields from deleted voice.json
+		// are cleared instead of lingering in memory; only environment-injected overrides survive reset-auto.
 		envSTTMode, envSTTBase, envSTTModel, envSTTKey := readEnvSTTConfig(os.Getenv)
+		envToolMode, envThinkingOffMode := readEnvVoiceOptionalConfig(os.Getenv)
 		vc.replaceConfig(VoiceConfig{
 			Enabled:          false,
 			Mode:             "auto",
@@ -394,6 +423,8 @@ func (vc *voiceConciergeManager) registerConfigRoutes(
 			STTAPIBase:       envSTTBase,
 			STTModel:         envSTTModel,
 			STTAPIKey:        envSTTKey,
+			ToolMode:         envToolMode,
+			ThinkingOffMode:  envThinkingOffMode,
 		})
 
 		cands := vc.resolveCandidatesForProvider("")
@@ -825,7 +856,7 @@ func runVoiceSetupCLIWithIO(
 		fmt.Fprintf(errOut, "[voice] 配置校验失败: %v\n", err)
 		return 1
 	}
-	mergePreservedSTTIntoFileConfig(&fc, prevFileCfg)
+	mergePreservedVoiceOptionalConfig(&fc, prevFileCfg)
 	if err := saveVoiceConfigFile(targetPath, fc); err != nil {
 		fmt.Fprintf(errOut, "[voice] 写入配置文件失败: %v\n", err)
 		return 1

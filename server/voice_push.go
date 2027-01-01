@@ -914,7 +914,49 @@ func (vc *voiceConciergeManager) callUpstreamTextOnlyWithOpts(
 		return strings.TrimSpace(sb.String()), nil
 	}
 
-	// OpenAI-compatible SSE stream (with JSON fallback) and ZERO tools exposed.
+	// OpenAI-compatible SSE stream (with JSON fallback), ZERO tools exposed,
+	// integrated with thinkingProbeState (Dimension 1 400/422 retry + Dimension 2 silent_noop).
+	strat := vc.currentThinkingStrategy(cfgNow.APIBase, cfgNow.Model, cfgNow.ThinkingOffMode)
+	outText, reasoningChars, sawThink, statusCode, errSnippet, err := vc.doOpenAITextOnlyOnce(
+		reqCtx, cfgNow, messages, maxTokens, temperature, strat,
+	)
+	if err == nil {
+		vc.recordThinkingOutcome(cfgNow.APIBase, cfgNow.Model, cfgNow.ThinkingOffMode, strat, reasoningChars, sawThink)
+		return outText, nil
+	}
+	if strat != thinkingStratOmit && reqCtx.Err() == nil {
+		cls := classifyOpenAI400Error(statusCode, errSnippet)
+		if cls == openai400ThinkingOnly || cls == openai400Both || cls == openai400Generic {
+			nextStrat := vc.nextThinkingStrategy(cfgNow.APIBase, cfgNow.Model, cfgNow.ThinkingOffMode, strat)
+			retryText, retryReason, retrySawThink, retryStatus, retrySnippet, retryErr := vc.doOpenAITextOnlyOnce(
+				reqCtx, cfgNow, messages, maxTokens, temperature, nextStrat,
+			)
+			if retryErr == nil {
+				vc.recordThinkingOutcome(cfgNow.APIBase, cfgNow.Model, cfgNow.ThinkingOffMode, nextStrat, retryReason, retrySawThink)
+				return retryText, nil
+			}
+			// Only advance cursor on explicit thinking-parameter rejections; never poison on generic double-400.
+			if cls == openai400ThinkingOnly || cls == openai400Both {
+				vc.recordThinkingExplicitReject(cfgNow.APIBase, cfgNow.Model, cfgNow.ThinkingOffMode, strat)
+				retryCls := classifyOpenAI400Error(retryStatus, retrySnippet)
+				if nextStrat != thinkingStratOmit && (retryCls == openai400ThinkingOnly || retryCls == openai400Both) {
+					vc.recordThinkingExplicitReject(cfgNow.APIBase, cfgNow.Model, cfgNow.ThinkingOffMode, nextStrat)
+				}
+			}
+			return "", retryErr
+		}
+	}
+	return "", err
+}
+
+func (vc *voiceConciergeManager) doOpenAITextOnlyOnce(
+	reqCtx context.Context,
+	cfgNow VoiceConfig,
+	messages []voiceMessage,
+	maxTokens int,
+	temperature float64,
+	strat voiceThinkingStrategy,
+) (string, int, bool, int, string, error) {
 	payload := map[string]any{
 		"model":       cfgNow.Model,
 		"messages":    messages,
@@ -922,14 +964,15 @@ func (vc *voiceConciergeManager) callUpstreamTextOnlyWithOpts(
 		"max_tokens":  maxTokens,
 		"temperature": temperature,
 	}
+	applyThinkingStrategyToPayload(payload, strat)
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
-		return "", err
+		return "", 0, false, 0, "", err
 	}
 	endpoint := strings.TrimRight(cfgNow.APIBase, "/") + "/chat/completions"
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return "", err
+		return "", 0, false, 0, "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
@@ -938,30 +981,47 @@ func (vc *voiceConciergeManager) callUpstreamTextOnlyWithOpts(
 	}
 	resp, err := vc.httpClient.Do(req)
 	if err != nil {
-		return "", err
+		return "", 0, false, 0, "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("summary upstream HTTP %d", resp.StatusCode)
+		errSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		snippet := strings.TrimSpace(string(errSnippet))
+		return "", 0, false, resp.StatusCode, snippet, fmt.Errorf("summary upstream HTTP %d: %s", resp.StatusCode, snippet)
 	}
 	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 		var doc struct {
 			Choices []struct {
 				Message struct {
-					Content string `json:"content"`
+					Content          string `json:"content"`
+					ReasoningContent string `json:"reasoning_content"`
+					Reasoning        string `json:"reasoning"`
 				} `json:"message"`
 			} `json:"choices"`
 		}
 		if err := json.Unmarshal(raw, &doc); err != nil {
-			return "", err
+			return "", 0, false, resp.StatusCode, "", err
 		}
 		if len(doc.Choices) > 0 {
-			return strings.TrimSpace(doc.Choices[0].Message.Content), nil
+			msg := doc.Choices[0].Message
+			reasonChars := 0
+			rc := msg.ReasoningContent
+			if rc == "" {
+				rc = msg.Reasoning
+			}
+			if rc != "" {
+				reasonChars += utf8.RuneCountInString(rc)
+			}
+			clean, thinkRunes, sawThink := stripThinkBlocksAndCount(msg.Content)
+			reasonChars += thinkRunes
+			return clean, reasonChars, sawThink, resp.StatusCode, "", nil
 		}
-		return "", nil
+		return "", 0, false, resp.StatusCode, "", nil
 	}
 	var out strings.Builder
+	var thinkFilter voiceThinkBlockFilter
+	reasonChars := 0
 	scanner := bufio.NewScanner(io.LimitReader(resp.Body, 512*1024))
 	scanner.Buffer(make([]byte, 0, 16*1024), 256*1024)
 	for scanner.Scan() {
@@ -976,13 +1036,34 @@ func (vc *voiceConciergeManager) callUpstreamTextOnlyWithOpts(
 		var chunk struct {
 			Choices []struct {
 				Delta struct {
-					Content string `json:"content"`
+					Content          string `json:"content"`
+					ReasoningContent string `json:"reasoning_content"`
+					Reasoning        string `json:"reasoning"`
 				} `json:"delta"`
 			} `json:"choices"`
 		}
 		if json.Unmarshal([]byte(data), &chunk) == nil && len(chunk.Choices) > 0 {
-			out.WriteString(chunk.Choices[0].Delta.Content)
+			d := chunk.Choices[0].Delta
+			rc := d.ReasoningContent
+			if rc == "" {
+				rc = d.Reasoning
+			}
+			if rc != "" {
+				reasonChars += utf8.RuneCountInString(rc)
+			}
+			if d.Content != "" {
+				vis, addedThink := thinkFilter.Push(d.Content)
+				reasonChars += addedThink
+				if vis != "" {
+					out.WriteString(vis)
+				}
+			}
 		}
 	}
-	return strings.TrimSpace(out.String()), scanner.Err()
+	visTail, tailThink := thinkFilter.Flush()
+	reasonChars += tailThink
+	if visTail != "" {
+		out.WriteString(visTail)
+	}
+	return strings.TrimSpace(out.String()), reasonChars, thinkFilter.SawThinkBlock(), resp.StatusCode, "", scanner.Err()
 }

@@ -710,6 +710,9 @@ func TestVoiceA1ReasoningEffortSkipInjectAndZeroLeak(t *testing.T) {
 func TestVoiceA1ReasoningEffort400FallbackNegCacheAndConfigClear(t *testing.T) {
 	var totalReqs atomic.Int32
 	var seenReasoningEffort atomic.Int32
+	var seenEnableThinking atomic.Int32
+	var seenThinkingObj atomic.Int32
+	var seenChatTemplate atomic.Int32
 	var rejectAll atomic.Bool
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -723,6 +726,21 @@ func TestVoiceA1ReasoningEffort400FallbackNegCacheAndConfigClear(t *testing.T) {
 		if _, has := body["reasoning_effort"]; has {
 			seenReasoningEffort.Add(1)
 			http.Error(w, `{"error":"unknown parameter: reasoning_effort"}`, http.StatusBadRequest)
+			return
+		}
+		if _, has := body["enable_thinking"]; has {
+			seenEnableThinking.Add(1)
+			http.Error(w, `{"error":"unknown parameter: enable_thinking"}`, http.StatusBadRequest)
+			return
+		}
+		if _, has := body["thinking"]; has {
+			seenThinkingObj.Add(1)
+			http.Error(w, `{"error":"unknown parameter: thinking"}`, http.StatusBadRequest)
+			return
+		}
+		if _, has := body["chat_template_kwargs"]; has {
+			seenChatTemplate.Add(1)
+			http.Error(w, `{"error":"unknown parameter: chat_template_kwargs"}`, http.StatusBadRequest)
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -743,44 +761,51 @@ func TestVoiceA1ReasoningEffort400FallbackNegCacheAndConfigClear(t *testing.T) {
 	vc.httpClient = srv.Client()
 	vc.nowFn = func() time.Time { return now }
 
-	// Turn 1: sends reasoning_effort -> 400 -> strips & retries once -> 200 -> caches negative capability.
+	// Turn 1: reasoning_effort:none -> 400 -> same-turn single retry enable_thinking:false -> 400 -> cursor advances to thinking_disabled.
+	if _, err := vc.callUpstreamStreamWithConfigTracked(context.Background(), vc.currentConfig(), []voiceMessage{{Role: "user", Content: "1"}}, nil, nil); err == nil {
+		t.Fatalf("expected turn 1 error when both reasoning_effort and enable_thinking are rejected")
+	}
+	if seenReasoningEffort.Load() != 1 || seenEnableThinking.Load() != 1 {
+		t.Fatalf("expected turn 1 to try reasoning_effort then enable_thinking, got re=%d et=%d", seenReasoningEffort.Load(), seenEnableThinking.Load())
+	}
+
+	// Turn 2: thinking:{type:disabled} -> 400 -> same-turn retry chat_template_kwargs -> 400 -> cursor advances to omit.
+	if _, err := vc.callUpstreamStreamWithConfigTracked(context.Background(), vc.currentConfig(), []voiceMessage{{Role: "user", Content: "2"}}, nil, nil); err == nil {
+		t.Fatalf("expected turn 2 error when both thinking and chat_template_kwargs are rejected")
+	}
+	if seenThinkingObj.Load() != 1 || seenChatTemplate.Load() != 1 {
+		t.Fatalf("expected turn 2 to try thinking then chat_template_kwargs, got th=%d ct=%d", seenThinkingObj.Load(), seenChatTemplate.Load())
+	}
+
+	// Turn 3: cursor is now omit -> succeeds in 1 request with NO thinking parameters.
 	var out strings.Builder
-	if _, err := vc.callUpstreamStreamWithConfigTracked(context.Background(), vc.currentConfig(), []voiceMessage{{Role: "user", Content: "1"}}, func(s string) { out.WriteString(s) }, nil); err != nil {
-		t.Fatalf("turn 1 should succeed via single fallback retry: %v", err)
+	reqsBefore := totalReqs.Load()
+	if _, err := vc.callUpstreamStreamWithConfigTracked(context.Background(), vc.currentConfig(), []voiceMessage{{Role: "user", Content: "3"}}, func(s string) { out.WriteString(s) }, nil); err != nil {
+		t.Fatalf("turn 3 at omit should succeed: %v", err)
 	}
-	if out.String() != "ok" || totalReqs.Load() != 2 || seenReasoningEffort.Load() != 1 {
-		t.Fatalf("unexpected turn 1 counts: out=%q total=%d seen=%d", out.String(), totalReqs.Load(), seenReasoningEffort.Load())
-	}
-
-	// Turn 2: hits negative cache -> skips reasoning_effort -> 1 request only.
-	if _, err := vc.callUpstreamStreamWithConfigTracked(context.Background(), vc.currentConfig(), []voiceMessage{{Role: "user", Content: "2"}}, nil, nil); err != nil {
-		t.Fatalf("turn 2 failed: %v", err)
-	}
-	if totalReqs.Load() != 3 || seenReasoningEffort.Load() != 1 {
-		t.Fatalf("turn 2 must hit negative cache without probing reasoning_effort: total=%d seen=%d", totalReqs.Load(), seenReasoningEffort.Load())
+	if out.String() != "ok" || totalReqs.Load()-reqsBefore != 1 {
+		t.Fatalf("turn 3 must hit cached omit in 1 req: out=%q deltaReqs=%d", out.String(), totalReqs.Load()-reqsBefore)
 	}
 
-	// TTL expiry (6h + 1m): probes again.
+	// TTL expiry (6h + 1m): re-probes from reasoning_effort_none.
 	now = now.Add(voiceReasoningNegCacheTTL + time.Minute)
-	if _, err := vc.callUpstreamStreamWithConfigTracked(context.Background(), vc.currentConfig(), []voiceMessage{{Role: "user", Content: "3"}}, nil, nil); err != nil {
-		t.Fatalf("turn 3 after TTL failed: %v", err)
-	}
-	if seenReasoningEffort.Load() != 2 {
-		t.Fatalf("expected TTL expiry to re-probe once, seen=%d", seenReasoningEffort.Load())
+	if got := vc.currentThinkingStrategy(srv.URL, "custom-fast-model", ""); got != thinkingStratReasoningNone {
+		t.Fatalf("expected TTL expiry to reset strategy to reasoning_effort_none, got %q", got)
 	}
 
-	// updateConfig and replaceConfig must clear negative cache immediately.
+	// updateConfig and replaceConfig must clear thinking probe cache immediately.
+	vc.recordThinkingExplicitReject(srv.URL, "custom-fast-model", "", thinkingStratReasoningNone)
 	vc.updateConfig(vc.currentConfig())
-	if vc.isReasoningEffortUnsupported(srv.URL, "custom-fast-model") {
-		t.Fatalf("updateConfig must clear reasoning negative cache")
+	if got := vc.currentThinkingStrategy(srv.URL, "custom-fast-model", ""); got != thinkingStratReasoningNone {
+		t.Fatalf("updateConfig must clear thinking probe cache, got %q", got)
 	}
-	vc.markReasoningEffortUnsupported(srv.URL, "custom-fast-model")
+	vc.recordThinkingExplicitReject(srv.URL, "custom-fast-model", "", thinkingStratReasoningNone)
 	vc.replaceConfig(vc.currentConfig())
-	if vc.isReasoningEffortUnsupported(srv.URL, "custom-fast-model") {
-		t.Fatalf("replaceConfig must clear reasoning negative cache")
+	if got := vc.currentThinkingStrategy(srv.URL, "custom-fast-model", ""); got != thinkingStratReasoningNone {
+		t.Fatalf("replaceConfig must clear thinking probe cache, got %q", got)
 	}
 
-	// HTTP 422 must also trigger single fallback retry + negative cache.
+	// HTTP 422 must also trigger fallback retry; unrelated model_not_found must not.
 	if !isReasoningEffortRejectStatus(http.StatusUnprocessableEntity, `{"detail":"extra_forbidden"}`) {
 		t.Fatalf("expected HTTP 422 extra_forbidden to trigger fallback retry")
 	}
@@ -788,25 +813,28 @@ func TestVoiceA1ReasoningEffort400FallbackNegCacheAndConfigClear(t *testing.T) {
 		t.Fatalf("model_not_found 400 should not waste a fallback retry")
 	}
 
-	// Persistent 400 on both attempts must NOT poison negative cache.
+	// Persistent generic 400 on all attempts must NOT poison thinking probe cache or stream_options cache.
 	rejectAll.Store(true)
 	if _, err := vc.callUpstreamStreamWithConfigTracked(context.Background(), vc.currentConfig(), []voiceMessage{{Role: "user", Content: "4"}}, nil, nil); err == nil {
 		t.Fatalf("expected error when server rejects all requests")
 	}
-	if vc.isReasoningEffortUnsupported(srv.URL, "custom-fast-model") {
-		t.Fatalf("double-400 unrelated error must not poison reasoning negative cache")
+	if got := vc.currentThinkingStrategy(srv.URL, "custom-fast-model", ""); got != thinkingStratReasoningNone {
+		t.Fatalf("generic double-400 unrelated error must not poison thinking probe cache, got %q", got)
+	}
+	if vc.isUsageOptUnsupported(srv.URL, "custom-fast-model") {
+		t.Fatalf("generic double-400 unrelated error must not poison usage opt negative cache")
 	}
 
 	// Cap check: inserting >64 entries stays bounded at 64.
 	for i := 0; i < voiceReasoningNegCacheMax+10; i++ {
 		now = now.Add(time.Second)
-		vc.markReasoningEffortUnsupported(srv.URL, fmt.Sprintf("m-%d", i))
+		vc.recordThinkingExplicitReject(srv.URL, fmt.Sprintf("m-%d", i), "", thinkingStratReasoningNone)
 	}
-	vc.reasoningNegMu.Lock()
-	cacheLen := len(vc.reasoningNegCache)
-	vc.reasoningNegMu.Unlock()
+	vc.thinkingProbeMu.Lock()
+	cacheLen := len(vc.thinkingProbeCache)
+	vc.thinkingProbeMu.Unlock()
 	if cacheLen > voiceReasoningNegCacheMax {
-		t.Fatalf("negative cache exceeded cap %d: got %d", voiceReasoningNegCacheMax, cacheLen)
+		t.Fatalf("thinking probe cache exceeded cap %d: got %d", voiceReasoningNegCacheMax, cacheLen)
 	}
 }
 

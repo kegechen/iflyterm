@@ -20,10 +20,37 @@ const (
 	voicePolishTimeout       = 24 * time.Second
 	voicePolishRateWindow    = time.Minute
 	voicePolishRateLimit     = 15
-	voicePolishMaxConc       = 2
+	voicePolishMaxConc       = 4
 	voicePolishMaxTokens     = 600
 	voicePolishTemperature   = 0.2
 )
+
+func clampVoicePolishInt(v, minV, maxV int) int {
+	if v < minV {
+		return minV
+	}
+	if v > maxV {
+		return maxV
+	}
+	return v
+}
+
+func computeVoicePolishMaxTokens(style string, rawRunes, draftRunes int) int {
+	if rawRunes < 0 {
+		rawRunes = 0
+	}
+	if draftRunes < 0 {
+		draftRunes = 0
+	}
+	switch strings.ToLower(strings.TrimSpace(style)) {
+	case "concise":
+		return clampVoicePolishInt(int(float64(rawRunes)*0.8)+160, 320, 600)
+	case "revise":
+		return clampVoicePolishInt(int(float64(draftRunes+rawRunes)*1.2)+200, 800, 1600)
+	default:
+		return clampVoicePolishInt(int(float64(rawRunes)*1.1)+240, 600, 1200)
+	}
+}
 
 func writeVoiceJSONError(w http.ResponseWriter, status int, code, msg string, extra map[string]any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -237,13 +264,15 @@ func (vc *voiceConciergeManager) handleVoicePolish(w http.ResponseWriter, r *htt
 		writeVoiceJSONError(w, http.StatusBadRequest, "invalid_json", "无效的 JSON 请求体", nil)
 		return
 	}
+	bodyReadMs := time.Since(startAt).Milliseconds()
 
 	rawText := strings.TrimSpace(req.RawText)
 	if rawText == "" {
 		writeVoiceJSONError(w, http.StatusBadRequest, "empty_input", "请输入需要整理的内容", nil)
 		return
 	}
-	if utf8.RuneCountInString(rawText) > voicePolishMaxRawRunes {
+	rawRunes := utf8.RuneCountInString(rawText)
+	if rawRunes > voicePolishMaxRawRunes {
 		writeVoiceJSONError(w, http.StatusBadRequest, "input_too_long", "内容超出 2000 字上限，请精简后再整理", nil)
 		return
 	}
@@ -251,6 +280,7 @@ func (vc *voiceConciergeManager) handleVoicePolish(w http.ResponseWriter, r *htt
 		writeVoiceJSONError(w, http.StatusBadRequest, "input_too_long", "当前草稿超出 8 KB 上限，请精简后重试", nil)
 		return
 	}
+	draftRunes := utf8.RuneCountInString(strings.TrimSpace(req.CurrentDraft))
 	style := strings.ToLower(strings.TrimSpace(req.Style))
 	if style == "" {
 		style = "structured"
@@ -267,7 +297,8 @@ func (vc *voiceConciergeManager) handleVoicePolish(w http.ResponseWriter, r *htt
 		return
 	}
 
-	// Strict 0ms RAM-only focus metadata & provider lookup (NEVER blocks on listConversationsAndTabs).
+	// Strict 0ms RAM-only focus metadata & cached route/probe lookup (NEVER blocks on listConversationsAndTabs).
+	routeProbeStart := time.Now()
 	focusSnapJSON, targetProv := vc.buildLeanPolishContextJSON(req.WTPID)
 	cands := vc.resolveCandidatesForProvider(targetProv)
 	if len(cands) == 0 || !cands[0].Config.Enabled {
@@ -279,11 +310,12 @@ func (vc *voiceConciergeManager) handleVoicePolish(w http.ResponseWriter, r *htt
 	skipProbe := vc.skipIPCheckForTest
 	vc.mu.Unlock()
 	if !skipProbe {
-		if _, ok := probeLoopbackVoiceGateway(cfgNow.APIBase); !ok {
+		if _, ok := probeLoopbackVoiceGatewayCached(cfgNow.APIBase); !ok {
 			writeVoiceJSONError(w, http.StatusServiceUnavailable, "voice_llm_unavailable", "本机模型网关未启动或不可达", nil)
 			return
 		}
 	}
+	routeProbeMs := time.Since(routeProbeStart).Milliseconds()
 
 	timeout := vc.polishTimeout
 	if timeout <= 0 {
@@ -292,10 +324,13 @@ func (vc *voiceConciergeManager) handleVoicePolish(w http.ResponseWriter, r *htt
 	polishCtx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 
+	semWaitStart := time.Now()
 	release, acquired := vc.acquirePolishSem(polishCtx)
+	semWaitMs := time.Since(semWaitStart).Milliseconds()
 	if !acquired {
 		if errors.Is(polishCtx.Err(), context.DeadlineExceeded) {
-			log.Printf("[voice] polish status=504 stage=sem_wait style=%s model=%s total_ms=%d", style, cfgNow.Model, time.Since(startAt).Milliseconds())
+			log.Printf("[voice] polish status=504 stage=sem_wait style=%s model=%s body_read_ms=%d route_probe_ms=%d sem_wait_ms=%d total_ms=%d",
+				style, cfgNow.Model, bodyReadMs, routeProbeMs, semWaitMs, time.Since(startAt).Milliseconds())
 			writeVoiceJSONError(w, http.StatusGatewayTimeout, "upstream_timeout", "需求整理超时，已保留原内容，请重试", nil)
 			return
 		}
@@ -304,18 +339,19 @@ func (vc *voiceConciergeManager) handleVoicePolish(w http.ResponseWriter, r *htt
 	}
 	defer release()
 
+	polishMaxTokens := computeVoicePolishMaxTokens(style, rawRunes, draftRunes)
 	msgs := buildVoicePolishMessages(style, rawText, req.CurrentDraft, focusSnapJSON)
 	llmStart := time.Now()
-	rawOut, err := vc.callUpstreamTextOnlyWithOpts(polishCtx, cfgNow, msgs, voicePolishMaxTokens, voicePolishTemperature)
+	rawOut, err := vc.callUpstreamTextOnlyWithOpts(polishCtx, cfgNow, msgs, polishMaxTokens, voicePolishTemperature)
 	// If the primary candidate fails (non-cancel) and a secondary candidate is configured with enough
 	// remaining time budget, seamlessly fall back once before surfacing an upstream error.
 	if err != nil && len(cands) > 1 && r.Context().Err() == nil && !errors.Is(err, context.Canceled) {
 		if dl, hasDL := polishCtx.Deadline(); !hasDL || time.Until(dl) >= 4*time.Second {
 			nextCfg := cands[1].Config
-			if nextCfg.Enabled && (skipProbe || func() bool { _, ok := probeLoopbackVoiceGateway(nextCfg.APIBase); return ok }()) {
+			if nextCfg.Enabled && (skipProbe || func() bool { _, ok := probeLoopbackVoiceGatewayCached(nextCfg.APIBase); return ok }()) {
 				log.Printf("[voice] polish primary failed model=%s err=%s -> trying fallback model=%s",
 					cfgNow.Model, scrubVoiceToolOutput(err.Error()), nextCfg.Model)
-				if fbOut, fbErr := vc.callUpstreamTextOnlyWithOpts(polishCtx, nextCfg, msgs, voicePolishMaxTokens, voicePolishTemperature); fbErr == nil {
+				if fbOut, fbErr := vc.callUpstreamTextOnlyWithOpts(polishCtx, nextCfg, msgs, polishMaxTokens, voicePolishTemperature); fbErr == nil {
 					rawOut = fbOut
 					err = nil
 					cfgNow = nextCfg
@@ -331,19 +367,19 @@ func (vc *voiceConciergeManager) handleVoicePolish(w http.ResponseWriter, r *htt
 		totalMs := time.Since(startAt).Milliseconds()
 		var netErr net.Error
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(polishCtx.Err(), context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
-			log.Printf("[voice] polish status=504 style=%s model=%s raw_runes=%d ctx_bytes=%d llm_ms=%d total_ms=%d",
-				style, cfgNow.Model, utf8.RuneCountInString(rawText), len(focusSnapJSON), llmMs, totalMs)
+			log.Printf("[voice] polish status=504 style=%s model=%s raw_runes=%d max_tokens=%d ctx_bytes=%d body_read_ms=%d route_probe_ms=%d sem_wait_ms=%d llm_ms=%d total_ms=%d",
+				style, cfgNow.Model, rawRunes, polishMaxTokens, len(focusSnapJSON), bodyReadMs, routeProbeMs, semWaitMs, llmMs, totalMs)
 			writeVoiceJSONError(w, http.StatusGatewayTimeout, "upstream_timeout", "需求整理超时，已保留原内容，请重试", nil)
 			return
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(r.Context().Err(), context.Canceled) {
-			log.Printf("[voice] polish status=499 stage=canceled style=%s model=%s llm_ms=%d total_ms=%d",
-				style, cfgNow.Model, llmMs, totalMs)
+			log.Printf("[voice] polish status=499 stage=canceled style=%s model=%s body_read_ms=%d route_probe_ms=%d sem_wait_ms=%d llm_ms=%d total_ms=%d",
+				style, cfgNow.Model, bodyReadMs, routeProbeMs, semWaitMs, llmMs, totalMs)
 			writeVoiceJSONError(w, http.StatusServiceUnavailable, "request_canceled", "请求已取消", nil)
 			return
 		}
-		log.Printf("[voice] polish status=502 style=%s model=%s raw_runes=%d ctx_bytes=%d llm_ms=%d total_ms=%d err=%s",
-			style, cfgNow.Model, utf8.RuneCountInString(rawText), len(focusSnapJSON), llmMs, totalMs, scrubVoiceToolOutput(err.Error()))
+		log.Printf("[voice] polish status=502 style=%s model=%s raw_runes=%d max_tokens=%d ctx_bytes=%d body_read_ms=%d route_probe_ms=%d sem_wait_ms=%d llm_ms=%d total_ms=%d err=%s",
+			style, cfgNow.Model, rawRunes, polishMaxTokens, len(focusSnapJSON), bodyReadMs, routeProbeMs, semWaitMs, llmMs, totalMs, scrubVoiceToolOutput(err.Error()))
 		writeVoiceJSONError(w, http.StatusBadGateway, "upstream_error", "需求整理服务暂时不可用，已保留原内容，请稍后重试", nil)
 		return
 	}
@@ -363,8 +399,8 @@ func (vc *voiceConciergeManager) handleVoicePolish(w http.ResponseWriter, r *htt
 	if latencyMs < 0 {
 		latencyMs = 0
 	}
-	log.Printf("[voice] polish status=200 style=%s model=%s raw_runes=%d ctx_bytes=%d llm_ms=%d total_ms=%d",
-		style, cfgNow.Model, utf8.RuneCountInString(rawText), len(focusSnapJSON), llmMs, latencyMs)
+	log.Printf("[voice] polish status=200 style=%s model=%s raw_runes=%d max_tokens=%d ctx_bytes=%d body_read_ms=%d route_probe_ms=%d sem_wait_ms=%d llm_ms=%d total_ms=%d",
+		style, cfgNow.Model, rawRunes, polishMaxTokens, len(focusSnapJSON), bodyReadMs, routeProbeMs, semWaitMs, llmMs, latencyMs)
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")

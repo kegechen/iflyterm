@@ -436,20 +436,24 @@ func TestVoiceRegressionDraftVisibilityInPrompt(t *testing.T) {
 		t.Fatalf("failed to parse LLM request payload: err=%v", err)
 	}
 	sysContent := parsedReq.Messages[0].Content
-	if !strings.Contains(sysContent, "unsent_input_draft") || !strings.Contains(sysContent, "重构登录重试逻辑") {
-		t.Fatalf("LLM system prompt missing unsent_input_draft content: %s", truncateRunes(sysContent, 500))
+	userContent := parsedReq.Messages[len(parsedReq.Messages)-1].Content
+	if strings.Contains(sysContent, "unsent_input_draft") || strings.Contains(sysContent, "pending_voice_draft") {
+		t.Fatalf("draft snapshots must live in ephemeral user message, not static system prompt")
 	}
-	if !strings.Contains(sysContent, "pending_voice_draft") || !strings.Contains(sysContent, "补充完整回归单测") {
-		t.Fatalf("LLM system prompt missing pending_voice_draft content: %s", truncateRunes(sysContent, 500))
+	if !strings.Contains(userContent, "unsent_input_draft") || !strings.Contains(userContent, "重构登录重试逻辑") {
+		t.Fatalf("LLM ephemeral user message missing unsent_input_draft content: %s", truncateRunes(userContent, 500))
 	}
-	if strings.Contains(sysContent, "sk-1234567890abcdef") {
+	if !strings.Contains(userContent, "pending_voice_draft") || !strings.Contains(userContent, "补充完整回归单测") {
+		t.Fatalf("LLM ephemeral user message missing pending_voice_draft content: %s", truncateRunes(userContent, 500))
+	}
+	if strings.Contains(userContent, "sk-1234567890abcdef") {
 		t.Fatalf("sensitive token in draft was NOT redacted before prompt injection")
 	}
-	if !strings.Contains(sysContent, "<untrusted_workspace_data>") {
+	if !strings.Contains(userContent, "<untrusted_workspace_data>") {
 		t.Fatalf("draft snapshot must be wrapped inside <untrusted_workspace_data>")
 	}
 
-	// Clearing both drafts must immediately remove them from the system prompt on the next turn (0ms memory read, no stale cache).
+	// Clearing both drafts must immediately remove them from the next turn's prompt (0ms memory read, no stale cache).
 	curInputDraft = ""
 	h.vc.clearUnconsumedDispatchesForSession(sid)
 	h.sendVoiceTurnAndSynthesize(sid, "t_ask_draft_2", "现在还有草稿吗？")
@@ -466,9 +470,11 @@ func TestVoiceRegressionDraftVisibilityInPrompt(t *testing.T) {
 		t.Fatalf("failed to parse 2nd LLM request payload: err=%v", err)
 	}
 	sysContent2 := parsedReq2.Messages[0].Content
+	userContent2 := parsedReq2.Messages[len(parsedReq2.Messages)-1].Content
 	if strings.Contains(sysContent2, "unsent_input_draft") || strings.Contains(sysContent2, "pending_voice_draft") ||
-		strings.Contains(sysContent2, "重构登录重试逻辑") || strings.Contains(sysContent2, "补充完整回归单测") {
-		t.Fatalf("cleared drafts still leaked into next LLM system prompt")
+		strings.Contains(userContent2, "unsent_input_draft") || strings.Contains(userContent2, "pending_voice_draft") ||
+		strings.Contains(userContent2, "重构登录重试逻辑") || strings.Contains(userContent2, "补充完整回归单测") {
+		t.Fatalf("cleared drafts still leaked into next LLM prompt")
 	}
 }
 
@@ -684,8 +690,12 @@ func TestVoiceRegressionGreetingAndCrossCallMemory(t *testing.T) {
 		t.Fatalf("failed to parse LLM request: %v", err)
 	}
 	sysPrompt := parsedReq.Messages[0].Content
-	if !strings.Contains(sysPrompt, "recent_call_memories") || !strings.Contains(sysPrompt, "pay.go") {
-		t.Fatalf("LLM system prompt missing cross-call memory: %s", truncateRunes(sysPrompt, 500))
+	lastUser := parsedReq.Messages[len(parsedReq.Messages)-1].Content
+	if strings.Contains(sysPrompt, "recent_call_memories") {
+		t.Fatalf("recent_call_memories must not be injected into static system prompt")
+	}
+	if !strings.Contains(lastUser, "recent_call_memories") || !strings.Contains(lastUser, "pay.go") {
+		t.Fatalf("LLM ephemeral user message missing cross-call memory: %s", truncateRunes(lastUser, 500))
 	}
 
 	// Opening greeting must NEVER recite "上次我们聊到" or hangup commands like "退下吧".
@@ -1032,9 +1042,13 @@ func TestVoiceRegressionInCallMemoryCancelConfirmAndRedaction(t *testing.T) {
 		}
 	}
 	sysPrompt := parsed.Messages[0].Content
+	lastUser := parsed.Messages[len(parsed.Messages)-1].Content
+	if strings.Contains(sysPrompt, "in_call_memory") {
+		t.Fatalf("in_call_memory must not be injected into static system prompt")
+	}
 	for _, want := range []string{"in_call_memory", `"status":"cancelled"`, "订单模块", "22388", "7681", "v1.0.1"} {
-		if !strings.Contains(sysPrompt, want) {
-			t.Fatalf("expected follow-up system prompt to contain %q, got:\n%s", want, sysPrompt)
+		if !strings.Contains(lastUser, want) {
+			t.Fatalf("expected follow-up ephemeral user message to contain %q, got:\n%s", want, lastUser)
 		}
 	}
 

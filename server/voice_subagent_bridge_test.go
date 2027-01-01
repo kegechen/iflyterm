@@ -328,7 +328,10 @@ func TestPlanAEnhancedContextInjectionAndToolFiller(t *testing.T) {
 	}
 	foundInjected := false
 	for _, m := range decodedReq.Messages {
-		if m.Role == "system" &&
+		if m.Role == "system" && strings.Contains(m.Content, "请修复下载管理的 APK 详情解析") {
+			t.Fatalf("dynamic focus snapshot must not be injected into static system prompt")
+		}
+		if m.Role == "user" &&
 			strings.Contains(m.Content, "请修复下载管理的 APK 详情解析") &&
 			strings.Contains(m.Content, "<untrusted_workspace_data>") {
 			foundInjected = true

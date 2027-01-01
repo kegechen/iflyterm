@@ -22,6 +22,7 @@ func TestVoiceLongTermProfileCumulativeLearningAndGreeting(t *testing.T) {
 	memoryPath := filepath.Join(tmpDir, voiceMemoryFileName)
 
 	var seenPrompts []string
+	var seenUserMsgs []string
 	var promptMu sync.Mutex
 	callNum := 0
 
@@ -38,6 +39,7 @@ func TestVoiceLongTermProfileCumulativeLearningAndGreeting(t *testing.T) {
 		cur := callNum
 		if len(body.Messages) > 0 {
 			seenPrompts = append(seenPrompts, body.Messages[0].Content)
+			seenUserMsgs = append(seenUserMsgs, body.Messages[len(body.Messages)-1].Content)
 		}
 		promptMu.Unlock()
 
@@ -205,11 +207,18 @@ func TestVoiceLongTermProfileCumulativeLearningAndGreeting(t *testing.T) {
 
 	promptMu.Lock()
 	lastPrompt := seenPrompts[len(seenPrompts)-1]
+	lastUser := seenUserMsgs[len(seenUserMsgs)-1]
 	promptMu.Unlock()
-	for _, want := range []string{"long_term_user_profile", "老陈", "上大招", "开车时每次播报不超过两句话", "recent_call_memories"} {
-		if !strings.Contains(lastPrompt, want) {
-			t.Fatalf("expected call 2 system prompt to contain %q, got:\n%s", want, lastPrompt)
+	if !strings.Contains(lastPrompt, "开车时每次播报不超过两句话") {
+		t.Fatalf("expected call 2 static system prompt to retain voice_persona.md habit, got:\n%s", lastPrompt)
+	}
+	for _, wantDyn := range []string{"long_term_user_profile", "老陈", "上大招", "recent_call_memories"} {
+		if !strings.Contains(lastUser, wantDyn) {
+			t.Fatalf("expected call 2 ephemeral user message to contain dynamic snapshot %q, got:\n%s", wantDyn, lastUser)
 		}
+	}
+	if strings.Contains(lastPrompt, "long_term_user_profile") || strings.Contains(lastPrompt, "recent_call_memories") {
+		t.Fatalf("dynamic profile/memory snapshots must not be appended to static system prompt")
 	}
 
 	// Verify remove action works cleanly
