@@ -26,6 +26,7 @@ func newTestRoundtableHarness(t *testing.T) (*roundtableManager, *agyManager, *h
 	}
 	mgr.SetUINonces(newFedUINonceManager())
 	rtMgr := newRoundtableManager(dir, mgr, nil)
+	t.Cleanup(func() { rtMgr.Close() })
 	rtMgr.nowFn = func() time.Time {
 		clockMu.Lock()
 		defer clockMu.Unlock()
@@ -289,6 +290,7 @@ func TestRoundtableRound1FanOutBusyQueuePeerReplyAndPersist(t *testing.T) {
 
 	// Verify persistence reload from disk.
 	reloaded := newRoundtableManager(strings.TrimSuffix(rtMgr.path, "roundtables.json"), nil, nil)
+	defer reloaded.Close()
 	if got, ok := reloaded.Get(rt.RoundtableID); !ok || len(got.Messages) != len(getResp.Roundtable.Messages) {
 		t.Fatalf("failed to reload persisted roundtable from roundtables.json")
 	}
@@ -996,6 +998,7 @@ func TestRoundtableCreateByAliasWithRealAgyManager(t *testing.T) {
 
 	// Wire real roundtableManager WITHOUT mocking rtMgr.listTabsFn!
 	rtMgr := newRoundtableManager(dir, mgr, nil)
+	t.Cleanup(func() { rtMgr.Close() })
 	rtMgr.isAliveFn = func(pid uint32) bool { return pid == archPID || pid == testPID }
 	rtMgr.deliverSeatFn = func(ctx context.Context, seat RoundtableSeat, reqID, prompt string, env *PeerEnvelope) roundtableDeliverResult {
 		return roundtableDeliverResult{Delivered: true}
@@ -1110,6 +1113,7 @@ func TestRoundtableP0RealDeliverChainNoMock(t *testing.T) {
 	t.Cleanup(func() { directSendPromptFn = origDirectSend })
 
 	rtMgr := newRoundtableManager(dir, mgr, func(uint32) string { return "" })
+	t.Cleanup(func() { rtMgr.Close() })
 	rtMgr.isAliveFn = func(pid uint32) bool { return pid == pid1 || pid == pid2 }
 	mgr.roundtables = rtMgr
 
@@ -1228,6 +1232,7 @@ func TestRoundtableP0RealDeliverFailureAndDropImmediateExit(t *testing.T) {
 	t.Cleanup(func() { directSendPromptFn = origDirectSend })
 
 	rtMgr := newRoundtableManager(dir, mgr, func(uint32) string { return "" })
+	t.Cleanup(func() { rtMgr.Close() })
 	rtMgr.isAliveFn = func(pid uint32) bool { return pid == pid1 || pid == pid2 }
 	mgr.roundtables = rtMgr
 
@@ -1428,6 +1433,7 @@ func TestRoundtableP0RealPeerMailboxEnqueueDrainAndCallback(t *testing.T) {
 	clockNow := time.Now()
 	var clockMu sync.Mutex
 	rtMgr := newRoundtableManager(dir, mgr, getTitle)
+	t.Cleanup(func() { rtMgr.Close() })
 	rtMgr.isAliveFn = func(pid uint32) bool { return pid == pidBusy || pid == pidIdle }
 	rtMgr.nowFn = func() time.Time {
 		clockMu.Lock()
@@ -1860,7 +1866,7 @@ func TestRoundtableV2InterjectFollowupTargetedLimitsAndGuards(t *testing.T) {
 		t.Fatalf("converge R1 failed: %d", convSt)
 	}
 
-	// 3. Temp Web gateway: trigger_round=true -> 403 forbidden_in_temp_web; trigger_round=false -> 200 OK.
+	// 3. Temp Web gateway: BOTH trigger_round=true and trigger_round=false MUST return 403 forbidden_in_temp_web (P1-1).
 	withTempWeb := func(r *http.Request) *http.Request {
 		return r.WithContext(context.WithValue(r.Context(), relayDeviceCtxKey, RelayAuthContext{
 			Transport:    RelayTransportWeb,
@@ -1873,8 +1879,8 @@ func TestRoundtableV2InterjectFollowupTargetedLimitsAndGuards(t *testing.T) {
 		t.Fatalf("expected 403 forbidden_in_temp_web on temp web interject trigger_round=true, got %d %s", wTempBlock.Code, wTempBlock.Body.String())
 	}
 	wTempNote := postInterject(`{"content":"公网仅记录备注","trigger_round":false}`, withTempWeb)
-	if wTempNote.Code != http.StatusOK {
-		t.Fatalf("expected 200 for temp web trigger_round=false, got %d %s", wTempNote.Code, wTempNote.Body.String())
+	if wTempNote.Code != http.StatusForbidden || !strings.Contains(wTempNote.Body.String(), "forbidden_in_temp_web") {
+		t.Fatalf("expected 403 forbidden_in_temp_web for temp web trigger_round=false, got %d %s", wTempNote.Code, wTempNote.Body.String())
 	}
 
 	// 4. DONE -> targeted @小二 interject opens Round 2 (phase="followup"), marks @架构师 "skipped",
@@ -2092,4 +2098,811 @@ func TestRoundtableV2RetrySingleSeatIdempotencyAndGuards(t *testing.T) {
 	if finalRT.Seats[0].State != roundtableSeatReplied || finalRT.Seats[0].ReplyCount != 1 {
 		t.Fatalf("expected retried s1 to reach replied state, got %+v", finalRT.Seats[0])
 	}
+}
+
+// ============================================================================
+// Go Track 1 Final Red-Team Regression Tests (P1-1, P1-2, P1-3 + P2-1..P2-5)
+// ============================================================================
+
+// P1-1 regression:
+// 1. Temp Web POST /interject returns 403 forbidden_in_temp_web for BOTH trigger_round=true and false.
+// 2. Non-trigger note interjects are capped at roundtableMaxNoteInterjects (16) -> 409 interject_limit_reached.
+// 3. Total messages are capped at roundtableMaxMessages (80) for user /interject, WITHOUT blocking Converge/Stop.
+func TestRoundtableP1_1InterjectLimitsAndTempWebBlock(t *testing.T) {
+	rtMgr, _, mux, _ := newTestRoundtableHarness(t)
+	rtMgr.deliverSeatFn = func(ctx context.Context, seat RoundtableSeat, reqID, prompt string, env *PeerEnvelope) roundtableDeliverResult {
+		return roundtableDeliverResult{Delivered: true}
+	}
+	rtMgr.summarizeFn = func(ctx context.Context, rt *CollabRoundtable) (*RoundtableSummaryCard, error) {
+		return buildRuleFallbackSummaryCard(rt), nil
+	}
+
+	rt, st, _, _ := rtMgr.Create(context.Background(), createRoundtableRequest{
+		Topic:        "P1-1 无界消息 DoS 与 Temp Web 封堵测试",
+		Selectors:    []string{"@架构师", "@小二"},
+		MaxRounds:    1,
+		AutoAdvance:  boolPtr(false),
+		AutoConverge: boolPtr(false),
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create failed: %d", st)
+	}
+
+	withTempWeb := func(r *http.Request) *http.Request {
+		return r.WithContext(context.WithValue(r.Context(), relayDeviceCtxKey, RelayAuthContext{
+			Transport:    RelayTransportWeb,
+			WebSessionID: "web-temp-p11",
+			GatewayFP:    "gw-fp-p11",
+		}))
+	}
+	for _, body := range []string{
+		`{"content":"temp web trigger true","trigger_round":true}`,
+		`{"content":"temp web trigger false","trigger_round":false}`,
+	} {
+		req := withTempWeb(httptest.NewRequest(http.MethodPost, "/api/collab/roundtables/"+rt.RoundtableID+"/interject", strings.NewReader(body)))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "forbidden_in_temp_web") {
+			t.Fatalf("Temp Web /interject (%s) expected 403 forbidden_in_temp_web, got %d %s", body, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 16 non-trigger notes succeed; 17th MUST return 409 interject_limit_reached.
+	for i := 1; i <= roundtableMaxNoteInterjects; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/collab/roundtables/"+rt.RoundtableID+"/interject",
+			strings.NewReader(`{"content":"常规备注","trigger_round":false}`))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("note #%d failed: %d %s", i, rec.Code, rec.Body.String())
+		}
+	}
+	req17 := httptest.NewRequest(http.MethodPost, "/api/collab/roundtables/"+rt.RoundtableID+"/interject",
+		strings.NewReader(`{"content":"超限第17条备注","trigger_round":false}`))
+	rec17 := httptest.NewRecorder()
+	mux.ServeHTTP(rec17, req17)
+	if rec17.Code != http.StatusConflict || !strings.Contains(rec17.Body.String(), "interject_limit_reached") {
+		t.Fatalf("17th note expected 409 interject_limit_reached, got %d %s", rec17.Code, rec17.Body.String())
+	}
+
+	// Create a second roundtable and fill its Messages to roundtableMaxMessages (80).
+	rt2, st2, _, _ := rtMgr.Create(context.Background(), createRoundtableRequest{
+		Topic:        "P1-1 总消息上限验证",
+		Selectors:    []string{"@架构师", "@小二"},
+		MaxRounds:    1,
+		AutoAdvance:  boolPtr(false),
+		AutoConverge: boolPtr(false),
+	})
+	if st2 != http.StatusCreated {
+		t.Fatalf("create rt2 failed: %d", st2)
+	}
+	rtMgr.OnPeerReply(rt2.Seats[0].LastReqID, "意见1", rt2.Seats[0].WTPID, rt2.Seats[0].ConversationID, true)
+	rtMgr.OnPeerReply(rt2.Seats[1].LastReqID, "意见2", rt2.Seats[1].WTPID, rt2.Seats[1].ConversationID, true)
+
+	rtMgr.mu.Lock()
+	cur2 := rtMgr.items[rt2.RoundtableID]
+	for len(cur2.Messages) < roundtableMaxMessages {
+		cur2.Messages = append(cur2.Messages, RoundtableMessage{
+			MsgID: "m_pad", Round: 1, Kind: "system", Content: "pad", CreatedAtMs: cur2.CreatedAtMs,
+		})
+	}
+	rtMgr.mu.Unlock()
+
+	for _, body := range []string{
+		`{"content":"总消息超限备注","trigger_round":false}`,
+		`{"content":"总消息超限续轮","trigger_round":true}`,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/collab/roundtables/"+rt2.RoundtableID+"/interject", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "interject_limit_reached") {
+			t.Fatalf("message cap (%s) expected 409 interject_limit_reached, got %d %s", body, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Converge MUST still succeed and append its summary message even when len(Messages) >= 80!
+	doneRT, convSt, convCode, _ := rtMgr.Converge(context.Background(), rt2.RoundtableID)
+	if convSt != http.StatusOK || convCode != "" || doneRT.Status != roundtableStatusDone {
+		t.Fatalf("Converge must NOT be blocked by roundtableMaxMessages: status=%d code=%s rt=%+v", convSt, convCode, doneRT)
+	}
+	// Stop on rt (already at note cap) MUST also succeed!
+	stoppedRT, _, _, stopSt, stopCode, _ := rtMgr.Stop(rt.RoundtableID, false)
+	if stopSt != http.StatusOK || stopCode != "" || stoppedRT.Status != roundtableStatusStopped {
+		t.Fatalf("Stop must NOT be blocked by note cap: status=%d code=%s", stopSt, stopCode)
+	}
+
+	// Verify mixed followup interjects + non-trigger notes & legacy JSON without note_interject_count.
+	legacyRT := &CollabRoundtable{
+		InterjectCount:     2,
+		NoteInterjectCount: 0, // simulating pre-v2.1 JSON without persisted note_interject_count
+		Messages: []RoundtableMessage{
+			{Kind: "topic"},
+			{Kind: "user_interject"}, // followup 1
+			{Kind: "user_interject"}, // followup 2
+			{Kind: "user_interject"}, // note 1
+			{Kind: "user_interject"}, // note 2
+			{Kind: "user_interject"}, // note 3
+		},
+	}
+	if gotNotes := countRoundtableNoteInterjects(legacyRT); gotNotes != 3 {
+		t.Fatalf("expected legacy derived note count=3 (5 user_interject - 2 followup), got %d", gotNotes)
+	}
+}
+
+// P1-2 regression:
+// 1. Single-seat retry capped at roundtableMaxSeatRetries (5) -> 6th returns 409 retry_limit_reached.
+// 2. Absolute lifetime ceiling (CreatedAtMs + 30m) clamps RetrySeat/Interject TTL/RoundDeadlineMs and rejects at >=30m.
+// 3. Repeated RetrySeat derives child ctx from a single root roundCtx without chaining roundCancels,
+//    and Stop() immediately cancels all active retry child contexts.
+func TestRoundtableP1_2RetryLimitLifetimeCeilingAndNonChainedCancel(t *testing.T) {
+	rtMgr, _, mux, advance := newTestRoundtableHarness(t)
+
+	// Part A: Retry limit (max 5 retries per seat) + non-chaining root context verification.
+	var retryCtxMu sync.Mutex
+	var capturedRetryCtxs []context.Context
+	retryRelease := make(chan struct{})
+	retryEntered := make(chan struct{}, 2)
+
+	failMode := true
+	blockMode := false
+	var modeMu sync.Mutex
+
+	rtMgr.deliverSeatFn = func(ctx context.Context, seat RoundtableSeat, reqID, prompt string, env *PeerEnvelope) roundtableDeliverResult {
+		modeMu.Lock()
+		isFail := failMode && seat.SeatID == "s1"
+		isBlock := blockMode && seat.SeatID == "s1"
+		modeMu.Unlock()
+		if isBlock {
+			retryCtxMu.Lock()
+			capturedRetryCtxs = append(capturedRetryCtxs, ctx)
+			retryCtxMu.Unlock()
+			retryEntered <- struct{}{}
+			select {
+			case <-ctx.Done():
+				return roundtableDeliverResult{Err: ctx.Err()}
+			case <-retryRelease:
+				return roundtableDeliverResult{Delivered: true}
+			}
+		}
+		if isFail {
+			return roundtableDeliverResult{Err: errors.New("seat offline")}
+		}
+		return roundtableDeliverResult{Delivered: true}
+	}
+
+	rt, st, _, _ := rtMgr.Create(context.Background(), createRoundtableRequest{
+		Topic:        "P1-2 重试上限与非链式上下文测试",
+		Selectors:    []string{"@架构师", "@小二"},
+		MaxRounds:    1,
+		AutoAdvance:  boolPtr(false),
+		AutoConverge: boolPtr(false),
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create failed: %d", st)
+	}
+
+	waitSeatFailed := func(rtID string) {
+		t.Helper()
+		dl := time.Now().Add(2 * time.Second)
+		for time.Now().Before(dl) {
+			cur, _ := rtMgr.Get(rtID)
+			if cur != nil && cur.Seats[0].State == roundtableSeatFailed {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for s1 to reach failed state")
+	}
+	waitSeatFailed(rt.RoundtableID)
+
+	rtMgr.mu.Lock()
+	rootCtx0 := rtMgr.roundContexts[rt.RoundtableID]
+	rtMgr.mu.Unlock()
+	if rootCtx0 == nil {
+		t.Fatalf("expected root roundContext to be recorded on Create")
+	}
+
+	// Perform 4 quick failing retries (attempts 1..4) and verify rootCtx stays identical (no chaining).
+	for attempt := 1; attempt <= roundtableMaxSeatRetries-1; attempt++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/collab/roundtables/"+rt.RoundtableID+"/seats/s1/retry", nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("retry attempt #%d failed: %d %s", attempt, rec.Code, rec.Body.String())
+		}
+		rtMgr.mu.Lock()
+		curRootCtx := rtMgr.roundContexts[rt.RoundtableID]
+		rtMgr.mu.Unlock()
+		if curRootCtx != rootCtx0 {
+			t.Fatalf("retry attempt #%d unexpectedly replaced root roundContext", attempt)
+		}
+		waitSeatFailed(rt.RoundtableID)
+	}
+
+	// 5th retry blocks inside deliverSeatFn so we can prove cancelling root roundCancel cancels child retryCtx immediately!
+	modeMu.Lock()
+	blockMode = true
+	failMode = false
+	modeMu.Unlock()
+	req5 := httptest.NewRequest(http.MethodPost, "/api/collab/roundtables/"+rt.RoundtableID+"/seats/s1/retry", nil)
+	rec5 := httptest.NewRecorder()
+	mux.ServeHTTP(rec5, req5)
+	if rec5.Code != http.StatusOK {
+		t.Fatalf("retry attempt #5 failed: %d %s", rec5.Code, rec5.Body.String())
+	}
+	select {
+	case <-retryEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("retry #5 did not enter deliverSeatFn")
+	}
+
+	// Stop() cancels root roundCancel -> MUST immediately cancel the active retry #5 child context!
+	_, _, _, stopSt, _, _ := rtMgr.Stop(rt.RoundtableID, false)
+	if stopSt != http.StatusOK {
+		t.Fatalf("Stop failed: %d", stopSt)
+	}
+	retryCtxMu.Lock()
+	c5 := capturedRetryCtxs[0]
+	retryCtxMu.Unlock()
+	select {
+	case <-c5.Done():
+	case <-time.After(1 * time.Second):
+		t.Fatalf("P1-2 VIOLATION: cancelling root roundCancel did not cancel active retry child ctx")
+	}
+	close(retryRelease)
+
+	// Mark s1 failed manually to test the 6th retry -> MUST return 409 retry_limit_reached!
+	rtMgr.mu.Lock()
+	rtMgr.items[rt.RoundtableID].Seats[0].State = roundtableSeatFailed
+	rtMgr.mu.Unlock()
+	req6 := httptest.NewRequest(http.MethodPost, "/api/collab/roundtables/"+rt.RoundtableID+"/seats/s1/retry", nil)
+	rec6 := httptest.NewRecorder()
+	mux.ServeHTTP(rec6, req6)
+	if rec6.Code != http.StatusConflict || !strings.Contains(rec6.Body.String(), "retry_limit_reached") {
+		t.Fatalf("6th retry expected 409 retry_limit_reached, got %d %s", rec6.Code, rec6.Body.String())
+	}
+
+	// Part B: 30-minute absolute lifetime ceiling clamps RetrySeat & Interject and rejects once >=30m.
+	modeMu.Lock()
+	blockMode = false
+	failMode = true
+	modeMu.Unlock()
+
+	rtLife, stLife, _, _ := rtMgr.Create(context.Background(), createRoundtableRequest{
+		Topic:           "P1-2 30 分钟绝对寿命天花板测试",
+		Selectors:       []string{"@架构师", "@小二"},
+		MaxRounds:       1,
+		AutoAdvance:     boolPtr(false),
+		AutoConverge:    boolPtr(false),
+		RoundTimeoutSec: 180,
+	})
+	if stLife != http.StatusCreated {
+		t.Fatalf("create rtLife failed: %d", stLife)
+	}
+	waitSeatFailed(rtLife.RoundtableID)
+	absCeilingMs := rtLife.CreatedAtMs + roundtableMaxAbsoluteLifetime.Milliseconds()
+
+	// Advance +28m (2m left before 30m ceiling). RetrySeat MUST clamp RoundDeadlineMs to absCeilingMs (NOT +180s)!
+	advance(28 * time.Minute)
+	snap28, _, _, rSt28, rCode28, _ := rtMgr.RetrySeat(context.Background(), rtLife.RoundtableID, "s1")
+	if rSt28 != http.StatusOK || rCode28 != "" {
+		t.Fatalf("RetrySeat at T+28m should succeed, got %d %s", rSt28, rCode28)
+	}
+	if snap28.RoundDeadlineMs != absCeilingMs {
+		t.Fatalf("expected RoundDeadlineMs clamped to CreatedAtMs+30m (%d), got %d", absCeilingMs, snap28.RoundDeadlineMs)
+	}
+	waitSeatFailed(rtLife.RoundtableID)
+
+	// Advance another +2m -> now at T+30m (reached absolute lifetime ceiling).
+	// Both RetrySeat and Interject(trigger_round=true) MUST reject with 409 roundtable_lifetime_exceeded!
+	advance(2 * time.Minute)
+	_, _, _, rSt30, rCode30, _ := rtMgr.RetrySeat(context.Background(), rtLife.RoundtableID, "s1")
+	if rSt30 != http.StatusConflict || rCode30 != "roundtable_lifetime_exceeded" {
+		t.Fatalf("RetrySeat at T+30m expected 409 roundtable_lifetime_exceeded, got %d %s", rSt30, rCode30)
+	}
+	// Mark seats replied to verify Interject(trigger_round=true) is also rejected at T+30m.
+	rtMgr.mu.Lock()
+	rtMgr.items[rtLife.RoundtableID].Seats[0].State = roundtableSeatReplied
+	rtMgr.items[rtLife.RoundtableID].Seats[1].State = roundtableSeatReplied
+	rtMgr.mu.Unlock()
+	_, _, _, ijSt30, ijCode30, _ := rtMgr.Interject(context.Background(), rtLife.RoundtableID, interjectRoundtableRequest{
+		Content:      "超时后强行续轮",
+		TriggerRound: boolPtr(true),
+	})
+	if ijSt30 != http.StatusConflict || ijCode30 != "roundtable_lifetime_exceeded" {
+		t.Fatalf("Interject at T+30m expected 409 roundtable_lifetime_exceeded, got %d %s", ijSt30, ijCode30)
+	}
+}
+
+// P1-3 regression:
+// Proactive background time.Timer settlement WITHOUT any HTTP GET/List polling:
+// 1. All-silent round naturally settles to TIMED_OUT and pushes WS roundtable_updated.
+// 2. Partial-reply round naturally settles via timer -> triggers AutoConverge -> DONE + summary_card over WS.
+// 3. Partial-reply round with 2 replied + 1 silent and AutoAdvance=true naturally advances to Round 2 via timer.
+// 4. Stop and Converge cancel active timers cleanly without stray fires.
+// 5. Persisted RUNNING roundtable recovered by loadLocked() auto-settles via timer.
+func TestRoundtableP1_3BackgroundTimerSettlementBroadcastAndCleanup(t *testing.T) {
+	dir := t.TempDir()
+	mgr := &agyManager{
+		queues: newAgyQueueStore(filepath.Join(dir, "queues.json")),
+	}
+	mgr.SetUINonces(newFedUINonceManager())
+	rtMgr := newRoundtableManager(dir, mgr, nil)
+	t.Cleanup(func() { rtMgr.Close() })
+	// Use real wall-clock time.Now so time.AfterFunc fires naturally!
+	rtMgr.nowFn = time.Now
+	rtMgr.isAliveFn = func(pid uint32) bool { return pid >= 1001 && pid <= 1003 }
+	rtMgr.listTabsFn = func() []AgyTabSummary {
+		return []AgyTabSummary{
+			{WTPID: 1001, ConversationID: "11111111-1111-1111-1111-111111111111", Alias: "架构师", Provider: "agy"},
+			{WTPID: 1002, ConversationID: "22222222-2222-2222-2222-222222222222", Alias: "小二", Provider: "agy"},
+			{WTPID: 1003, ConversationID: "33333333-3333-3333-3333-333333333333", Alias: "小喽喽", Provider: "claude"},
+		}
+	}
+	rtMgr.deliverSeatFn = func(ctx context.Context, seat RoundtableSeat, reqID, prompt string, env *PeerEnvelope) roundtableDeliverResult {
+		return roundtableDeliverResult{Delivered: true}
+	}
+	rtMgr.summarizeFn = func(ctx context.Context, rt *CollabRoundtable) (*RoundtableSummaryCard, error) {
+		return &RoundtableSummaryCard{
+			Consensus:             []string{"后台定时器自动收敛成功"},
+			Divergences:           []RoundtableDivergence{},
+			DecisionsNeeded:       []string{"无"},
+			RecommendedNextAction: "完成",
+			GeneratedBy:           "voice_llm",
+		}, nil
+	}
+
+	evCh, unsub := mgr.subscribeEvents()
+	defer unsub()
+
+	waitEvent := func(rtID string, match func(map[string]any) bool) map[string]any {
+		t.Helper()
+		timeout := time.After(3 * time.Second)
+		for {
+			select {
+			case raw := <-evCh:
+				var ev map[string]any
+				if err := json.Unmarshal(raw, &ev); err != nil {
+					continue
+				}
+				if ev["type"] == "roundtable_updated" && ev["roundtable_id"] == rtID && match(ev) {
+					return ev
+				}
+			case <-timeout:
+				t.Fatalf("timed out waiting for WS roundtable_updated matching condition for %s", rtID)
+			}
+		}
+	}
+
+	// 1. All-silent round: shorten deadline to 120ms and wait purely on WS (ZERO GET/List calls!).
+	rt1, st1, _, _ := rtMgr.Create(context.Background(), createRoundtableRequest{
+		Topic:        "后台定时器全员超时测试",
+		Selectors:    []string{"@架构师", "@小二"},
+		MaxRounds:    1,
+		AutoAdvance:  boolPtr(false),
+		AutoConverge: boolPtr(false),
+	})
+	if st1 != http.StatusCreated {
+		t.Fatalf("create rt1 failed: %d", st1)
+	}
+	rtMgr.mu.Lock()
+	rtMgr.items[rt1.RoundtableID].RoundDeadlineMs = time.Now().Add(120 * time.Millisecond).UnixMilli()
+	rtMgr.scheduleRoundTimeoutLocked(rtMgr.items[rt1.RoundtableID])
+	rtMgr.mu.Unlock()
+
+	evTimedOut := waitEvent(rt1.RoundtableID, func(ev map[string]any) bool {
+		return ev["status"] == roundtableStatusTimedOut
+	})
+	if lm, ok := evTimedOut["latest_message"].(map[string]any); !ok || lm == nil || !strings.Contains(lm["content"].(string), "自动结束") {
+		t.Fatalf("expected TIMED_OUT WS event to carry system timeout message, got %+v", evTimedOut)
+	}
+
+	// 2. Partial reply + AutoConverge=true: 1 seat replies, 1 silent -> timer auto-triggers Converge -> DONE over WS!
+	rt2, st2, _, _ := rtMgr.Create(context.Background(), createRoundtableRequest{
+		Topic:        "后台定时器自动收敛测试",
+		Selectors:    []string{"@架构师", "@小二"},
+		MaxRounds:    1,
+		AutoAdvance:  boolPtr(false),
+		AutoConverge: boolPtr(true),
+	})
+	if st2 != http.StatusCreated {
+		t.Fatalf("create rt2 failed: %d", st2)
+	}
+	rtMgr.OnPeerReply(rt2.Seats[0].LastReqID, "唯一回复观点", rt2.Seats[0].WTPID, rt2.Seats[0].ConversationID, true)
+	rtMgr.mu.Lock()
+	rtMgr.items[rt2.RoundtableID].RoundDeadlineMs = time.Now().Add(120 * time.Millisecond).UnixMilli()
+	rtMgr.scheduleRoundTimeoutLocked(rtMgr.items[rt2.RoundtableID])
+	rtMgr.mu.Unlock()
+
+	evDone := waitEvent(rt2.RoundtableID, func(ev map[string]any) bool {
+		return ev["status"] == roundtableStatusDone && ev["summary_card"] != nil
+	})
+	if evDone["status"] != roundtableStatusDone {
+		t.Fatalf("expected auto-converge DONE via timer, got %+v", evDone)
+	}
+
+	// 3. Partial reply (2 replied, 1 silent) + AutoAdvance=true + MaxRounds=2 -> timer auto-advances to Round 2!
+	rt3, st3, _, _ := rtMgr.Create(context.Background(), createRoundtableRequest{
+		Topic:        "后台定时器自动推进测试",
+		Selectors:    []string{"@架构师", "@小二", "@小喽喽"},
+		MaxRounds:    2,
+		AutoAdvance:  boolPtr(true),
+		AutoConverge: boolPtr(false),
+	})
+	if st3 != http.StatusCreated {
+		t.Fatalf("create rt3 failed: %d", st3)
+	}
+	rtMgr.OnPeerReply(rt3.Seats[0].LastReqID, "R1 席1", rt3.Seats[0].WTPID, rt3.Seats[0].ConversationID, true)
+	rtMgr.OnPeerReply(rt3.Seats[1].LastReqID, "R1 席2", rt3.Seats[1].WTPID, rt3.Seats[1].ConversationID, true)
+	rtMgr.mu.Lock()
+	rtMgr.items[rt3.RoundtableID].RoundDeadlineMs = time.Now().Add(120 * time.Millisecond).UnixMilli()
+	rtMgr.scheduleRoundTimeoutLocked(rtMgr.items[rt3.RoundtableID])
+	rtMgr.mu.Unlock()
+
+	evR2 := waitEvent(rt3.RoundtableID, func(ev map[string]any) bool {
+		cr, _ := ev["current_round"].(float64)
+		return int(cr) == 2
+	})
+	if int(evR2["current_round"].(float64)) != 2 {
+		t.Fatalf("expected timer to auto-advance to R2, got %+v", evR2)
+	}
+
+	// 4. Stop & Converge cancel active timers cleanly (no stray fire after 220ms).
+	rtStop, _, _, _ := rtMgr.Create(context.Background(), createRoundtableRequest{
+		Topic:        "Stop 清理定时器测试",
+		Selectors:    []string{"@架构师", "@小二"},
+		AutoAdvance:  boolPtr(false),
+		AutoConverge: boolPtr(false),
+	})
+	rtMgr.mu.Lock()
+	rtMgr.items[rtStop.RoundtableID].RoundDeadlineMs = time.Now().Add(100 * time.Millisecond).UnixMilli()
+	rtMgr.scheduleRoundTimeoutLocked(rtMgr.items[rtStop.RoundtableID])
+	rtMgr.mu.Unlock()
+	stoppedSnap, _, _, stopCode, _, _ := rtMgr.Stop(rtStop.RoundtableID, false)
+	if stopCode != http.StatusOK {
+		t.Fatalf("Stop failed: %d", stopCode)
+	}
+	stopSeq := stoppedSnap.EventSeq
+
+	rtConv, _, _, _ := rtMgr.Create(context.Background(), createRoundtableRequest{
+		Topic:        "Converge 清理定时器测试",
+		Selectors:    []string{"@架构师", "@小二"},
+		AutoAdvance:  boolPtr(false),
+		AutoConverge: boolPtr(false),
+	})
+	rtMgr.mu.Lock()
+	rtMgr.items[rtConv.RoundtableID].RoundDeadlineMs = time.Now().Add(100 * time.Millisecond).UnixMilli()
+	rtMgr.scheduleRoundTimeoutLocked(rtMgr.items[rtConv.RoundtableID])
+	rtMgr.mu.Unlock()
+	convSnap, convCode, _, _ := rtMgr.Converge(context.Background(), rtConv.RoundtableID)
+	if convCode != http.StatusOK {
+		t.Fatalf("Converge failed: %d", convCode)
+	}
+	convSeq := convSnap.EventSeq
+
+	rtMgr.mu.Lock()
+	_, stopHasTimer := rtMgr.deadlineTimers[rtStop.RoundtableID]
+	_, convHasTimer := rtMgr.deadlineTimers[rtConv.RoundtableID]
+	rtMgr.mu.Unlock()
+	if stopHasTimer || convHasTimer {
+		t.Fatalf("expected timers deleted on Stop/Converge: stop=%v conv=%v", stopHasTimer, convHasTimer)
+	}
+
+	time.Sleep(220 * time.Millisecond)
+	rtMgr.mu.Lock()
+	if rtMgr.items[rtStop.RoundtableID].Status != roundtableStatusStopped || rtMgr.items[rtStop.RoundtableID].EventSeq != stopSeq {
+		rtMgr.mu.Unlock()
+		t.Fatalf("stopped roundtable mutated after timer should have been cleared")
+	}
+	if rtMgr.items[rtConv.RoundtableID].Status != roundtableStatusDone || rtMgr.items[rtConv.RoundtableID].EventSeq != convSeq {
+		rtMgr.mu.Unlock()
+		t.Fatalf("converged roundtable mutated after timer should have been cleared")
+	}
+	rtMgr.mu.Unlock()
+
+	// 5. Startup loadLocked() recovers an already-expired RUNNING roundtable and settles it automatically!
+	recoverDir := t.TempDir()
+	nowMs := time.Now().UnixMilli()
+	persistedJSON := map[string]any{
+		"roundtables": []*CollabRoundtable{
+			{
+				RoundtableID:    "rt_recover1",
+				Topic:           "重启恢复超时圆桌",
+				Mode:            roundtableModeReview,
+				Status:          roundtableStatusRunning,
+				RoundPhase:      roundtablePhaseInitialOpinions,
+				CurrentRound:    1,
+				MaxRounds:       1,
+				RoundTimeoutSec: 60,
+				RoundDeadlineMs: nowMs - 1000,
+				CreatedAtMs:     nowMs - 61000,
+				UpdatedAtMs:     nowMs - 61000,
+				TTLAnchorMs:     nowMs - 61000,
+				Seats: []RoundtableSeat{
+					{SeatID: "s1", Alias: "席1", State: roundtableSeatThinking, LastReqID: "RT-RECOVER1-R1-S1"},
+					{SeatID: "s2", Alias: "席2", State: roundtableSeatThinking, LastReqID: "RT-RECOVER1-R1-S2"},
+				},
+				Messages: []RoundtableMessage{},
+			},
+		},
+	}
+	rawBytes, _ := json.Marshal(persistedJSON)
+	if err := os.WriteFile(filepath.Join(recoverDir, "roundtables.json"), rawBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := newRoundtableManager(recoverDir, nil, nil)
+	defer reloaded.Close()
+
+	dl := time.Now().Add(2 * time.Second)
+	for time.Now().Before(dl) {
+		reloaded.mu.Lock()
+		st := reloaded.items["rt_recover1"].Status
+		reloaded.mu.Unlock()
+		if st == roundtableStatusTimedOut {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("expected loadLocked() startup timer to automatically settle expired persisted roundtable")
+}
+
+// P2-1..P2-5 regression suite:
+// - P2-1: Single-seat timeout TOCTOU while deliverSeatFn enqueues into peerMailbox cleans up zombie mailbox item.
+// - P2-2: peerMailbox expiry callback (PopForDrain / PruneExpired) triggers OnSeatDroppedFromMailbox (queued -> failed).
+// - P2-3: rt.Topic strips control chars & redacts secrets via sanitizeRoundtableContent in both stored Topic and prompt.
+// - P2-4: Relaxed Markdown heading suffixes & multi-fence JSON fallback in parseRoundtableSummaryOutput.
+// - P2-5: canAutoAdvanceLocked strictly rejects roundtablePhaseFollowup.
+func TestRoundtableP2HardeningSuite(t *testing.T) {
+	// --- P2-1: Single-seat timeout TOCTOU purges zombie peerMailbox item ---
+	t.Run("P2_1_SingleSeatTimeoutQueueTOCTOU", func(t *testing.T) {
+		rtMgr, mgr, _, _ := newTestRoundtableHarness(t)
+		mb := mgr.getPeerMailbox()
+
+		s2Entered := make(chan struct{}, 1)
+		allowS2Enqueue := make(chan struct{})
+		s2Done := make(chan struct{}, 1)
+
+		rtMgr.deliverSeatFn = func(ctx context.Context, seat RoundtableSeat, reqID, prompt string, env *PeerEnvelope) roundtableDeliverResult {
+			if seat.SeatID == "s1" {
+				return roundtableDeliverResult{Delivered: true}
+			}
+			s2Entered <- struct{}{}
+			<-allowS2Enqueue
+			_, _, _, err := mb.Enqueue(seat.ConversationID, seat.WTPID, prompt, "", env, nil)
+			defer func() { s2Done <- struct{}{} }()
+			return roundtableDeliverResult{Queued: err == nil, Err: err}
+		}
+
+		rt, st, _, _ := rtMgr.Create(context.Background(), createRoundtableRequest{
+			Topic:        "P2-1 单席超时入队 TOCTOU",
+			Selectors:    []string{"@架构师", "@小二"},
+			MaxRounds:    1,
+			AutoAdvance:  boolPtr(false),
+			AutoConverge: boolPtr(false),
+		})
+		if st != http.StatusCreated {
+			t.Fatalf("create failed: %d", st)
+		}
+		select {
+		case <-s2Entered:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("s2 deliver goroutine did not start")
+		}
+
+		// s1 replies and s2 times out while roundtable STAYS RUNNING on Round 1!
+		rtMgr.OnPeerReply(rt.Seats[0].LastReqID, "s1 正常回复", rt.Seats[0].WTPID, rt.Seats[0].ConversationID, true)
+		rtMgr.mu.Lock()
+		rtMgr.items[rt.RoundtableID].Seats[1].State = roundtableSeatTimedOut
+		rtMgr.mu.Unlock()
+
+		// Release s2 goroutine so it enqueues AFTER s2 already became timed_out.
+		close(allowS2Enqueue)
+		select {
+		case <-s2Done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("s2 enqueue did not finish")
+		}
+
+		dl := time.Now().Add(2 * time.Second)
+		for time.Now().Before(dl) {
+			if mb.Count(rt.Seats[1].ConversationID, rt.Seats[1].WTPID) == 0 {
+				cur, _ := rtMgr.Get(rt.RoundtableID)
+				if cur.Seats[1].State != roundtableSeatTimedOut {
+					t.Fatalf("s2 state should remain timed_out, got %q", cur.Seats[1].State)
+				}
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("P2-1 VIOLATION: zombie mailbox item remained after single-seat timeout TOCTOU: count=%d",
+			mb.Count(rt.Seats[1].ConversationID, rt.Seats[1].WTPID))
+	})
+
+	// --- P2-2: peerMailbox PopForDrain / PruneExpired expiry callback transitions seat queued -> failed ---
+	t.Run("P2_2_PeerMailboxExpiryCallback", func(t *testing.T) {
+		rtMgr, mgr, _, _ := newTestRoundtableHarness(t)
+		mb := mgr.getPeerMailbox()
+		mbNow := time.Unix(1700000000, 0)
+		var mbClockMu sync.Mutex
+		mb.nowFn = func() time.Time {
+			mbClockMu.Lock()
+			defer mbClockMu.Unlock()
+			return mbNow
+		}
+
+		s1Enqueued := make(chan struct{}, 1)
+		rtMgr.deliverSeatFn = func(ctx context.Context, seat RoundtableSeat, reqID, prompt string, env *PeerEnvelope) roundtableDeliverResult {
+			if seat.SeatID == "s1" {
+				shortEnv := *env
+				shortEnv.TTLSec = 10
+				_, _, _, err := mb.Enqueue(seat.ConversationID, seat.WTPID, prompt, "", &shortEnv, nil)
+				s1Enqueued <- struct{}{}
+				return roundtableDeliverResult{Queued: err == nil, Err: err}
+			}
+			return roundtableDeliverResult{Delivered: true}
+		}
+
+		rt, st, _, _ := rtMgr.Create(context.Background(), createRoundtableRequest{
+			Topic:        "P2-2 信箱过期回调测试",
+			Selectors:    []string{"@架构师", "@小二"},
+			MaxRounds:    1,
+			AutoAdvance:  boolPtr(false),
+			AutoConverge: boolPtr(false),
+		})
+		if st != http.StatusCreated {
+			t.Fatalf("create failed: %d", st)
+		}
+		<-s1Enqueued
+
+		// Wait until s1 transitions to queued.
+		dl := time.Now().Add(2 * time.Second)
+		for time.Now().Before(dl) {
+			cur, _ := rtMgr.Get(rt.RoundtableID)
+			if cur.Seats[0].State == roundtableSeatQueued {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		// Advance mailbox clock past 10s TTL and call PopForDrain -> MUST fire onDrop -> OnSeatDroppedFromMailbox!
+		mbClockMu.Lock()
+		mbNow = mbNow.Add(15 * time.Second)
+		mbClockMu.Unlock()
+		if _, ok := mb.PopForDrain(rt.Seats[0].ConversationID, rt.Seats[0].WTPID); ok {
+			t.Fatalf("expected expired mailbox item not to pop")
+		}
+
+		curAfter, _ := rtMgr.Get(rt.RoundtableID)
+		if curAfter.Seats[0].State != roundtableSeatFailed || !strings.Contains(curAfter.Seats[0].ErrorReason, "mailbox_expired") {
+			t.Fatalf("P2-2 VIOLATION: expected s1 queued -> failed (mailbox_expired), got state=%q reason=%q",
+				curAfter.Seats[0].State, curAfter.Seats[0].ErrorReason)
+		}
+
+		// Also verify PruneExpired() triggers onDrop -> OnSeatDroppedFromMailbox cleanly without deadlock!
+		rtPrune, stPrune, _, _ := rtMgr.Create(context.Background(), createRoundtableRequest{
+			Topic:        "P2-2 PruneExpired 回调测试",
+			Selectors:    []string{"@架构师", "@小二"},
+			MaxRounds:    1,
+			AutoAdvance:  boolPtr(false),
+			AutoConverge: boolPtr(false),
+		})
+		if stPrune != http.StatusCreated {
+			t.Fatalf("create rtPrune failed: %d", stPrune)
+		}
+		<-s1Enqueued
+		dlPrune := time.Now().Add(2 * time.Second)
+		for time.Now().Before(dlPrune) {
+			cur, _ := rtMgr.Get(rtPrune.RoundtableID)
+			if cur.Seats[0].State == roundtableSeatQueued {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		mbClockMu.Lock()
+		mbNow = mbNow.Add(15 * time.Second)
+		mbClockMu.Unlock()
+		if n := mb.PruneExpired(); n != 1 {
+			t.Fatalf("expected PruneExpired to drop 1 expired item, got %d", n)
+		}
+		curPruned, _ := rtMgr.Get(rtPrune.RoundtableID)
+		if curPruned.Seats[0].State != roundtableSeatFailed || !strings.Contains(curPruned.Seats[0].ErrorReason, "mailbox_expired") {
+			t.Fatalf("P2-2 PruneExpired VIOLATION: expected s1 queued -> failed (mailbox_expired), got state=%q reason=%q",
+				curPruned.Seats[0].State, curPruned.Seats[0].ErrorReason)
+		}
+	})
+
+	// --- P2-3: rt.Topic sanitized via sanitizeRoundtableContent (strips control chars & secrets) ---
+	t.Run("P2_3_TopicSanitization", func(t *testing.T) {
+		rtMgr, _, _, _ := newTestRoundtableHarness(t)
+		promptCh := make(chan string, 2)
+		rtMgr.deliverSeatFn = func(ctx context.Context, seat RoundtableSeat, reqID, prompt string, env *PeerEnvelope) roundtableDeliverResult {
+			promptCh <- prompt
+			return roundtableDeliverResult{Delivered: true}
+		}
+
+		rawTopic := "\x1b[200~评审议题\x00含密匙 sk-secret1234567890abcdef\x1b[201~"
+		rt, st, _, _ := rtMgr.Create(context.Background(), createRoundtableRequest{
+			Topic:     rawTopic,
+			Selectors: []string{"@架构师", "@小二"},
+		})
+		if st != http.StatusCreated {
+			t.Fatalf("create failed: %d", st)
+		}
+		if strings.Contains(rt.Topic, "\x1b[200~") || strings.Contains(rt.Topic, "\x00") || strings.Contains(rt.Topic, "sk-secret1234567890abcdef") {
+			t.Fatalf("P2-3 VIOLATION: rt.Topic was not sanitized: %q", rt.Topic)
+		}
+		select {
+		case p := <-promptCh:
+			if strings.Contains(p, "\x1b[200~") || strings.Contains(p, "\x00") || strings.Contains(p, "sk-secret1234567890abcdef") {
+				t.Fatalf("P2-3 VIOLATION: prompt leaked unsanitized topic: %q", p)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for prompt")
+		}
+	})
+
+	// --- P2-4: Relaxed Markdown heading suffixes & multi-fence JSON fallback ---
+	t.Run("P2_4_RelaxedMarkdownAndMultiFenceJSON", func(t *testing.T) {
+		rt := &CollabRoundtable{
+			RoundtableID: "rt_p24",
+			Seats: []RoundtableSeat{
+				{SeatID: "s1", Alias: "架构师", ColorSlot: "indigo"},
+				{SeatID: "s2", Alias: "小二", ColorSlot: "sky"},
+			},
+		}
+
+		// 4a. Multi-fence: leading non-JSON ```go block MUST NOT prevent parsing the subsequent ```json block!
+		multiFence := "参考改动：\n```go\nfunc demo() { return }\n```\n最终汇总：\n```json\n" +
+			`{"consensus":["多围栏提取成功"],"divergences":[],"dissents":[],"decisions_needed":["确认"],"recommended_next_action":"合入"}` +
+			"\n```"
+		cardJSON, err := parseRoundtableSummaryOutput(multiFence, rt)
+		if err != nil || cardJSON.GeneratedBy != "voice_llm" || len(cardJSON.Consensus) != 1 || cardJSON.Consensus[0] != "多围栏提取成功" {
+			t.Fatalf("P2-4 multi-fence JSON fallback failed: err=%v card=%+v", err, cardJSON)
+		}
+
+		// 4b. Markdown headings with trailing counts/modifiers/colons.
+		mdSuffix := `### 共识（3条）：
+- 共识项一
+- 共识项二
+
+## 分歧与保留意见 (含持方):
+- @架构师：保留重试上限保护
+
+### 待拍板决策（1项）：
+- 是否开启灰度
+
+## 推荐下一步（高优）：立即执行回归测试`
+		cardMD, err := parseRoundtableSummaryOutput(mdSuffix, rt)
+		if err != nil || cardMD.GeneratedBy != "markdown_fallback" {
+			t.Fatalf("P2-4 relaxed markdown heading parse failed: err=%v card=%+v", err, cardMD)
+		}
+		if len(cardMD.Consensus) != 2 || len(cardMD.Dissents) != 1 || len(cardMD.DecisionsNeeded) != 1 ||
+			cardMD.RecommendedNextAction != "立即执行回归测试" {
+			t.Fatalf("P2-4 markdown parsed unexpected fields: %+v", cardMD)
+		}
+	})
+
+	// --- P2-5: canAutoAdvanceLocked rejects roundtablePhaseFollowup ---
+	t.Run("P2_5_CanAutoAdvanceBlocksFollowup", func(t *testing.T) {
+		rtMgr, _, _, _ := newTestRoundtableHarness(t)
+		rt := &CollabRoundtable{
+			RoundtableID: "rt_p25",
+			Status:       roundtableStatusRunning,
+			RoundPhase:   roundtablePhaseFollowup,
+			CurrentRound: 2,
+			MaxRounds:    4,
+			AutoAdvance:  true,
+			Seats: []RoundtableSeat{
+				{SeatID: "s1", State: roundtableSeatReplied},
+				{SeatID: "s2", State: roundtableSeatReplied},
+			},
+		}
+		if rtMgr.canAutoAdvanceLocked(rt) {
+			t.Fatalf("P2-5 VIOLATION: canAutoAdvanceLocked MUST return false during roundtablePhaseFollowup")
+		}
+		rt.RoundPhase = roundtablePhaseInitialOpinions
+		if !rtMgr.canAutoAdvanceLocked(rt) {
+			t.Fatalf("expected canAutoAdvanceLocked to return true for initial_opinions when 2 seats replied")
+		}
+	})
 }

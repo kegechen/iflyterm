@@ -48,6 +48,9 @@ const (
 	roundtableHardMaxRounds          = 3
 	roundtableInterjectHardMaxRounds = 6
 	roundtableMaxInterjectCount      = 4
+	roundtableMaxNoteInterjects      = 16
+	roundtableMaxMessages            = 80
+	roundtableMaxSeatRetries         = 5
 	roundtableMinSeats               = 2
 	roundtableMaxSeats               = 5
 	roundtableTempWebMaxSeats        = 2
@@ -56,6 +59,7 @@ const (
 	roundtableMinTimeoutSec          = 60
 	roundtableMaxTimeoutSec          = 300
 	roundtableTotalTTL               = 15 * time.Minute
+	roundtableMaxAbsoluteLifetime    = 30 * time.Minute
 	roundtableMaxPersisted           = 50
 	roundtableMaxMsgBytes            = 4 * 1024
 	roundtableMaxNextCtxBytes        = 6 * 1024
@@ -143,10 +147,11 @@ type CollabRoundtable struct {
 	RoundPhase      string                 `json:"round_phase,omitempty"`
 	CurrentRound    int                    `json:"current_round"`
 	MaxRounds       int                    `json:"max_rounds"`
-	AutoAdvance     bool                   `json:"auto_advance"`
-	AutoConverge    bool                   `json:"auto_converge"`
-	InterjectCount  int                    `json:"interject_count,omitempty"`
-	EventSeq        uint64                 `json:"event_seq,omitempty"`
+	AutoAdvance        bool                   `json:"auto_advance"`
+	AutoConverge       bool                   `json:"auto_converge"`
+	InterjectCount     int                    `json:"interject_count,omitempty"`
+	NoteInterjectCount int                    `json:"note_interject_count,omitempty"`
+	EventSeq           uint64                 `json:"event_seq,omitempty"`
 	RoundTimeoutSec int                    `json:"round_timeout_sec"`
 	RoundDeadlineMs int64                  `json:"round_deadline_ms"`
 	CreatedAtMs     int64                  `json:"created_at_ms"`
@@ -167,12 +172,43 @@ func (rt *CollabRoundtable) ttlAnchorMs() int64 {
 	return rt.CreatedAtMs
 }
 
+func (rt *CollabRoundtable) absoluteDeadlineMs() int64 {
+	if rt == nil || rt.CreatedAtMs <= 0 {
+		return 0
+	}
+	return rt.CreatedAtMs + roundtableMaxAbsoluteLifetime.Milliseconds()
+}
+
 func (rt *CollabRoundtable) ttlDeadlineMs() int64 {
 	anchor := rt.ttlAnchorMs()
 	if anchor <= 0 {
 		return 0
 	}
-	return anchor + roundtableTotalTTL.Milliseconds()
+	d := anchor + roundtableTotalTTL.Milliseconds()
+	if abs := rt.absoluteDeadlineMs(); abs > 0 && d > abs {
+		d = abs
+	}
+	return d
+}
+
+func countRoundtableNoteInterjects(rt *CollabRoundtable) int {
+	if rt == nil {
+		return 0
+	}
+	totalUserInterjects := 0
+	for _, msg := range rt.Messages {
+		if msg.Kind == "user_interject" {
+			totalUserInterjects++
+		}
+	}
+	derived := totalUserInterjects - rt.InterjectCount
+	if derived < 0 {
+		derived = 0
+	}
+	if rt.NoteInterjectCount > derived {
+		return rt.NoteInterjectCount
+	}
+	return derived
 }
 
 type createRoundtableRequest struct {
@@ -217,13 +253,17 @@ const (
 )
 
 type roundtableManager struct {
-	mu             sync.Mutex
-	persistMu      sync.Mutex
-	path           string
-	mgr            *agyManager
-	getCachedTitle func(uint32) string
-	items          map[string]*CollabRoundtable
-	roundCancels   map[string]context.CancelFunc
+	mu               sync.Mutex
+	persistMu        sync.Mutex
+	path             string
+	mgr              *agyManager
+	getCachedTitle   func(uint32) string
+	items            map[string]*CollabRoundtable
+	roundContexts    map[string]context.Context
+	roundCancels     map[string]context.CancelFunc
+	deadlineTimers   map[string]*time.Timer
+	deadlineTimerGen map[string]uint64
+	closed           bool
 
 	// Injectable hooks for deterministic unit tests (default to real implementations).
 	nowFn           func() time.Time
@@ -255,13 +295,16 @@ func newRoundtableManager(stateDir string, mgr *agyManager, getCachedTitle func(
 		stateDir = stateRootDir()
 	}
 	m := &roundtableManager{
-		path:           filepath.Join(stateDir, "roundtables.json"),
-		mgr:            mgr,
-		getCachedTitle: getCachedTitle,
-		items:          make(map[string]*CollabRoundtable),
-		roundCancels:   make(map[string]context.CancelFunc),
-		nowFn:          time.Now,
-		isAliveFn:      isProcessAlive,
+		path:             filepath.Join(stateDir, "roundtables.json"),
+		mgr:              mgr,
+		getCachedTitle:   getCachedTitle,
+		items:            make(map[string]*CollabRoundtable),
+		roundContexts:    make(map[string]context.Context),
+		roundCancels:     make(map[string]context.CancelFunc),
+		deadlineTimers:   make(map[string]*time.Timer),
+		deadlineTimerGen: make(map[string]uint64),
+		nowFn:            time.Now,
+		isAliveFn:        isProcessAlive,
 		sendCtrlCFn: func(wtPID uint32) error {
 			return sendAgyControl(wtPID, "ctrl_c")
 		},
@@ -283,7 +326,219 @@ func newRoundtableManager(stateDir string, mgr *agyManager, getCachedTitle func(
 		}
 	}
 	m.loadLocked()
+	if mgr != nil {
+		if mb := mgr.getPeerMailbox(); mb != nil {
+			mb.SetOnDrop(func(item PeerMailboxItem, reason string) {
+				if item.Envelope != nil && strings.TrimSpace(item.Envelope.ReqID) != "" {
+					m.OnSeatDroppedFromMailbox(item.Envelope.ReqID, reason)
+				}
+			})
+		}
+	}
 	return m
+}
+
+func (m *roundtableManager) Close() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.closed = true
+	for id, t := range m.deadlineTimers {
+		if t != nil {
+			t.Stop()
+		}
+		delete(m.deadlineTimers, id)
+	}
+	for id := range m.deadlineTimerGen {
+		m.deadlineTimerGen[id]++
+	}
+	for id, cancel := range m.roundCancels {
+		if cancel != nil {
+			cancel()
+		}
+		delete(m.roundCancels, id)
+	}
+	for id := range m.roundContexts {
+		delete(m.roundContexts, id)
+	}
+	mgr := m.mgr
+	m.mu.Unlock()
+
+	if mgr != nil && (mgr.roundtables == nil || mgr.roundtables == m) {
+		if mb := mgr.peekPeerMailbox(); mb != nil {
+			mb.SetOnDrop(nil)
+		}
+	}
+
+	// Drain any in-flight persist write so callers (and Windows t.TempDir cleanup) see no stray file handle.
+	m.persistMu.Lock()
+	m.persistMu.Unlock()
+}
+
+func (m *roundtableManager) isClosed() bool {
+	if m == nil {
+		return true
+	}
+	m.mu.Lock()
+	c := m.closed
+	m.mu.Unlock()
+	return c
+}
+
+func (m *roundtableManager) cancelRoundContextLocked(rtID string) {
+	if m == nil {
+		return
+	}
+	if m.roundCancels != nil {
+		if cancel := m.roundCancels[rtID]; cancel != nil {
+			cancel()
+			delete(m.roundCancels, rtID)
+		}
+	}
+	if m.roundContexts != nil {
+		delete(m.roundContexts, rtID)
+	}
+}
+
+func (m *roundtableManager) clearRoundTimeoutLocked(rtID string) {
+	if m == nil {
+		return
+	}
+	if m.deadlineTimers != nil {
+		if t := m.deadlineTimers[rtID]; t != nil {
+			t.Stop()
+			delete(m.deadlineTimers, rtID)
+		}
+	}
+	if m.deadlineTimerGen != nil {
+		m.deadlineTimerGen[rtID]++
+	}
+}
+
+func (m *roundtableManager) scheduleRoundTimeoutLocked(rt *CollabRoundtable) {
+	m.scheduleRoundTimeoutLockedWithMinDelay(rt, 0)
+}
+
+func (m *roundtableManager) scheduleRoundTimeoutLockedWithMinDelay(rt *CollabRoundtable, minDelay time.Duration) {
+	if m == nil || rt == nil {
+		return
+	}
+	rtID := rt.RoundtableID
+	if m.closed || rt.Status != roundtableStatusRunning {
+		m.clearRoundTimeoutLocked(rtID)
+		return
+	}
+	hasActiveSeat := false
+	for _, s := range rt.Seats {
+		if isRoundtableSeatActive(s.State) {
+			hasActiveSeat = true
+			break
+		}
+	}
+	var targetMs int64
+	if hasActiveSeat && rt.RoundDeadlineMs > 0 {
+		targetMs = rt.RoundDeadlineMs
+	}
+	if ttlCap := rt.ttlDeadlineMs(); ttlCap > 0 && (targetMs <= 0 || ttlCap < targetMs) {
+		targetMs = ttlCap
+	}
+	if targetMs <= 0 {
+		m.clearRoundTimeoutLocked(rtID)
+		return
+	}
+	if m.deadlineTimers == nil {
+		m.deadlineTimers = make(map[string]*time.Timer)
+	}
+	if m.deadlineTimerGen == nil {
+		m.deadlineTimerGen = make(map[string]uint64)
+	}
+	if prev := m.deadlineTimers[rtID]; prev != nil {
+		prev.Stop()
+	}
+	m.deadlineTimerGen[rtID]++
+	gen := m.deadlineTimerGen[rtID]
+	delay := time.Duration(targetMs-m.now().UnixMilli()) * time.Millisecond
+	if delay < minDelay {
+		delay = minDelay
+	}
+	if delay < 0 {
+		delay = 0
+	}
+	m.deadlineTimers[rtID] = time.AfterFunc(delay, func() {
+		m.onRoundDeadlineTimer(rtID, gen)
+	})
+}
+
+func (m *roundtableManager) onRoundDeadlineTimer(rtID string, gen uint64) {
+	if m == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[roundtable] recovered panic in deadline timer(%s): %v", rtID, r)
+		}
+	}()
+	m.mu.Lock()
+	if m.closed || m.deadlineTimerGen[rtID] != gen {
+		m.mu.Unlock()
+		return
+	}
+	delete(m.deadlineTimers, rtID)
+	m.mu.Unlock()
+
+	m.checkRoundTimeout(rtID)
+}
+
+func (m *roundtableManager) checkRoundTimeout(rtID string) {
+	if m == nil || strings.TrimSpace(rtID) == "" || m.isClosed() {
+		return
+	}
+	harvested := m.collectTranscriptReplies(map[string]bool{rtID: true})
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	rt := m.items[rtID]
+	if rt == nil || rt.Status != roundtableStatusRunning {
+		m.clearRoundTimeoutLocked(rtID)
+		m.mu.Unlock()
+		for _, d := range harvested {
+			m.emitUpdate(d.snap, d.latestMsg, d.changedSeatID)
+		}
+		return
+	}
+	te := m.evaluateTimeoutsLocked(rt)
+	if !te.changed {
+		// Timer fired slightly early or round was renewed/advanced while collecting replies.
+		m.scheduleRoundTimeoutLockedWithMinDelay(rt, time.Millisecond)
+		m.mu.Unlock()
+		for _, d := range harvested {
+			m.emitUpdate(d.snap, d.latestMsg, d.changedSeatID)
+		}
+		return
+	}
+	snap := cloneRoundtable(rt)
+	m.mu.Unlock()
+
+	if len(te.timedOutSeats) > 0 {
+		m.purgeTimedOutSeatMailboxes(te.timedOutSeats)
+	}
+	m.persist()
+	for _, d := range harvested {
+		m.emitUpdate(d.snap, d.latestMsg, d.changedSeatID)
+	}
+	m.emitUpdate(snap, te.settleMsg, "")
+	switch te.action {
+	case settleAutoAdvance:
+		if advSnap, ok := m.tryAutoAdvance(rtID, te.round); ok && advSnap != nil {
+			m.emitUpdate(advSnap, nil, "")
+		}
+	case settleAutoConverge:
+		m.triggerAutoConvergeAsync(rtID)
+	}
 }
 
 func (m *roundtableManager) now() time.Time {
@@ -318,6 +573,11 @@ func (m *roundtableManager) loadLocked() {
 	if json.Unmarshal(raw, &disk) != nil {
 		return
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return
+	}
 	for _, rt := range disk.Roundtables {
 		if rt == nil || strings.TrimSpace(rt.RoundtableID) == "" {
 			continue
@@ -332,6 +592,10 @@ func (m *roundtableManager) loadLocked() {
 			rt.RoundPhase = defaultRoundPhaseForState(rt.Status, rt.CurrentRound)
 		}
 		m.items[rt.RoundtableID] = rt
+		if rt.Status == roundtableStatusRunning {
+			// Grace delay ensures startup wiring completes before any already-expired timer settles.
+			m.scheduleRoundTimeoutLockedWithMinDelay(rt, 50*time.Millisecond)
+		}
 	}
 }
 
@@ -353,10 +617,11 @@ func (m *roundtableManager) snapshotForPersistLocked() []*CollabRoundtable {
 			if len(keep) < roundtableMaxPersisted {
 				keep = append(keep, rt)
 			} else {
-				if cancel := m.roundCancels[rt.RoundtableID]; cancel != nil {
-					cancel()
-					delete(m.roundCancels, rt.RoundtableID)
+				m.clearRoundTimeoutLocked(rt.RoundtableID)
+				if m.deadlineTimerGen != nil {
+					delete(m.deadlineTimerGen, rt.RoundtableID)
 				}
+				m.cancelRoundContextLocked(rt.RoundtableID)
 				delete(m.items, rt.RoundtableID)
 			}
 		}
@@ -379,6 +644,10 @@ func (m *roundtableManager) persist() {
 	defer m.persistMu.Unlock()
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
 	list := m.snapshotForPersistLocked()
 	m.mu.Unlock()
 
@@ -575,6 +844,8 @@ func readableDeliverFailureReason(res roundtableDeliverResult) string {
 			return "消息被跳数保护拦截 (hop_limit_exceeded)"
 		case "expired_ttl":
 			return "消息超过有效期被拦截 (expired_ttl)"
+		case "mailbox_expired":
+			return "排队消息超过有效期已过期 (mailbox_expired)"
 		case "duplicate_msg_id", "duplicate_req":
 			return fmt.Sprintf("重复投递被去重拦截 (%s)", r)
 		case "already_done", "req_closed", "stale_state":
@@ -750,10 +1021,10 @@ func formatRoundtableSeatPrompt(rt *CollabRoundtable, seat RoundtableSeat, round
 	if len(rt.Seats) > 0 {
 		fmt.Fprintf(&sb, "【参会席位】%s\n", formatRoundtableParticipants(rt.Seats))
 	}
-	fmt.Fprintf(&sb, "【议题】%s\n", rt.Topic)
+	fmt.Fprintf(&sb, "【议题】%s\n", sanitizeRoundtableContent(rt.Topic))
 
-	if strings.TrimSpace(interjectText) != "" {
-		fmt.Fprintf(&sb, "\n【主持人（用户）最新插话/拍板】\n%s\n", strings.TrimSpace(interjectText))
+	if cleanInterject := sanitizeRoundtableContent(interjectText); cleanInterject != "" {
+		fmt.Fprintf(&sb, "\n【主持人（用户）最新插话/拍板】\n%s\n", cleanInterject)
 	}
 
 	if round > 1 || strings.TrimSpace(prevRoundContext) != "" || strings.TrimSpace(interjectText) != "" {
@@ -899,10 +1170,8 @@ func (m *roundtableManager) evaluateRoundSettlementLocked(rt *CollabRoundtable) 
 
 	nowMs := m.now().UnixMilli()
 	if repliedCount == 0 {
-		if cancel := m.roundCancels[rt.RoundtableID]; cancel != nil {
-			cancel()
-			delete(m.roundCancels, rt.RoundtableID)
-		}
+		m.clearRoundTimeoutLocked(rt.RoundtableID)
+		m.cancelRoundContextLocked(rt.RoundtableID)
 		var content string
 		if failedCount > 0 && timedOutCount == 0 {
 			rt.Status = roundtableStatusStopped
@@ -924,6 +1193,9 @@ func (m *roundtableManager) evaluateRoundSettlementLocked(rt *CollabRoundtable) 
 		return settleNone, &msg, true
 	}
 
+	// All seats in this round have settled; shift timer from RoundDeadlineMs to total TTL if staying RUNNING.
+	m.scheduleRoundTimeoutLocked(rt)
+
 	if rt.AutoAdvance && rt.RoundPhase != roundtablePhaseFollowup && rt.CurrentRound < rt.MaxRounds && repliedCount >= 2 {
 		return settleAutoAdvance, nil, false
 	}
@@ -934,7 +1206,7 @@ func (m *roundtableManager) evaluateRoundSettlementLocked(rt *CollabRoundtable) 
 }
 
 func (m *roundtableManager) triggerAutoConvergeAsync(rtID string) {
-	if m == nil || strings.TrimSpace(rtID) == "" {
+	if m == nil || strings.TrimSpace(rtID) == "" || m.isClosed() {
 		return
 	}
 	go func() {
@@ -943,6 +1215,9 @@ func (m *roundtableManager) triggerAutoConvergeAsync(rtID string) {
 				log.Printf("[roundtable] recovered panic in auto-converge(%s): %v", rtID, r)
 			}
 		}()
+		if m.isClosed() {
+			return
+		}
 		_, _, _, _ = m.Converge(context.Background(), rtID)
 	}()
 }
@@ -967,27 +1242,35 @@ func (m *roundtableManager) launchSeatDeliveriesLocked(
 	}
 	rtID := rt.RoundtableID
 
+	if m.roundContexts == nil {
+		m.roundContexts = make(map[string]context.Context)
+	}
 	if m.roundCancels == nil {
 		m.roundCancels = make(map[string]context.CancelFunc)
 	}
+	var parentCtx context.Context
 	if cancelPrior {
-		if prevCancel := m.roundCancels[rtID]; prevCancel != nil {
-			prevCancel()
-		}
-	}
-	roundCtx, roundCancel := context.WithCancel(context.Background())
-	if cancelPrior || m.roundCancels[rtID] == nil {
-		m.roundCancels[rtID] = roundCancel
+		m.cancelRoundContextLocked(rtID)
+		var parentCancel context.CancelFunc
+		parentCtx, parentCancel = context.WithCancel(context.Background())
+		m.roundContexts[rtID] = parentCtx
+		m.roundCancels[rtID] = parentCancel
 	} else {
-		// Combine with existing cancel so /stop or /converge still aborts retry goroutines too.
-		prevCancel := m.roundCancels[rtID]
-		m.roundCancels[rtID] = func() {
-			prevCancel()
-			roundCancel()
+		parentCtx = m.roundContexts[rtID]
+		if parentCtx == nil || parentCtx.Err() != nil {
+			m.cancelRoundContextLocked(rtID)
+			var parentCancel context.CancelFunc
+			parentCtx, parentCancel = context.WithCancel(context.Background())
+			m.roundContexts[rtID] = parentCtx
+			m.roundCancels[rtID] = parentCancel
 		}
 	}
+	// Derive an independent child context from parentCtx so retries NEVER chain closures on
+	// m.roundCancels[rtID]; defer dispatchCancel() detaches it immediately when delivery ends.
+	dispatchCtx, dispatchCancel := context.WithCancel(parentCtx)
 
 	go func() {
+		defer dispatchCancel()
 		defer func() {
 			if r := recover(); r != nil {
 				log.Printf("[roundtable] recovered panic in fanOut(%s R%d): %v", rtID, round, r)
@@ -1007,15 +1290,16 @@ func (m *roundtableManager) launchSeatDeliveriesLocked(
 				// Double-check state before calling deliverFn to prevent /stop race residual fan-out.
 				m.mu.Lock()
 				cur := m.items[rtID]
-				stillActive := cur != nil && cur.Status == roundtableStatusRunning && cur.CurrentRound == round &&
+				stillActive := !m.closed && cur != nil && cur.Status == roundtableStatusRunning && cur.CurrentRound == round &&
 					task.idx >= 0 && task.idx < len(cur.Seats) &&
-					strings.EqualFold(cur.Seats[task.idx].LastReqID, task.reqID)
+					strings.EqualFold(cur.Seats[task.idx].LastReqID, task.reqID) &&
+					isRoundtableSeatActive(cur.Seats[task.idx].State)
 				m.mu.Unlock()
-				if !stillActive || roundCtx.Err() != nil {
+				if !stillActive || dispatchCtx.Err() != nil {
 					return
 				}
 
-				dCtx, cancel := context.WithTimeout(roundCtx, 10*time.Second)
+				dCtx, cancel := context.WithTimeout(dispatchCtx, 10*time.Second)
 				defer cancel()
 				res := deliverFn(dCtx, task.seat, task.reqID, task.prompt, task.env)
 
@@ -1035,15 +1319,21 @@ func (m *roundtableManager) launchSeatDeliveriesLocked(
 				if res.Queued {
 					m.mu.Lock()
 					curAfter := m.items[rtID]
-					stoppedOrMoved := curAfter == nil || curAfter.Status != roundtableStatusRunning || curAfter.CurrentRound != round
+					shouldPurge := m.closed || curAfter == nil || curAfter.Status != roundtableStatusRunning || curAfter.CurrentRound != round
 					var snap *CollabRoundtable
-					if !stoppedOrMoved {
+					if !shouldPurge {
+						seatMatched := false
 						for i := range curAfter.Seats {
 							if curAfter.Seats[i].SeatID == task.seat.SeatID &&
 								strings.EqualFold(curAfter.Seats[i].LastReqID, task.reqID) {
-								// Only transition thinking -> queued if mailbox drain hasn't ALREADY dispatched it.
-								if curAfter.Seats[i].State == roundtableSeatThinking &&
+								seatMatched = true
+								if isRoundtableSeatSettled(curAfter.Seats[i].State) {
+									// P2-1 TOCTOU closure: seat already timed_out/stopped/failed/replied/skipped
+									// before deliverFn returned Queued=true -> purge zombie mailbox item.
+									shouldPurge = true
+								} else if curAfter.Seats[i].State == roundtableSeatThinking &&
 									!strings.EqualFold(curAfter.Seats[i].mailboxDispatchedReqID, task.reqID) {
+									// Only transition thinking -> queued if mailbox drain hasn't ALREADY dispatched it.
 									curAfter.Seats[i].State = roundtableSeatQueued
 									curAfter.EventSeq++
 									curAfter.UpdatedAtMs = m.now().UnixMilli()
@@ -1052,11 +1342,15 @@ func (m *roundtableManager) launchSeatDeliveriesLocked(
 								break
 							}
 						}
+						if !seatMatched {
+							// Seat removed or superseded by a newer retry reqID.
+							shouldPurge = true
+						}
 					}
 					m.mu.Unlock()
-					// P0-2 TOCTOU closure: if POST /stop or POST /converge raced while deliverFn was
-					// enqueuing into peerMailbox, retroactively remove the just-enqueued item by reqID.
-					if stoppedOrMoved {
+					// P0-2 & P2-1 TOCTOU closure: if /stop, /converge, round advance, seat timeout, or retry
+					// raced while deliverFn was enqueuing into peerMailbox, retroactively remove it by reqID.
+					if shouldPurge {
 						m.removeQueuedPromptByReqID(task.seat, task.reqID)
 						return
 					}
@@ -1073,6 +1367,10 @@ func (m *roundtableManager) launchSeatDeliveriesLocked(
 
 func (m *roundtableManager) handleSeatDeliveryFailure(rtID string, round int, seatID, reqID, reason string) {
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
 	cur := m.items[rtID]
 	if cur == nil || cur.Status != roundtableStatusRunning || cur.CurrentRound != round {
 		m.mu.Unlock()
@@ -1210,12 +1508,17 @@ func (m *roundtableManager) OnSeatDispatchedFromMailbox(reqID string) {
 					rt.Seats[i].BaselineItems = newBaseline
 				}
 				desiredDeadline := nowMs + int64(rt.RoundTimeoutSec)*1000
-				if ttlCap := rt.ttlDeadlineMs(); ttlCap > 0 && desiredDeadline > ttlCap {
+				ttlCap := rt.ttlDeadlineMs()
+				if ttlCap > 0 && desiredDeadline > ttlCap {
 					desiredDeadline = ttlCap
 				}
 				if desiredDeadline > rt.RoundDeadlineMs {
 					rt.RoundDeadlineMs = desiredDeadline
 				}
+				if ttlCap > 0 && rt.RoundDeadlineMs > ttlCap {
+					rt.RoundDeadlineMs = ttlCap
+				}
+				m.scheduleRoundTimeoutLocked(rt)
 				rt.EventSeq++
 				rt.UpdatedAtMs = nowMs
 				snap = cloneRoundtable(rt)
@@ -1314,6 +1617,7 @@ func (m *roundtableManager) fanOutRoundLocked(
 		})
 	}
 
+	m.scheduleRoundTimeoutLocked(rt)
 	m.launchSeatDeliveriesLocked(rt, round, tasks, true)
 	_ = ctx
 }
@@ -1326,6 +1630,10 @@ func (m *roundtableManager) Create(ctx context.Context, req createRoundtableRequ
 	}
 	if len(topic) > 4096 {
 		return nil, http.StatusBadRequest, "topic_too_long", "圆桌议题长度超出 4 KB 限制"
+	}
+	cleanTopic := sanitizeRoundtableContent(topic)
+	if cleanTopic == "" {
+		return nil, http.StatusBadRequest, "empty_topic", "圆桌议题不能为空"
 	}
 	mode := strings.ToLower(strings.TrimSpace(req.Mode))
 	if mode == "" {
@@ -1369,12 +1677,12 @@ func (m *roundtableManager) Create(ctx context.Context, req createRoundtableRequ
 		MsgID:       "m_001",
 		Round:       1,
 		Kind:        "topic",
-		Content:     sanitizeRoundtableContent(topic),
+		Content:     cleanTopic,
 		CreatedAtMs: nowMs,
 	}
 	rt := &CollabRoundtable{
 		RoundtableID:    rtID,
-		Topic:           topic,
+		Topic:           cleanTopic,
 		Mode:            mode,
 		Status:          roundtableStatusRunning,
 		RoundPhase:      roundtablePhaseInitialOpinions,
@@ -1404,7 +1712,7 @@ func (m *roundtableManager) Create(ctx context.Context, req createRoundtableRequ
 }
 
 func sanitizeRoundtableContent(raw string) string {
-	s := strings.TrimSpace(redactDoctorBundle(raw, nil))
+	s := strings.TrimSpace(redactDoctorBundle(sanitizeBracketedPaste(raw), nil))
 	return truncateUTF8Bytes(s, roundtableMaxMsgBytes)
 }
 
@@ -1489,6 +1797,7 @@ type timeoutEvalResult struct {
 	changed       bool
 	timedOutSeats []RoundtableSeat
 	action        roundSettlementAction
+	settleMsg     *RoundtableMessage
 	round         int
 }
 
@@ -1498,8 +1807,7 @@ func (m *roundtableManager) evaluateTimeoutsLocked(rt *CollabRoundtable) timeout
 		return out
 	}
 	nowMs := m.now().UnixMilli()
-	anchor := rt.ttlAnchorMs()
-	if anchor > 0 && nowMs-anchor >= roundtableTotalTTL.Milliseconds() {
+	if ttlCap := rt.ttlDeadlineMs(); ttlCap > 0 && nowMs >= ttlCap {
 		for i := range rt.Seats {
 			if isRoundtableSeatActive(rt.Seats[i].State) {
 				out.timedOutSeats = append(out.timedOutSeats, rt.Seats[i])
@@ -1509,10 +1817,8 @@ func (m *roundtableManager) evaluateTimeoutsLocked(rt *CollabRoundtable) timeout
 		rt.Status = roundtableStatusTimedOut
 		rt.EventSeq++
 		rt.UpdatedAtMs = nowMs
-		if cancel := m.roundCancels[rt.RoundtableID]; cancel != nil {
-			cancel()
-			delete(m.roundCancels, rt.RoundtableID)
-		}
+		m.clearRoundTimeoutLocked(rt.RoundtableID)
+		m.cancelRoundContextLocked(rt.RoundtableID)
 		out.changed = true
 		return out
 	}
@@ -1527,9 +1833,13 @@ func (m *roundtableManager) evaluateTimeoutsLocked(rt *CollabRoundtable) timeout
 		if out.changed {
 			rt.EventSeq++
 			rt.UpdatedAtMs = nowMs
-			action, _, _ := m.evaluateRoundSettlementLocked(rt)
+			action, settleMsg, _ := m.evaluateRoundSettlementLocked(rt)
 			out.action = action
+			out.settleMsg = settleMsg
 			out.round = rt.CurrentRound
+			if rt.Status != roundtableStatusRunning {
+				m.clearRoundTimeoutLocked(rt.RoundtableID)
+			}
 		}
 	}
 	return out
@@ -1846,7 +2156,11 @@ func (m *roundtableManager) OnSeatStopped(wtPID uint32, convID string) {
 }
 
 func (m *roundtableManager) canAutoAdvanceLocked(rt *CollabRoundtable) bool {
-	if rt == nil || !rt.AutoAdvance || rt.Status != roundtableStatusRunning || rt.CurrentRound >= rt.MaxRounds {
+	if rt == nil || !rt.AutoAdvance || rt.Status != roundtableStatusRunning ||
+		rt.RoundPhase == roundtablePhaseFollowup || rt.CurrentRound >= rt.MaxRounds {
+		return false
+	}
+	if ttlCap := rt.ttlDeadlineMs(); ttlCap > 0 && m.now().UnixMilli() >= ttlCap {
 		return false
 	}
 	if len(rt.Seats) == 0 {
@@ -2035,7 +2349,7 @@ func (m *roundtableManager) List(activeOnly bool, limit int) []*CollabRoundtable
 		if te.changed {
 			timeoutChanged = true
 			timedOutSeats = append(timedOutSeats, te.timedOutSeats...)
-			updated = append(updated, collectedRoundtableDelta{snap: cloneRoundtable(rt)})
+			updated = append(updated, collectedRoundtableDelta{snap: cloneRoundtable(rt), latestMsg: te.settleMsg})
 			if te.action != settleNone {
 				followups = append(followups, timeoutFollowup{rtID: rt.RoundtableID, round: te.round, action: te.action})
 			}
@@ -2102,7 +2416,9 @@ func (m *roundtableManager) Get(id string) (*CollabRoundtable, bool) {
 	if changed {
 		var latestMsg *RoundtableMessage
 		var changedSeat string
-		if len(harvested) > 0 {
+		if te.settleMsg != nil {
+			latestMsg = te.settleMsg
+		} else if len(harvested) > 0 {
 			latestMsg = harvested[len(harvested)-1].latestMsg
 			changedSeat = harvested[len(harvested)-1].changedSeatID
 		}
@@ -2219,6 +2535,10 @@ func (m *roundtableManager) Interject(ctx context.Context, id string, req interj
 	if len(content) > 4096 {
 		return nil, nil, 0, http.StatusBadRequest, "content_too_long", "插话内容长度超出 4 KB 限制"
 	}
+	cleanContent := sanitizeRoundtableContent(content)
+	if cleanContent == "" {
+		return nil, nil, 0, http.StatusBadRequest, "empty_content", "插话内容不能为空"
+	}
 	triggerRound := true
 	if req.TriggerRound != nil {
 		triggerRound = *req.TriggerRound
@@ -2234,14 +2554,17 @@ func (m *roundtableManager) Interject(ctx context.Context, id string, req interj
 		return nil, nil, 0, http.StatusNotFound, "not_found", "未找到指定圆桌会话"
 	}
 	te := m.evaluateTimeoutsLocked(rt)
-	if rt.Status == roundtableStatusConverging {
-		m.mu.Unlock()
+	flushTimeoutOnEarlyExit := func() {
 		if len(te.timedOutSeats) > 0 {
 			m.purgeTimedOutSeatMailboxes(te.timedOutSeats)
 		}
 		if te.changed {
 			m.persist()
 		}
+	}
+	if rt.Status == roundtableStatusConverging {
+		m.mu.Unlock()
+		flushTimeoutOnEarlyExit()
 		return nil, nil, 0, http.StatusConflict, "already_converging", "圆桌正在收敛结论中，请稍候再插话"
 	}
 
@@ -2254,6 +2577,16 @@ func (m *roundtableManager) Interject(ctx context.Context, id string, req interj
 	}
 
 	if !triggerRound {
+		if len(rt.Messages) >= roundtableMaxMessages {
+			m.mu.Unlock()
+			flushTimeoutOnEarlyExit()
+			return nil, nil, 0, http.StatusConflict, "interject_limit_reached", fmt.Sprintf("圆桌消息数已达到上限（最多 %d 条）", roundtableMaxMessages)
+		}
+		if countRoundtableNoteInterjects(rt) >= roundtableMaxNoteInterjects {
+			m.mu.Unlock()
+			flushTimeoutOnEarlyExit()
+			return nil, nil, 0, http.StatusConflict, "interject_limit_reached", fmt.Sprintf("非续轮备注已达到上限（最多 %d 条）", roundtableMaxNoteInterjects)
+		}
 		nowMs := m.now().UnixMilli()
 		msg := RoundtableMessage{
 			MsgID:       fmt.Sprintf("m_%03d", len(rt.Messages)+1),
@@ -2261,9 +2594,10 @@ func (m *roundtableManager) Interject(ctx context.Context, id string, req interj
 			Alias:       "主持人",
 			RoleBadge:   "主持人",
 			Kind:        "user_interject",
-			Content:     sanitizeRoundtableContent(content),
+			Content:     cleanContent,
 			CreatedAtMs: nowMs,
 		}
+		rt.NoteInterjectCount = countRoundtableNoteInterjects(rt) + 1
 		rt.Messages = append(rt.Messages, msg)
 		rt.EventSeq++
 		rt.UpdatedAtMs = nowMs
@@ -2280,33 +2614,23 @@ func (m *roundtableManager) Interject(ctx context.Context, id string, req interj
 
 	if rt.Status == roundtableStatusRunning && hasActiveSeat {
 		m.mu.Unlock()
-		if len(te.timedOutSeats) > 0 {
-			m.purgeTimedOutSeatMailboxes(te.timedOutSeats)
-		}
-		if te.changed {
-			m.persist()
-		}
+		flushTimeoutOnEarlyExit()
 		return nil, nil, 0, http.StatusConflict, "round_in_progress", "本轮尚有席位发言中，请稍候或先点收敛/急停再追问"
 	}
-	if rt.InterjectCount >= roundtableMaxInterjectCount || rt.CurrentRound >= roundtableInterjectHardMaxRounds {
+	if abs := rt.absoluteDeadlineMs(); abs > 0 && m.now().UnixMilli() >= abs {
 		m.mu.Unlock()
-		if len(te.timedOutSeats) > 0 {
-			m.purgeTimedOutSeatMailboxes(te.timedOutSeats)
-		}
-		if te.changed {
-			m.persist()
-		}
-		return nil, nil, 0, http.StatusConflict, "interject_limit_reached", fmt.Sprintf("已达到单圆桌续轮上限（最多 %d 轮 / %d 次插话续轮）", roundtableInterjectHardMaxRounds, roundtableMaxInterjectCount)
+		flushTimeoutOnEarlyExit()
+		return nil, nil, 0, http.StatusConflict, "roundtable_lifetime_exceeded", fmt.Sprintf("圆桌已达到最大生命周期上限（%d 分钟），无法继续续轮", int(roundtableMaxAbsoluteLifetime/time.Minute))
+	}
+	if len(rt.Messages) >= roundtableMaxMessages || rt.InterjectCount >= roundtableMaxInterjectCount || rt.CurrentRound >= roundtableInterjectHardMaxRounds {
+		m.mu.Unlock()
+		flushTimeoutOnEarlyExit()
+		return nil, nil, 0, http.StatusConflict, "interject_limit_reached", fmt.Sprintf("已达到单圆桌续轮/消息上限（最多 %d 轮 / %d 次插话续轮 / %d 条消息）", roundtableInterjectHardMaxRounds, roundtableMaxInterjectCount, roundtableMaxMessages)
 	}
 	targetSeatIDs, targetErr := resolveTargetSeatsInRoundtable(rt.Seats, req.TargetSeats)
 	if targetErr != "" {
 		m.mu.Unlock()
-		if len(te.timedOutSeats) > 0 {
-			m.purgeTimedOutSeatMailboxes(te.timedOutSeats)
-		}
-		if te.changed {
-			m.persist()
-		}
+		flushTimeoutOnEarlyExit()
 		return nil, nil, 0, http.StatusBadRequest, "invalid_target_seats", targetErr
 	}
 	seatsCopy := append([]RoundtableSeat(nil), rt.Seats...)
@@ -2334,12 +2658,16 @@ func (m *roundtableManager) Interject(ctx context.Context, id string, req interj
 			return nil, nil, 0, http.StatusConflict, "round_in_progress", "本轮尚有席位发言中，请稍候或先点收敛/急停再追问"
 		}
 	}
-	if rt.InterjectCount >= roundtableMaxInterjectCount || rt.CurrentRound >= roundtableInterjectHardMaxRounds {
+	nowMs := m.now().UnixMilli()
+	if abs := rt.absoluteDeadlineMs(); abs > 0 && nowMs >= abs {
 		m.mu.Unlock()
-		return nil, nil, 0, http.StatusConflict, "interject_limit_reached", fmt.Sprintf("已达到单圆桌续轮上限（最多 %d 轮 / %d 次插话续轮）", roundtableInterjectHardMaxRounds, roundtableMaxInterjectCount)
+		return nil, nil, 0, http.StatusConflict, "roundtable_lifetime_exceeded", fmt.Sprintf("圆桌已达到最大生命周期上限（%d 分钟），无法继续续轮", int(roundtableMaxAbsoluteLifetime/time.Minute))
+	}
+	if len(rt.Messages) >= roundtableMaxMessages || rt.InterjectCount >= roundtableMaxInterjectCount || rt.CurrentRound >= roundtableInterjectHardMaxRounds {
+		m.mu.Unlock()
+		return nil, nil, 0, http.StatusConflict, "interject_limit_reached", fmt.Sprintf("已达到单圆桌续轮/消息上限（最多 %d 轮 / %d 次插话续轮 / %d 条消息）", roundtableInterjectHardMaxRounds, roundtableMaxInterjectCount, roundtableMaxMessages)
 	}
 
-	nowMs := m.now().UnixMilli()
 	prevRound := rt.CurrentRound
 	nextRound := prevRound + 1
 	rt.InterjectCount++
@@ -2352,7 +2680,6 @@ func (m *roundtableManager) Interject(ctx context.Context, id string, req interj
 	rt.Status = roundtableStatusRunning
 	rt.TTLAnchorMs = nowMs
 	rt.SummaryCard = nil // Clear active card while preserving historical summary messages in timeline.
-	cleanContent := sanitizeRoundtableContent(content)
 	msg := RoundtableMessage{
 		MsgID:       fmt.Sprintf("m_%03d", len(rt.Messages)+1),
 		Round:       nextRound,
@@ -2439,6 +2766,11 @@ func (m *roundtableManager) RetrySeat(ctx context.Context, id, seatSelector stri
 			m.persist()
 		}
 	}
+	if abs := rt.absoluteDeadlineMs(); abs > 0 && m.now().UnixMilli() >= abs {
+		m.mu.Unlock()
+		flushTimeoutOnEarlyExit()
+		return nil, "", "", http.StatusConflict, "roundtable_lifetime_exceeded", fmt.Sprintf("圆桌已达到最大生命周期上限（%d 分钟），无法继续重试", int(roundtableMaxAbsoluteLifetime/time.Minute))
+	}
 	switch seatSnap.State {
 	case roundtableSeatFailed, roundtableSeatTimedOut:
 	case roundtableSeatReplied:
@@ -2453,6 +2785,11 @@ func (m *roundtableManager) RetrySeat(ctx context.Context, id, seatSelector stri
 		m.mu.Unlock()
 		flushTimeoutOnEarlyExit()
 		return nil, "", "", http.StatusConflict, "seat_not_retryable", fmt.Sprintf("该席位当前状态为 %s，无法直接重试", seatSnap.State)
+	}
+	if seatSnap.RetryCount >= roundtableMaxSeatRetries {
+		m.mu.Unlock()
+		flushTimeoutOnEarlyExit()
+		return nil, "", "", http.StatusConflict, "retry_limit_reached", fmt.Sprintf("该席位累计重试次数已达到上限（最多 %d 次）", roundtableMaxSeatRetries)
 	}
 	m.mu.Unlock()
 
@@ -2482,13 +2819,21 @@ func (m *roundtableManager) RetrySeat(ctx context.Context, id, seatSelector stri
 		m.mu.Unlock()
 		return nil, "", "", http.StatusNotFound, "seat_not_found", "未找到指定圆桌席位"
 	}
+	nowMs := m.now().UnixMilli()
+	if abs := rt.absoluteDeadlineMs(); abs > 0 && nowMs >= abs {
+		m.mu.Unlock()
+		return nil, "", "", http.StatusConflict, "roundtable_lifetime_exceeded", fmt.Sprintf("圆桌已达到最大生命周期上限（%d 分钟），无法继续重试", int(roundtableMaxAbsoluteLifetime/time.Minute))
+	}
 	curSeatState := rt.Seats[seatIdx].State
 	if curSeatState != roundtableSeatFailed && curSeatState != roundtableSeatTimedOut {
 		m.mu.Unlock()
 		return nil, "", "", http.StatusConflict, "seat_in_progress", fmt.Sprintf("该席位状态已变更为 %s，请勿重复重试", curSeatState)
 	}
+	if rt.Seats[seatIdx].RetryCount >= roundtableMaxSeatRetries {
+		m.mu.Unlock()
+		return nil, "", "", http.StatusConflict, "retry_limit_reached", fmt.Sprintf("该席位累计重试次数已达到上限（最多 %d 次）", roundtableMaxSeatRetries)
+	}
 
-	nowMs := m.now().UnixMilli()
 	round := rt.CurrentRound
 	if round <= 0 {
 		round = 1
@@ -2514,11 +2859,15 @@ func (m *roundtableManager) RetrySeat(ctx context.Context, id, seatSelector stri
 	}
 	rt.TTLAnchorMs = nowMs
 	desiredDeadline := nowMs + int64(rt.RoundTimeoutSec)*1000
-	if ttlCap := rt.ttlDeadlineMs(); ttlCap > 0 && desiredDeadline > ttlCap {
+	ttlCap := rt.ttlDeadlineMs()
+	if ttlCap > 0 && desiredDeadline > ttlCap {
 		desiredDeadline = ttlCap
 	}
 	if desiredDeadline > rt.RoundDeadlineMs {
 		rt.RoundDeadlineMs = desiredDeadline
+	}
+	if ttlCap > 0 && rt.RoundDeadlineMs > ttlCap {
+		rt.RoundDeadlineMs = ttlCap
 	}
 
 	prevCtx := ""
@@ -2558,6 +2907,7 @@ func (m *roundtableManager) RetrySeat(ctx context.Context, id, seatSelector stri
 	rt.EventSeq++
 	rt.UpdatedAtMs = nowMs
 
+	m.scheduleRoundTimeoutLocked(rt)
 	m.launchSeatDeliveriesLocked(rt, round, []roundtableDispatchTask{
 		{
 			idx:    seatIdx,
@@ -2674,11 +3024,11 @@ func enrichSummaryCardColors(card *RoundtableSummaryCard, rt *CollabRoundtable) 
 }
 
 var (
-	codeFenceStripRe     = regexp.MustCompile("(?s)```(?:json|JSON)?\\s*(.*?)\\s*```")
-	mdHeadingConsensusRe = regexp.MustCompile(`^(?:#{1,4}\s*|\*\*)?(?:\d+[.、]\s*)?(?:达成共识|统一结论|共识|一致结论|达成一致)(?:\*\*)?[：:]?\s*$`)
-	mdHeadingDissentRe   = regexp.MustCompile(`^(?:#{1,4}\s*|\*\*)?(?:\d+[.、]\s*)?(?:保留意见与分歧|分歧与保留意见|保留意见|分歧点|不同意见|争议点)(?:\*\*)?[：:]?\s*$`)
-	mdHeadingDecisionRe  = regexp.MustCompile(`^(?:#{1,4}\s*|\*\*)?(?:\d+[.、]\s*)?(?:待拍板决策|待你决策|待拍板项|待用户拍板|待决策|决策项)(?:\*\*)?[：:]?\s*$`)
-	mdHeadingActionRe    = regexp.MustCompile(`^(?:#{1,4}\s*|\*\*)?(?:\d+[.、]\s*)?(?:推荐下一步|建议下一步|下一步行动|推荐行动)(?:\*\*)?[：:]?\s*(.*)$`)
+	codeFenceStripRe     = regexp.MustCompile("(?s)```(?:[a-zA-Z0-9_-]+)?\\s*(.*?)\\s*```")
+	mdHeadingConsensusRe = regexp.MustCompile(`^(?:(?:#{1,4}\s*)(?:\d+[.、]\s*)?(?:\*\*)?(?:达成共识|统一结论|共识|一致结论|达成一致)[^\n]{0,32}|(?:\*\*)?(?:\d+[.、]\s*)?(?:达成共识|统一结论|共识|一致结论|达成一致)(?:\s*[（(\[【][^）)\]】\n]{0,24}[）)\]】])?(?:\*\*)?\s*[：:]?)\s*$`)
+	mdHeadingDissentRe   = regexp.MustCompile(`^(?:(?:#{1,4}\s*)(?:\d+[.、]\s*)?(?:\*\*)?(?:保留意见与分歧|分歧与保留意见|保留意见|分歧点|分歧|不同意见|争议点)[^\n]{0,32}|(?:\*\*)?(?:\d+[.、]\s*)?(?:保留意见与分歧|分歧与保留意见|保留意见|分歧点|分歧|不同意见|争议点)(?:\s*[（(\[【][^）)\]】\n]{0,24}[）)\]】])?(?:\*\*)?\s*[：:]?)\s*$`)
+	mdHeadingDecisionRe  = regexp.MustCompile(`^(?:(?:#{1,4}\s*)(?:\d+[.、]\s*)?(?:\*\*)?(?:待拍板决策|待你决策|待拍板项|待用户拍板|待决策|决策项)[^\n]{0,32}|(?:\*\*)?(?:\d+[.、]\s*)?(?:待拍板决策|待你决策|待拍板项|待用户拍板|待决策|决策项)(?:\s*[（(\[【][^）)\]】\n]{0,24}[）)\]】])?(?:\*\*)?\s*[：:]?)\s*$`)
+	mdHeadingActionRe    = regexp.MustCompile(`^(?:#{1,4}\s*|\*\*)?(?:\d+[.、]\s*)?(?:\*\*)?(?:推荐下一步|建议下一步|下一步行动|推荐行动)(?:\s*[（(\[【][^）)\]】\n]{0,24}[）)\]】])?(?:\*\*)?\s*[：:]?\s*(.*)$`)
 	atSeatMentionRe      = regexp.MustCompile(`@([^\s：:（(，,。;；]+)`)
 )
 
@@ -2787,34 +3137,50 @@ func parseMarkdownThreeStageSummary(rawOut string, rt *CollabRoundtable) (*Round
 	return card, true
 }
 
+func tryParseRoundtableSummaryJSON(candidate string, rt *CollabRoundtable) (*RoundtableSummaryCard, bool) {
+	s := strings.TrimSpace(candidate)
+	if s == "" {
+		return nil, false
+	}
+	idx := strings.Index(s, "{")
+	end := strings.LastIndex(s, "}")
+	if idx < 0 || end <= idx {
+		return nil, false
+	}
+	var card RoundtableSummaryCard
+	if err := json.Unmarshal([]byte(s[idx:end+1]), &card); err != nil {
+		return nil, false
+	}
+	hasContent := len(card.Consensus) > 0 || len(card.Divergences) > 0 || len(card.Dissents) > 0 ||
+		len(card.DecisionsNeeded) > 0 || strings.TrimSpace(card.RecommendedNextAction) != ""
+	if !hasContent {
+		return nil, false
+	}
+	card.GeneratedBy = "voice_llm"
+	enrichSummaryCardColors(&card, rt)
+	return &card, true
+}
+
 // parseRoundtableSummaryOutput implements 2-stage LLM output parsing (Layer 1: strict JSON with
-// fence stripping -> Layer 2: Markdown three-stage fallback). Layer 3 rule_fallback runs in Converge
-// when LLM is unavailable or both parsers fail.
+// multi-fence fallback -> Layer 2: Markdown three-stage fallback). Layer 3 rule_fallback runs in
+// Converge when LLM is unavailable or both parsers fail.
 func parseRoundtableSummaryOutput(rawOut string, rt *CollabRoundtable) (*RoundtableSummaryCard, error) {
 	trimmed := strings.TrimSpace(rawOut)
 	if trimmed == "" {
 		return nil, errors.New("empty summary output")
 	}
 
-	// Layer 1: Strict JSON (automatically unwrap ```json ... ``` code fences).
-	jsonCand := trimmed
-	if m := codeFenceStripRe.FindStringSubmatch(trimmed); len(m) == 2 && strings.TrimSpace(m[1]) != "" {
-		jsonCand = strings.TrimSpace(m[1])
-	}
-	if idx := strings.Index(jsonCand, "{"); idx >= 0 {
-		if end := strings.LastIndex(jsonCand, "}"); end > idx {
-			sub := jsonCand[idx : end+1]
-			var card RoundtableSummaryCard
-			if err := json.Unmarshal([]byte(sub), &card); err == nil {
-				hasContent := len(card.Consensus) > 0 || len(card.Divergences) > 0 || len(card.Dissents) > 0 ||
-					len(card.DecisionsNeeded) > 0 || strings.TrimSpace(card.RecommendedNextAction) != ""
-				if hasContent {
-					card.GeneratedBy = "voice_llm"
-					enrichSummaryCardColors(&card, rt)
-					return &card, nil
-				}
+	// Layer 1: Strict JSON — try every fenced code block in sequence before falling back to raw text
+	// so a preceding non-JSON fence (e.g. ```go ...```) never hides a subsequent ```json ...``` block.
+	for _, m := range codeFenceStripRe.FindAllStringSubmatch(trimmed, -1) {
+		if len(m) == 2 {
+			if card, ok := tryParseRoundtableSummaryJSON(m[1], rt); ok {
+				return card, nil
 			}
 		}
+	}
+	if card, ok := tryParseRoundtableSummaryJSON(trimmed, rt); ok {
+		return card, nil
 	}
 
 	// Layer 2: Markdown three-stage structured parser.
@@ -2831,7 +3197,7 @@ func (m *roundtableManager) defaultSummarizeWithLLM(ctx context.Context, rt *Col
 		return nil, errors.New("voice llm not configured")
 	}
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "议题: %s\n参会席位: %s\n讨论记录:\n", rt.Topic, formatRoundtableParticipants(rt.Seats))
+	fmt.Fprintf(&sb, "议题: %s\n参会席位: %s\n讨论记录:\n", sanitizeRoundtableContent(rt.Topic), formatRoundtableParticipants(rt.Seats))
 	for _, msg := range rt.Messages {
 		switch msg.Kind {
 		case "opinion", "rebuttal":
@@ -3054,11 +3420,9 @@ func (m *roundtableManager) Converge(ctx context.Context, id string) (*CollabRou
 		return nil, http.StatusConflict, "already_done", "圆桌已完成收敛"
 	}
 	m.evaluateTimeoutsLocked(rt)
-	// P0-2: Cancel any in-flight round fan-out goroutines upon entering CONVERGING.
-	if cancel := m.roundCancels[rt.RoundtableID]; cancel != nil {
-		cancel()
-		delete(m.roundCancels, rt.RoundtableID)
-	}
+	// P0-2 & P1-3: Cancel in-flight round fan-out goroutines and timeout timer upon entering CONVERGING.
+	m.clearRoundTimeoutLocked(rt.RoundtableID)
+	m.cancelRoundContextLocked(rt.RoundtableID)
 	rt.Status = roundtableStatusConverging
 	rt.RoundPhase = roundtablePhaseConverging
 	rt.EventSeq++
@@ -3145,10 +3509,8 @@ func (m *roundtableManager) Stop(id string, sendCtrlC bool) (*CollabRoundtable, 
 	rt.Status = roundtableStatusStopped
 	rt.EventSeq++
 	rt.UpdatedAtMs = nowMs
-	if cancel := m.roundCancels[rt.RoundtableID]; cancel != nil {
-		cancel()
-		delete(m.roundCancels, rt.RoundtableID)
-	}
+	m.clearRoundTimeoutLocked(rt.RoundtableID)
+	m.cancelRoundContextLocked(rt.RoundtableID)
 	stopMsg := RoundtableMessage{
 		MsgID:       fmt.Sprintf("m_%03d", len(rt.Messages)+1),
 		Round:       rt.CurrentRound,
@@ -3364,22 +3726,18 @@ func registerCollabRoundtableRoutes(
 					writeRTJSON(w, st, map[string]any{"ok": false, "code": code, "error": msg})
 					return
 				}
+				if isTempWebGatewayRequest(r) {
+					writeRTJSON(w, http.StatusForbidden, map[string]any{
+						"ok":    false,
+						"code":  "forbidden_in_temp_web",
+						"error": "公网临时网页会话不支持圆桌插话或备注写入",
+					})
+					return
+				}
 				r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
 				var req interjectRoundtableRequest
 				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 					writeRTJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "code": "invalid_json", "error": "无效的 JSON 请求体"})
-					return
-				}
-				triggerRound := true
-				if req.TriggerRound != nil {
-					triggerRound = *req.TriggerRound
-				}
-				if isTempWebGatewayRequest(r) && triggerRound {
-					writeRTJSON(w, http.StatusForbidden, map[string]any{
-						"ok":    false,
-						"code":  "forbidden_in_temp_web",
-						"error": "公网临时网页会话不支持插话触发续轮派发，仅支持 trigger_round=false 记录备注",
-					})
 					return
 				}
 				rt, msg, triggeredRound, status, errCode, errMsg := rtMgr.Interject(r.Context(), rtID, req)

@@ -52,6 +52,7 @@ type peerMailbox struct {
 	items    map[string][]PeerMailboxItem
 	nowFn    func() time.Time
 	onChange func()
+	onDrop   func(item PeerMailboxItem, reason string)
 }
 
 func newPeerMailbox() *peerMailbox {
@@ -77,6 +78,15 @@ func (m *peerMailbox) SetOnChange(fn func()) {
 	m.mu.Unlock()
 }
 
+func (m *peerMailbox) SetOnDrop(fn func(item PeerMailboxItem, reason string)) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.onDrop = fn
+	m.mu.Unlock()
+}
+
 func (m *peerMailbox) notifyChange() {
 	if m == nil {
 		return
@@ -86,6 +96,21 @@ func (m *peerMailbox) notifyChange() {
 	m.mu.Unlock()
 	if fn != nil {
 		fn()
+	}
+}
+
+func (m *peerMailbox) notifyDropped(items []PeerMailboxItem, reason string) {
+	if m == nil || len(items) == 0 {
+		return
+	}
+	m.mu.Lock()
+	fn := m.onDrop
+	m.mu.Unlock()
+	if fn == nil {
+		return
+	}
+	for _, it := range items {
+		fn(it, reason)
 	}
 }
 
@@ -131,8 +156,8 @@ func (m *peerMailbox) MigratePidToConv(convID string, wtPID uint32) {
 	m.mu.Unlock()
 }
 
-func (m *peerMailbox) pruneExpiredLocked(nowMs int64) int {
-	removed := 0
+func (m *peerMailbox) pruneExpiredLocked(nowMs int64) []PeerMailboxItem {
+	var dropped []PeerMailboxItem
 	for k, list := range m.items {
 		if len(list) == 0 {
 			delete(m.items, k)
@@ -141,7 +166,7 @@ func (m *peerMailbox) pruneExpiredLocked(nowMs int64) int {
 		kept := list[:0]
 		for _, it := range list {
 			if it.ExpiresAt > 0 && nowMs >= it.ExpiresAt {
-				removed++
+				dropped = append(dropped, clonePeerMailboxItem(it))
 				continue
 			}
 			kept = append(kept, it)
@@ -152,7 +177,7 @@ func (m *peerMailbox) pruneExpiredLocked(nowMs int64) int {
 			m.items[k] = kept
 		}
 	}
-	return removed
+	return dropped
 }
 
 func (m *peerMailbox) PruneExpired() int {
@@ -161,8 +186,10 @@ func (m *peerMailbox) PruneExpired() int {
 	}
 	nowMs := m.now().UnixMilli()
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.pruneExpiredLocked(nowMs)
+	dropped := m.pruneExpiredLocked(nowMs)
+	m.mu.Unlock()
+	m.notifyDropped(dropped, "mailbox_expired")
+	return len(dropped)
 }
 
 func (m *peerMailbox) evictOldestSessionLocked() {
@@ -227,11 +254,12 @@ func (m *peerMailbox) EnqueueWithClientMsgID(
 	nowMs := now.UnixMilli()
 
 	m.mu.Lock()
-	m.pruneExpiredLocked(nowMs)
+	dropped := m.pruneExpiredLocked(nowMs)
 	m.migratePidToConvLocked(convID, wtPID)
 	key := queueSessionKey(convID, wtPID)
 	if key == "" {
 		m.mu.Unlock()
+		m.notifyDropped(dropped, "mailbox_expired")
 		return PeerMailboxItem{}, 0, false, errors.New("缺少有效的 conversation_id 或 pid")
 	}
 
@@ -256,16 +284,19 @@ func (m *peerMailbox) EnqueueWithClientMsgID(
 		if it.ID == id {
 			cp := clonePeerMailboxItem(it)
 			m.mu.Unlock()
+			m.notifyDropped(dropped, "mailbox_expired")
 			return cp, idx + 1, false, nil
 		}
 		if env != nil && env.ReqID != "" && env.Kind == "req" &&
 			it.Envelope != nil && strings.EqualFold(it.Envelope.ReqID, env.ReqID) && it.Envelope.Kind == "req" {
 			m.mu.Unlock()
+			m.notifyDropped(dropped, "mailbox_expired")
 			return PeerMailboxItem{}, 0, true, nil
 		}
 	}
 	if len(cur) >= maxPeerMailboxItemsPerSession {
 		m.mu.Unlock()
+		m.notifyDropped(dropped, "mailbox_expired")
 		return PeerMailboxItem{}, 0, false, fmt.Errorf("Agent 协同信箱已满（最多 %d 条）", maxPeerMailboxItemsPerSession)
 	}
 
@@ -294,6 +325,7 @@ func (m *peerMailbox) EnqueueWithClientMsgID(
 	pos := len(cur)
 	m.mu.Unlock()
 
+	m.notifyDropped(dropped, "mailbox_expired")
 	m.notifyChange()
 	return clonePeerMailboxItem(item), pos, false, nil
 }
@@ -305,23 +337,28 @@ func (m *peerMailbox) PopForDrain(convID string, wtPID uint32) (PeerMailboxItem,
 	}
 	nowMs := m.now().UnixMilli()
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.migratePidToConvLocked(convID, wtPID)
 	key := queueSessionKey(convID, wtPID)
 	if key == "" {
+		m.mu.Unlock()
 		return PeerMailboxItem{}, false
 	}
 	cur := m.items[key]
 	if len(cur) == 0 {
+		m.mu.Unlock()
 		return PeerMailboxItem{}, false
 	}
 	// Skip any expired entries at the front before popping.
 	idx := 0
+	var expired []PeerMailboxItem
 	for idx < len(cur) && cur[idx].ExpiresAt > 0 && nowMs >= cur[idx].ExpiresAt {
+		expired = append(expired, clonePeerMailboxItem(cur[idx]))
 		idx++
 	}
 	if idx >= len(cur) {
 		delete(m.items, key)
+		m.mu.Unlock()
+		m.notifyDropped(expired, "mailbox_expired")
 		return PeerMailboxItem{}, false
 	}
 	head := clonePeerMailboxItem(cur[idx])
@@ -331,6 +368,8 @@ func (m *peerMailbox) PopForDrain(convID string, wtPID uint32) (PeerMailboxItem,
 	} else {
 		m.items[key] = rest
 	}
+	m.mu.Unlock()
+	m.notifyDropped(expired, "mailbox_expired")
 	return head, true
 }
 
@@ -342,6 +381,7 @@ func (m *peerMailbox) ReinsertFront(convID string, wtPID uint32, item PeerMailbo
 	}
 	nowMs := m.now().UnixMilli()
 	if item.ExpiresAt > 0 && nowMs >= item.ExpiresAt {
+		m.notifyDropped([]PeerMailboxItem{clonePeerMailboxItem(item)}, "mailbox_expired")
 		return
 	}
 	m.mu.Lock()
@@ -544,13 +584,14 @@ func (m *peerMailbox) SnapshotKeys() []string {
 	}
 	nowMs := m.now().UnixMilli()
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.pruneExpiredLocked(nowMs)
+	dropped := m.pruneExpiredLocked(nowMs)
 	keys := make([]string, 0, len(m.items))
 	for k, list := range m.items {
 		if len(list) > 0 {
 			keys = append(keys, k)
 		}
 	}
+	m.mu.Unlock()
+	m.notifyDropped(dropped, "mailbox_expired")
 	return keys
 }
