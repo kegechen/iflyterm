@@ -775,7 +775,7 @@ func callBridgeWebPCRequest(req webPCRequest) *C.char {
 	}
 	bridgeMu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), webPCRequestTimeout(req.Path))
 	defer cancel()
 	out := performWebPCRequest(ctx, activeMgr, req, nil)
 	b, _ := json.Marshal(out)

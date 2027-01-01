@@ -725,6 +725,9 @@ func TestWebProxyDenylistCSRFHeadersSSEUploadAndWS(t *testing.T) {
 		{http.MethodGet, "/_iflyterm/p2p/signal"},
 		{http.MethodPost, "/api/agy/hook"},
 		{http.MethodGet, "/api/agy/internal/state"},
+		{http.MethodGet, "/api/agy/auto-retry/config"},
+		{http.MethodPost, "/api/agy/auto-retry/config"},
+		{http.MethodGet, "/api/fs/complete"},
 		{http.MethodGet, "/api/local/read"},
 		{http.MethodPost, "/api/fed/hosts/alias"},
 		{http.MethodPost, "/api/fed/hosts/revoke"},
@@ -735,12 +738,18 @@ func TestWebProxyDenylistCSRFHeadersSSEUploadAndWS(t *testing.T) {
 		{http.MethodPost, "/api/fed/exposures"},
 		{http.MethodDelete, "/api/fed/exposures/e1"},
 		{http.MethodGet, "/api/voice/config/all"},
+		{http.MethodGet, "/api/voice/habits"},
+		{http.MethodGet, "/api/voice/profile"},
+		{http.MethodGet, "/api/voice/agent-profiles"},
 		{http.MethodPost, "/api/voice/import-agent"},
 		{http.MethodPost, "/api/voice/import-pi"},
 		{http.MethodGet, "/api/voice/memory/export"},
 		{http.MethodPost, "/api/voice/memory/import"},
 		{http.MethodGet, "/api/diag/voice-perf/latest"},
 		{http.MethodPost, "/api/astudio/launch"},
+		{http.MethodPost, "/api/astudio/auth/bearer"},
+		{http.MethodPost, "/api/astudio/select-device"},
+		{http.MethodPost, "/api/astudio/logout"},
 		{http.MethodPost, "/api/server/upgrade"},
 		{http.MethodPost, "/api/sessions/open-terminal"},
 		{http.MethodGet, "/api/agy/../local/secret"},
@@ -1817,6 +1826,119 @@ console.log('QR_VERIFY_V8_V10_OK');
 	out, runErr := cmd.CombinedOutput()
 	if runErr != nil || !strings.Contains(string(out), "QR_VERIFY_V8_V10_OK") {
 		t.Fatalf("embedded QR V8/V10 verify failed: err=%v output=%s", runErr, string(out))
+	}
+}
+
+func TestWebProxyResponseHeaderTimeoutReleasesStream(t *testing.T) {
+	origTimeout := webProxyResponseHeaderTimeout
+	webProxyResponseHeaderTimeout = 150 * time.Millisecond
+	defer func() { webProxyResponseHeaderTimeout = origTimeout }()
+
+	token := "0123456789abcdef0123456789abcdef"
+	relayHost := "relay.example.com"
+	webHost := "app.ifly.qzz.io"
+	now := time.Now().UTC()
+
+	srv := NewRelayServer(ServerConfig{
+		PublicHost:    relayHost,
+		WebPublicHost: webHost,
+		Tokens:        []string{token},
+		NowFn:         func() time.Time { return now },
+	})
+	defer srv.FlushState()
+	relayTS := httptest.NewServer(srv)
+	defer relayTS.Close()
+	gwTS := httptest.NewServer(srv.WebGateway())
+	defer gwTS.Close()
+
+	unblock := make(chan struct{})
+	defer close(unblock)
+
+	pcMux := http.NewServeMux()
+	pcMux.HandleFunc("/api/slow-header", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-unblock:
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	pcMux.HandleFunc("/api/sse-slow-body", func(w http.ResponseWriter, r *http.Request) {
+		fl, _ := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: first\n\n"))
+		if fl != nil {
+			fl.Flush()
+		}
+		// Exceed ResponseHeaderTimeout AFTER headers have been sent; SSE body must still stream cleanly.
+		time.Sleep(250 * time.Millisecond)
+		_, _ = w.Write([]byte("data: second\n\n"))
+		if fl != nil {
+			fl.Flush()
+		}
+	})
+
+	pcID, _ := relayproto.GenerateIdentity("pc-rht")
+	pc := startFakeWebPC(t, relayTS.URL, relayHost, token, pcID, pcMux)
+	defer pc.close()
+
+	fix := performFullWebLogin(t, gwTS.URL, webHost, token, pcID, "RHT-PC", true, 1800, now)
+
+	// 1. Slow upstream that never sends response headers MUST abort around 150ms (not hang) and release stream slot.
+	start := time.Now()
+	req, _ := http.NewRequest(http.MethodGet, gwTS.URL+"/api/slow-header", nil)
+	req.Host = webHost
+	req.AddCookie(fix.sessionCok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("slow-header request error: %v", err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	elapsed := time.Since(start)
+	if resp.StatusCode != http.StatusBadGateway && resp.StatusCode != http.StatusGatewayTimeout && resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 502/503/504 on response header timeout, got %d", resp.StatusCode)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("slow-header took %v, expected prompt ResponseHeaderTimeout abort", elapsed)
+	}
+
+	srv.stateMu.Lock()
+	ws := srv.webSessions[fix.webSID]
+	srv.stateMu.Unlock()
+	if ws == nil {
+		t.Fatal("expected active web session")
+	}
+	ws.dialMu.Lock()
+	wt := ws.tunnel
+	ws.dialMu.Unlock()
+	if wt == nil {
+		t.Fatal("expected active web tunnel")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if wt.inFlightStreams.Load() == 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := wt.inFlightStreams.Load(); got != 0 {
+		t.Fatalf("inFlightStreams leaked after ResponseHeaderTimeout: got %d, want 0", got)
+	}
+
+	// 2. SSE stream that sends headers immediately and streams body > ResponseHeaderTimeout MUST succeed.
+	sseReq, _ := http.NewRequest(http.MethodGet, gwTS.URL+"/api/sse-slow-body", nil)
+	sseReq.Host = webHost
+	sseReq.AddCookie(fix.sessionCok)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("sse-slow-body request error: %v", err)
+	}
+	sseBody, _ := io.ReadAll(sseResp.Body)
+	sseResp.Body.Close()
+	if sseResp.StatusCode != http.StatusOK || !strings.Contains(string(sseBody), "data: second") {
+		t.Fatalf("SSE stream unexpectedly broken by ResponseHeaderTimeout: status=%d body=%q", sseResp.StatusCode, string(sseBody))
 	}
 }
 

@@ -546,12 +546,20 @@ func isWebProxyBlockedRoute(r *http.Request) bool {
 		"/_iflyterm",
 		"/api/agy/hook",
 		"/api/agy/internal",
+		"/api/agy/auto-retry/config",
+		"/api/fs/complete",
 		"/api/local",
 		"/api/voice/config",
+		"/api/voice/habits",
+		"/api/voice/profile",
+		"/api/voice/agent-profiles",
 		"/api/voice/memory/export",
 		"/api/voice/memory/import",
 		"/api/diag",
 		"/api/astudio/launch",
+		"/api/astudio/auth/bearer",
+		"/api/astudio/select-device",
+		"/api/astudio/logout",
 		"/api/server/upgrade",
 		"/api/sessions/open-terminal",
 		"/api/fed/hosts/alias",
@@ -628,6 +636,11 @@ const (
 	defaultMaxWebProxyBodyBytes = 4 << 20 // 4 MiB default body limit for non-upload proxy routes
 	maxWebVoiceSTTBodyBytes     = 6 << 20 // 6 MiB body limit for /api/voice/stt audio uploads
 )
+
+// webProxyResponseHeaderTimeout bounds how long the relay waits for PC response headers
+// before aborting a hung stream (prevents slow upstreams from exhausting the 32-stream cap),
+// while leaving long-lived SSE bodies unaffected once headers arrive.
+var webProxyResponseHeaderTimeout = 60 * time.Second
 
 func (gw *WebGateway) handleProxy(w http.ResponseWriter, r *http.Request) {
 	// 1. Edge 404 denylist FIRST (never leaks existence or touches PC tunnel).
@@ -716,9 +729,10 @@ func (gw *WebGateway) handleProxy(w http.ResponseWriter, r *http.Request) {
 	var openedStream *trackedWebStream
 	var dialErr error
 	transport := &http.Transport{
-		DisableCompression: true,
-		DisableKeepAlives:  true,
-		MaxIdleConns:       1,
+		DisableCompression:    true,
+		DisableKeepAlives:     true,
+		MaxIdleConns:          1,
+		ResponseHeaderTimeout: webProxyResponseHeaderTimeout,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			if !streamUsed.CompareAndSwap(false, true) {
 				return nil, errWebTunnelUnavailable

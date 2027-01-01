@@ -386,6 +386,15 @@ func TestPerformWebPCRequestReusesActiveRelayTunnel(t *testing.T) {
 
 	var seenHost, seenOrigin, seenMethod, seenPath string
 	var reqCount atomic.Int32
+	// Mirror PC-side validateMobileInternalRequest (server/relay_p2p.go:365):
+	// /_iflyterm/web-session/* MUST reject non-p2p.SignalHost (including tailterm.relay.local) with 403!
+	requireSignalHost := func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Host != p2p.SignalHost {
+			http.Error(w, "Forbidden: invalid signal host", http.StatusForbidden)
+			return false
+		}
+		return true
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc(pcWebSessionPathGrant, func(w http.ResponseWriter, r *http.Request) {
 		reqCount.Add(1)
@@ -393,6 +402,9 @@ func TestPerformWebPCRequestReusesActiveRelayTunnel(t *testing.T) {
 		seenOrigin = r.Header.Get("Origin")
 		seenMethod = r.Method
 		seenPath = r.URL.Path
+		if !requireSignalHost(w, r) {
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 		if !bytes.Contains(body, []byte("web_session_id")) {
 			http.Error(w, "missing body", http.StatusBadRequest)
@@ -406,6 +418,9 @@ func TestPerformWebPCRequestReusesActiveRelayTunnel(t *testing.T) {
 	})
 	mux.HandleFunc(pcWebSessionPathList, func(w http.ResponseWriter, r *http.Request) {
 		reqCount.Add(1)
+		if !requireSignalHost(w, r) {
+			return
+		}
 		if r.Method != http.MethodGet {
 			http.Error(w, "GET required", http.StatusMethodNotAllowed)
 			return
@@ -414,7 +429,27 @@ func TestPerformWebPCRequestReusesActiveRelayTunnel(t *testing.T) {
 	})
 	mux.HandleFunc(pcWebSessionPathRevoke, func(w http.ResponseWriter, r *http.Request) {
 		reqCount.Add(1)
+		if !requireSignalHost(w, r) {
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "revoked": true})
+	})
+	// Mirror PC-side business federation endpoints: /api/fed/pair/* MUST receive relayProxyUpstreamHost.
+	mux.HandleFunc(pcFedPairMobileInvite, func(w http.ResponseWriter, r *http.Request) {
+		reqCount.Add(1)
+		if r.Host != relayProxyUpstreamHost {
+			http.Error(w, "Forbidden: expected relayProxyUpstreamHost", http.StatusForbidden)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "invite": "inv-1"})
+	})
+	mux.HandleFunc(pcFedPairMobileAccept, func(w http.ResponseWriter, r *http.Request) {
+		reqCount.Add(1)
+		if r.Host != relayProxyUpstreamHost {
+			http.Error(w, "Forbidden: expected relayProxyUpstreamHost", http.StatusForbidden)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "accepted": true})
 	})
 
 	httpSrv := &http.Server{Handler: mux}
@@ -442,8 +477,8 @@ func TestPerformWebPCRequestReusesActiveRelayTunnel(t *testing.T) {
 	if grantRes["ok"] != true || grantRes["status"] != 200 || grantRes["reused_active"] != true || grantRes["transport"] != "active_relay" {
 		t.Fatalf("grant over active relay failed: %+v", grantRes)
 	}
-	if seenHost != relayProxyUpstreamHost || seenOrigin != "" || seenMethod != http.MethodPost || seenPath != pcWebSessionPathGrant {
-		t.Fatalf("unexpected request metadata: host=%q origin=%q method=%q path=%q", seenHost, seenOrigin, seenMethod, seenPath)
+	if seenHost != p2p.SignalHost || seenOrigin != "" || seenMethod != http.MethodPost || seenPath != pcWebSessionPathGrant {
+		t.Fatalf("unexpected request metadata: host=%q (want %q) origin=%q method=%q path=%q", seenHost, p2p.SignalHost, seenOrigin, seenMethod, seenPath)
 	}
 
 	listRes := performWebPCRequest(context.Background(), mgr, webPCRequest{
@@ -461,11 +496,27 @@ func TestPerformWebPCRequestReusesActiveRelayTunnel(t *testing.T) {
 		t.Fatalf("revoke over active relay failed: %+v", revokeRes)
 	}
 
+	// Verify /api/fed/pair/{mobile-invite,mobile-accept} keep relayProxyUpstreamHost (not p2p.SignalHost).
+	inviteRes := performWebPCRequest(context.Background(), mgr, webPCRequest{
+		Path:     pcFedPairMobileInvite,
+		BodyJSON: `{"ttl_sec":300}`,
+	}, nil)
+	if inviteRes["ok"] != true || inviteRes["status"] != 200 {
+		t.Fatalf("fed mobile-invite over active relay failed: %+v", inviteRes)
+	}
+	acceptRes := performWebPCRequest(context.Background(), mgr, webPCRequest{
+		Path:     pcFedPairMobileAccept,
+		BodyJSON: `{"invite":"inv-1"}`,
+	}, nil)
+	if acceptRes["ok"] != true || acceptRes["status"] != 200 {
+		t.Fatalf("fed mobile-accept over active relay failed: %+v", acceptRes)
+	}
+
 	if dialCount.Load() != 0 {
 		t.Fatalf("active reuse must never trigger a second dial, got dialCount=%d", dialCount.Load())
 	}
-	if reqCount.Load() != 3 {
-		t.Fatalf("expected 3 requests on active tunnel, got %d", reqCount.Load())
+	if reqCount.Load() != 5 {
+		t.Fatalf("expected 5 requests on active tunnel, got %d", reqCount.Load())
 	}
 	// Active tunnel must remain open and usable for subsequent streams.
 	if cliSess.IsClosed() {
@@ -532,7 +583,11 @@ func TestPerformWebPCRequestReusesActiveP2PQUIC(t *testing.T) {
 		streamLn := &quicSingleConnListener{conn: conn}
 		hSrv := &http.Server{
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == pcWebSessionPathGrant && r.Host == relayProxyUpstreamHost {
+				if r.URL.Path == pcWebSessionPathGrant {
+					if r.Host != p2p.SignalHost {
+						http.Error(w, "Forbidden: invalid signal host", http.StatusForbidden)
+						return
+					}
 					_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "via": "p2p"})
 					return
 				}
@@ -717,8 +772,8 @@ func TestPerformWebPCRequestOneShotLifecycleAndNoLeak(t *testing.T) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc(pcWebSessionPathGrant, func(w http.ResponseWriter, r *http.Request) {
-		if r.Host != relayProxyUpstreamHost || r.Method != http.MethodPost {
-			http.Error(w, "bad grant req", http.StatusForbidden)
+		if r.Host != p2p.SignalHost || r.Method != http.MethodPost {
+			http.Error(w, "Forbidden: invalid signal host", http.StatusForbidden)
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -728,9 +783,17 @@ func TestPerformWebPCRequestOneShotLifecycleAndNoLeak(t *testing.T) {
 		})
 	})
 	mux.HandleFunc(pcWebSessionPathList, func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != p2p.SignalHost {
+			http.Error(w, "Forbidden: invalid signal host", http.StatusForbidden)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "sessions": []string{"s1"}})
 	})
 	mux.HandleFunc(pcWebSessionPathRevoke, func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != p2p.SignalHost {
+			http.Error(w, "Forbidden: invalid signal host", http.StatusForbidden)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 	})
 
@@ -885,5 +948,23 @@ func TestPerformWebPCRequestOneShotLifecycleAndNoLeak(t *testing.T) {
 	case <-mock.closedSessions:
 	case <-time.After(3 * time.Second):
 		t.Fatalf("Mode 2 one-shot session did not close cleanly (activeConns=%d)", mock.activeConns.Load())
+	}
+}
+
+func TestWebPCRequestTimeout(t *testing.T) {
+	if got := webPCRequestTimeout(pcFedPairMobileAccept); got != 45*time.Second {
+		t.Fatalf("mobile-accept timeout = %v, want 45s", got)
+	}
+	if got := webPCRequestTimeout(pcFedPairMobileInvite); got != 45*time.Second {
+		t.Fatalf("mobile-invite timeout = %v, want 45s", got)
+	}
+	if got := webPCRequestTimeout(pcWebSessionPathGrant); got != 25*time.Second {
+		t.Fatalf("web-session grant timeout = %v, want 25s", got)
+	}
+	if got := webPCRequestTimeout(pcWebSessionPathList); got != 25*time.Second {
+		t.Fatalf("web-session list timeout = %v, want 25s", got)
+	}
+	if got := webPCRequestTimeout(pcWebSessionPathRevoke); got != 25*time.Second {
+		t.Fatalf("web-session revoke timeout = %v, want 25s", got)
 	}
 }

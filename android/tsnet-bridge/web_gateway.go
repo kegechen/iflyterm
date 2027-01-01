@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/yamux"
+	"github.com/kegechen/iflyterm/p2p"
 )
 
 const (
@@ -434,11 +435,38 @@ func matchActiveRelayManager(curMode, curRelayURL, curNodeID, curPCFP string, cu
 	return true
 }
 
+// resolveWebPCRequestHost selects the exact Host header expected by the PC mTLS handler:
+// - /_iflyterm/* internal mobile control endpoints (e.g. /_iflyterm/web-session/{grant,list,revoke})
+//   require p2p.SignalHost ("p2p-signal.tailterm.internal") per server/relay_p2p.go validateMobileInternalRequest.
+// - Business API endpoints (e.g. /api/fed/pair/*) use relayProxyUpstreamHost ("tailterm.relay.local").
+const (
+	webPCRequestDefaultTimeout = 25 * time.Second
+	webPCRequestFedPairTimeout = 45 * time.Second
+)
+
+// webPCRequestTimeout returns the per-route timeout for mobile-to-PC mTLS requests.
+// Cross-host federation pairing endpoints perform a dual-hop handshake (up to ~35s worst case),
+// so they need a 45s budget while regular web-session endpoints use 25s.
+func webPCRequestTimeout(endpointPath string) time.Duration {
+	if strings.HasPrefix(strings.TrimSpace(endpointPath), "/api/fed/pair/") {
+		return webPCRequestFedPairTimeout
+	}
+	return webPCRequestDefaultTimeout
+}
+
+func resolveWebPCRequestHost(endpointPath string) string {
+	if strings.HasPrefix(strings.TrimSpace(endpointPath), "/_iflyterm/") {
+		return p2p.SignalHost
+	}
+	return relayProxyUpstreamHost
+}
+
 func executeWebPCRequestOnStream(ctx context.Context, stream net.Conn, method, endpointPath string, rawBody []byte) (int, []byte, error) {
 	if dl, ok := ctx.Deadline(); ok {
 		_ = stream.SetDeadline(dl)
 	}
-	reqURL := "http://" + relayProxyUpstreamHost + endpointPath
+	targetHost := resolveWebPCRequestHost(endpointPath)
+	reqURL := "http://" + targetHost + endpointPath
 	var bodyReader io.Reader
 	if method == http.MethodPost {
 		bodyReader = bytes.NewReader(rawBody)
@@ -448,7 +476,7 @@ func executeWebPCRequestOnStream(ctx context.Context, stream net.Conn, method, e
 		_ = stream.Close()
 		return 0, nil, err
 	}
-	httpReq.Host = relayProxyUpstreamHost
+	httpReq.Host = targetHost
 	httpReq.Header.Set("Accept", "application/json")
 	if method == http.MethodPost {
 		httpReq.Header.Set("Content-Type", "application/json")
