@@ -808,15 +808,20 @@ func extractContentFileCandidates(content, role string) []rawSessionFileEntry {
 		}
 	}
 
-	// 4. Bare Windows absolute paths & controlled POSIX absolute paths (with valid extension)
+	// 4. Bare Windows absolute paths & controlled POSIX absolute paths (clean line suffixes/punctuation
+	// BEFORE checking extension so POSIX paths like /tmp/.../issue#42.md#L10-L20 or /home/u/a.go:12 are preserved).
 	for _, m := range windowsAbsPathRe.FindAllStringSubmatch(content, -1) {
-		if len(m) >= 2 && isLikelyWindowsFileCandidate(m[1]) {
-			add(m[1], "message_ref")
+		if len(m) >= 2 {
+			if cand := cleanExtractedPathCandidate(m[1]); cand != "" && isLikelyWindowsFileCandidate(cand) {
+				add(cand, "message_ref")
+			}
 		}
 	}
 	for _, m := range posixAbsPathRe.FindAllStringSubmatch(content, -1) {
-		if len(m) >= 2 && hasValidControlledPosixExt(m[1]) {
-			add(m[1], "message_ref")
+		if len(m) >= 2 {
+			if cand := cleanExtractedPathCandidate(m[1]); cand != "" && hasValidControlledPosixExt(cand) {
+				add(cand, "message_ref")
+			}
 		}
 	}
 

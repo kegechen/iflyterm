@@ -180,14 +180,18 @@ func TestSessionFiles_01_LongContentTruncationResistance(t *testing.T) {
 	if resp.Total != 5 {
 		t.Fatalf("expected 5 aggregated files, got %d: %+v", resp.Total, resp.Items)
 	}
+	wantCodexPath := codexFile
+	if canon, cerr := evalCanonicalPath(codexFile); cerr == nil && canon != "" {
+		wantCodexPath = canon
+	}
 	foundCodex := false
 	for _, it := range resp.Items {
-		if it.Name == "codex_patch.ts" && canonicalFileDedupKey(it.Path) == canonicalFileDedupKey(codexFile) {
+		if it.Name == "codex_patch.ts" && canonicalFileDedupKey(it.Path) == canonicalFileDedupKey(wantCodexPath) {
 			foundCodex = true
 		}
 	}
 	if !foundCodex {
-		t.Fatalf("expected codex_patch.ts resolved to %s, got %+v", codexFile, resp.Items)
+		t.Fatalf("expected codex_patch.ts resolved to %s, got %+v", wantCodexPath, resp.Items)
 	}
 }
 
@@ -881,5 +885,16 @@ func TestSessionFiles_14_RedTeamFixesRegressions(t *testing.T) {
 	}
 	if gotNames["evil.txt"] {
 		t.Fatalf("P2-3 VIOLATION: URL-embedded file:/// was falsely extracted: %+v", respP12.Items)
+	}
+
+	// Cross-platform POSIX extraction check (runs on Windows too): verify #L10-L20 and :10-20 suffixes
+	// are stripped BEFORE hasValidControlledPosixExt checks the file extension.
+	posixCands := extractContentFileCandidates("见 /tmp/work/C#/issue#42.md#L10-L20 和 /home/alice/spec.md:10-20。", "assistant")
+	posixGot := make(map[string]bool)
+	for _, c := range posixCands {
+		posixGot[c.rawPath] = true
+	}
+	if !posixGot["/tmp/work/C#/issue#42.md"] || !posixGot["/home/alice/spec.md"] {
+		t.Fatalf("POSIX line-anchor extraction failed: got %+v", posixCands)
 	}
 }
