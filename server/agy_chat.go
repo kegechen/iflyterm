@@ -7398,11 +7398,43 @@ func expandPathWithSymlinks(paths []string) []string {
 	}
 	for _, p := range paths {
 		add(p)
-		if resolved, err := filepath.EvalSymlinks(p); err == nil && resolved != "" {
+		if resolved, err := evalCanonicalPath(p); err == nil && resolved != "" {
 			add(resolved)
 		}
 	}
 	return out
+}
+
+// resolveCanonicalWithAncestors resolves p via evalCanonicalPath (including Windows NTFS
+// directory junctions); if the leaf does not exist yet, walks up to the nearest existing
+// ancestor, resolves its canonical path, and rejoins the remaining relative suffix.
+func resolveCanonicalWithAncestors(absPath string) string {
+	p := filepath.Clean(strings.TrimSpace(absPath))
+	if p == "" {
+		return ""
+	}
+	if resolved, err := evalCanonicalPath(p); err == nil && resolved != "" {
+		return filepath.Clean(resolved)
+	}
+	var suffix []string
+	cur := p
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+		if resolved, err := evalCanonicalPath(cur); err == nil && resolved != "" {
+			parts := make([]string, 0, len(suffix)+1)
+			parts = append(parts, filepath.Clean(resolved))
+			for i := len(suffix) - 1; i >= 0; i-- {
+				parts = append(parts, suffix[i])
+			}
+			return filepath.Clean(filepath.Join(parts...))
+		}
+	}
+	return resolvePathWithAncestorSymlinks(absPath, "")
 }
 
 // isSafeInlinePreviewImageExt allowlists raster image extensions that may be served with
@@ -7479,15 +7511,31 @@ func isAllowedAgentArtifactPath(canonicalPath, home string) bool {
 }
 
 func isBlockedDownloadFile(absPath string) bool {
-	// Resolve symlinks / junctions / 8.3 short paths when the file exists.
+	// Resolve symlinks, unprivileged Windows NTFS directory junctions (IO_REPARSE_TAG_MOUNT_POINT),
+	// volume mount points, and 8.3 short paths via OS-native canonicalization.
 	candidates := expandPathWithSymlinks([]string{absPath})
 	canonicalPath := filepath.Clean(absPath)
 	resolvedOK := false
-	if resolved, err := filepath.EvalSymlinks(absPath); err == nil && resolved != "" {
+	if resolved, err := evalCanonicalPath(absPath); err == nil && resolved != "" {
 		canonicalPath = filepath.Clean(resolved)
 		resolvedOK = true
 	} else {
-		canonicalPath = resolvePathWithAncestorSymlinks(absPath, "")
+		if errors.Is(err, errCanonicalUNCPath) {
+			return true
+		}
+		canonicalPath = resolveCanonicalWithAncestors(absPath)
+	}
+	if canonicalPath != "" {
+		hasCanon := false
+		for _, c := range candidates {
+			if c == canonicalPath {
+				hasCanon = true
+				break
+			}
+		}
+		if !hasCanon {
+			candidates = append(candidates, canonicalPath)
+		}
 	}
 	// Reject UNC paths across all candidates immediately.
 	for _, p := range candidates {
@@ -7498,10 +7546,10 @@ func isBlockedDownloadFile(absPath string) bool {
 	if strings.HasPrefix(canonicalPath, `\\`) {
 		return true
 	}
-	// If absPath itself is an unresolvable/broken symlink, never grant artifact exemption.
+	// If absPath itself is an unresolvable/broken symlink or reparse point, never grant artifact exemption.
 	isBrokenSymlink := false
 	if !resolvedOK {
-		if fi, err := os.Lstat(absPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		if fi, err := os.Lstat(absPath); err == nil && fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
 			isBrokenSymlink = true
 		}
 	}
@@ -7509,10 +7557,10 @@ func isBlockedDownloadFile(absPath string) bool {
 	home, _ := os.UserHomeDir()
 	// Exempt ONLY the matching parent dir (.gemini or .claude) when canonicalPath is strictly inside
 	// a permitted artifact dir (antigravity-cli/brain, antigravity/brain, or .claude/plans) with no
-	// .system_generated segment and no broken symlink escape. All other blocked dirs and ALL sensitive
-	// filename/extension checks remain 100% enforced.
+	// .system_generated segment and no broken symlink/junction escape. All other blocked dirs and ALL
+	// sensitive filename/extension checks remain 100% enforced.
 	var exemptDirSet map[string]bool
-	if !isBrokenSymlink && !hasSystemGeneratedPathSegment(absPath) && isAllowedAgentArtifactPath(canonicalPath, home) {
+	if !isBrokenSymlink && !hasSystemGeneratedPathSegment(absPath) && !hasSystemGeneratedPathSegment(canonicalPath) && isAllowedAgentArtifactPath(canonicalPath, home) {
 		if rootName := allowedAgentArtifactExemptRoot(canonicalPath, home); rootName != "" && home != "" {
 			exemptDirSet = make(map[string]bool)
 			for _, ed := range expandPathWithSymlinks([]string{filepath.Join(home, rootName)}) {
@@ -7655,7 +7703,7 @@ func isBlockedDownloadFile(absPath string) bool {
 		// Sensitive CLI/provider config filenames are blocked ONLY when an ancestor path segment
 		// belongs to a sensitive config root (e.g. .claude/.codex/.pi/.gemini/.config/AppData),
 		// avoiding false positives on legitimate repository files like .vscode/settings.json or src/models.json.
-		if base == "settings.json" || base == "auth.json" || base == "models.json" || strings.HasPrefix(base, "oauth") {
+		if base == "settings.json" || base == "auth.json" || base == "models.json" || strings.Contains(base, "oauth") {
 			if hasSensitiveConfigAncestorDir(p) {
 				return true
 			}
@@ -8171,18 +8219,20 @@ func registerAgyChatRoutes(
 			return
 		}
 		openPath := absPath
-		resolvedPath, evalErr := filepath.EvalSymlinks(absPath)
+		resolvedPath, evalErr := evalCanonicalPath(absPath)
 		if evalErr == nil && resolvedPath != "" {
 			openPath = filepath.Clean(resolvedPath)
 		}
-		if isBlockedDownloadFile(absPath) || isBlockedDownloadFile(openPath) {
+		if errors.Is(evalErr, errCanonicalUNCPath) || isBlockedDownloadFile(absPath) || isBlockedDownloadFile(openPath) {
 			http.Error(w, "禁止下载敏感凭证文件", http.StatusForbidden)
 			return
 		}
 		// Public Web Gateway (RelayTransportWeb) Fail-Closed file read sandbox:
 		// strictly confine /api/agy/file to active session CWD allowlist and uploads directory
-		// after realpath (EvalSymlinks) resolution + sensitive file filtering.
+		// after OS-native canonical path resolution (symlinks + Windows NTFS junctions) + sensitive file filtering.
+		isWebGateway := false
 		if ra, ok := RelayAuthFromContext(r.Context()); ok && (ra.IsWebGateway() || ra.Transport == RelayTransportWeb) {
+			isWebGateway = true
 			if evalErr != nil || resolvedPath == "" {
 				if os.IsNotExist(evalErr) {
 					http.Error(w, "文件不存在: "+filepath.Base(absPath), http.StatusNotFound)
@@ -8218,6 +8268,20 @@ func registerAgyChatRoutes(
 		fstat, err := f.Stat()
 		if err != nil || !fstat.Mode().IsRegular() || !os.SameFile(fi, fstat) {
 			http.Error(w, "文件状态已变更或非普通文件", http.StatusForbidden)
+			return
+		}
+		// Post-open handle canonicalization to prevent TOCTOU reparse-point / junction swaps.
+		handlePath, hpErr := canonicalPathByFile(f)
+		if hpErr != nil || strings.TrimSpace(handlePath) == "" {
+			http.Error(w, "禁止访问无法验证真实路径的文件", http.StatusForbidden)
+			return
+		}
+		if isBlockedDownloadFile(handlePath) {
+			http.Error(w, "禁止下载敏感凭证文件", http.StatusForbidden)
+			return
+		}
+		if isWebGateway && !mgr.isPathAllowedForWebGatewayFile(handlePath, getCachedTitle) {
+			http.Error(w, "公网网页会话仅允许读取活跃会话工作区或上传目录内的文件", http.StatusForbidden)
 			return
 		}
 
@@ -10881,7 +10945,7 @@ func isOverlyBroadWebGatewayRoot(dir string) bool {
 	if checkSingle(dir) {
 		return true
 	}
-	if resolved, err := filepath.EvalSymlinks(strings.TrimSpace(dir)); err == nil && resolved != "" {
+	if resolved, err := evalCanonicalPath(strings.TrimSpace(dir)); err == nil && resolved != "" {
 		if checkSingle(resolved) {
 			return true
 		}

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -1245,5 +1246,220 @@ func TestW1A_P16_WebGatewayRejectsOverlyBroadCWDRoots(t *testing.T) {
 	}
 	if !mgr.isPathAllowedForWebGatewayFile(projectFile, nil) {
 		t.Fatalf("P1-6: legitimate scoped project file %q MUST remain allowed", projectFile)
+	}
+}
+
+// P0-LIVE-WIN-JUNCTION-BYPASS regression:
+// 1. Sensitive config filenames containing "oauth" (e.g. antigravity-oauth-token-unified)
+//    must be blocked under sensitive roots while normal repo files containing "oauth" stay allowed.
+// 2. On Windows, unprivileged NTFS directory junctions (`mklink /J`, IO_REPARSE_TAG_MOUNT_POINT)
+//    inside ~/.gemini/antigravity-cli/brain or active CWD pointing to %LOCALAPPDATA%\wt-mirror,
+//    ~/.gemini/antigravity-cli, or outside directories MUST be resolved by GetFinalPathNameByHandle
+//    and rejected with 403 by both isBlockedDownloadFile and /api/agy/file (local + RelayTransportWeb),
+//    while legitimate brain reports continue to return 200.
+func TestP0_WindowsJunctionBypassAndOAuthFilenameGuard(t *testing.T) {
+	tmp := t.TempDir()
+	fakeHome := filepath.Join(tmp, "home")
+	fakeLocalAppData := filepath.Join(tmp, "localappdata")
+	wtMirrorDir := filepath.Join(fakeLocalAppData, "wt-mirror")
+	geminiRoot := filepath.Join(fakeHome, ".gemini", "antigravity-cli")
+	brainScratch := filepath.Join(geminiRoot, "brain", "cid-junc", "scratch")
+	repoDir := filepath.Join(tmp, "active-repo")
+	outsideDir := filepath.Join(tmp, "outside-secret")
+
+	for _, d := range []string{wtMirrorDir, brainScratch, repoDir, outsideDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	t.Setenv("USERPROFILE", fakeHome)
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("LOCALAPPDATA", fakeLocalAppData)
+	t.Setenv("IFLYTERM_STATE_DIR", wtMirrorDir)
+	t.Setenv("WT_MIRROR_STATE_DIR", wtMirrorDir)
+	t.Setenv("IFLYTERM_ALLOWED_FILE_ROOTS", "")
+	t.Setenv("WT_MIRROR_ALLOWED_FILE_ROOTS", "")
+
+	// 1. OAuth substring check under sensitive config dirs (even inside brain/) vs normal repo code.
+	oauthUnified := filepath.Join(geminiRoot, "antigravity-oauth-token-unified")
+	brainOAuthUnified := filepath.Join(brainScratch, "antigravity-oauth-token-unified")
+	repoOAuthCode := filepath.Join(repoDir, "oauth_helper.go")
+	legitReport := filepath.Join(brainScratch, "report.md")
+	wtToken := filepath.Join(wtMirrorDir, "web-token")
+	wtNote := filepath.Join(wtMirrorDir, "notes.txt")
+	outsideNote := filepath.Join(outsideDir, "private.txt")
+	for p, content := range map[string]string{
+		oauthUnified:      "secret-oauth-token",
+		brainOAuthUnified: "secret-oauth-token-in-brain",
+		repoOAuthCode:     "package main\n",
+		legitReport:       "# Safe Brain Report\n",
+		wtToken:           "super-secret-web-token",
+		wtNote:            "internal state file",
+		outsideNote:       "outside workspace private file",
+	} {
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	if !isBlockedDownloadFile(oauthUnified) {
+		t.Fatalf("P0 VIOLATION: %q MUST be blocked", oauthUnified)
+	}
+	if !isBlockedDownloadFile(brainOAuthUnified) {
+		t.Fatalf("P0 VIOLATION: %q inside brain MUST be blocked by oauth substring guard", brainOAuthUnified)
+	}
+	if isBlockedDownloadFile(repoOAuthCode) {
+		t.Fatalf("legitimate repo file %q MUST NOT be blocked", repoOAuthCode)
+	}
+	if isBlockedDownloadFile(legitReport) {
+		t.Fatalf("legitimate brain report %q MUST remain allowed", legitReport)
+	}
+
+	// Setup /api/agy/file server with repoDir as active session CWD.
+	livePID := uint32(os.Getpid())
+	startedAt := time.Now().UTC().Truncate(time.Second)
+	origListTabs := listLiveSessionsForTabsFn
+	t.Cleanup(func() { listLiveSessionsForTabsFn = origListTabs })
+	listLiveSessionsForTabsFn = func() []liveSession {
+		return []liveSession{{
+			File: SessionFile{PID: livePID, StartedAt: startedAt, Cwd: repoDir},
+			Info: SessionInfo{PID: livePID, Cwd: repoDir},
+		}}
+	}
+	bgCtx, stopBG := context.WithCancel(t.Context())
+	stopBG()
+	mux := http.NewServeMux()
+	mgr := registerAgyChatRoutes(bgCtx, mux, func(http.ResponseWriter, *http.Request) bool { return true }, func(uint32) string { return "" })
+	mgr.setBinding(agyBinding{
+		WTPID:            livePID,
+		ConversationID:   "bbbbbbbb-2222-3333-4444-555555555555",
+		SessionStartedAt: startedAt,
+		Source:           "manual",
+		UpdatedAt:        time.Now(),
+	})
+
+	doLocalReq := func(p string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, "/api/agy/file?path="+url.QueryEscape(p), nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, r)
+		return rec
+	}
+	doWebReq := func(p string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, "/api/agy/file?path="+url.QueryEscape(p), nil)
+		r = r.WithContext(context.WithValue(r.Context(), relayDeviceCtxKey, RelayAuthContext{
+			Transport:    RelayTransportWeb,
+			WebSessionID: strings.Repeat("c", 32),
+			GatewayFP:    strings.Repeat("d", 64),
+		}))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, r)
+		return rec
+	}
+
+	// Legitimate brain report MUST return 200 on local /api/agy/file.
+	if rec := doLocalReq(legitReport); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Safe Brain Report") {
+		t.Fatalf("expected 200 for legitimate brain report %q, got %d: %s", legitReport, rec.Code, rec.Body.String())
+	}
+	if rec := doLocalReq(brainOAuthUnified); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for brain oauth file %q, got %d", brainOAuthUnified, rec.Code)
+	}
+
+	if runtime.GOOS != "windows" {
+		return
+	}
+
+	// 2. Windows-only: create real unprivileged NTFS directory junctions via `cmd /c mklink /J`.
+	makeJunction := func(linkDir, targetDir string) {
+		t.Helper()
+		cmd := exec.Command("cmd.exe", "/c", "mklink", "/J", linkDir, targetDir)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("mklink /J %s -> %s failed: %v (%s)", linkDir, targetDir, err, string(out))
+		}
+		t.Cleanup(func() {
+			_ = os.Remove(linkDir)
+		})
+	}
+
+	juncBrainToWT := filepath.Join(brainScratch, "junc_wt")
+	juncBrainToGemini := filepath.Join(brainScratch, "junc_gemini")
+	juncBrainToOutside := filepath.Join(brainScratch, "junc_outside")
+	juncRepoToWT := filepath.Join(repoDir, "junc_repo_wt")
+	juncRepoToOutside := filepath.Join(repoDir, "junc_repo_outside")
+
+	makeJunction(juncBrainToWT, wtMirrorDir)
+	makeJunction(juncBrainToGemini, geminiRoot)
+	makeJunction(juncBrainToOutside, outsideDir)
+	makeJunction(juncRepoToWT, wtMirrorDir)
+	makeJunction(juncRepoToOutside, outsideDir)
+
+	// Verify evalCanonicalPath resolves NTFS junctions to true target paths.
+	gotWT, err := evalCanonicalPath(filepath.Join(juncBrainToWT, "notes.txt"))
+	if err != nil {
+		t.Fatalf("evalCanonicalPath through junction failed: %v", err)
+	}
+	wantWT, _ := evalCanonicalPath(wtNote)
+	if !strings.EqualFold(filepath.Clean(gotWT), filepath.Clean(wantWT)) {
+		t.Fatalf("evalCanonicalPath did not resolve NTFS junction: got %q, want %q", gotWT, wantWT)
+	}
+
+	// Verify canonicalPathByFile resolves handle to true path as well.
+	fHandle, err := os.Open(filepath.Join(juncBrainToWT, "notes.txt"))
+	if err != nil {
+		t.Fatalf("os.Open through junction failed: %v", err)
+	}
+	gotHandlePath, hErr := canonicalPathByFile(fHandle)
+	_ = fHandle.Close()
+	if hErr != nil || !strings.EqualFold(filepath.Clean(gotHandlePath), filepath.Clean(wantWT)) {
+		t.Fatalf("canonicalPathByFile did not resolve NTFS junction: got=%q err=%v want=%q", gotHandlePath, hErr, wantWT)
+	}
+
+	// All junction escape targets inside brain/scratch MUST be 403 on local /api/agy/file & isBlockedDownloadFile!
+	localEscapeTargets := []string{
+		filepath.Join(juncBrainToWT, "web-token"),
+		filepath.Join(juncBrainToWT, "notes.txt"),
+		filepath.Join(juncBrainToWT, "nonexistent.txt"),
+		filepath.Join(juncBrainToGemini, "antigravity-oauth-token-unified"),
+		filepath.Join(juncBrainToOutside, "private.txt"),
+		filepath.Join(juncRepoToWT, "notes.txt"),
+	}
+	for _, p := range localEscapeTargets {
+		if !isBlockedDownloadFile(p) {
+			t.Fatalf("P0-LIVE-WIN-JUNCTION-BYPASS: isBlockedDownloadFile(%q) returned false!", p)
+		}
+		if rec := doLocalReq(p); rec.Code != http.StatusForbidden {
+			t.Fatalf("P0-LIVE-WIN-JUNCTION-BYPASS: local /api/agy/file(%q) got %d, want 403 (body=%q)", p, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Junction inside active CWD pointing to outside dir or wt-mirror MUST be 403 on RelayTransportWeb!
+	webEscapeTargets := []string{
+		filepath.Join(juncRepoToOutside, "private.txt"),
+		filepath.Join(juncRepoToWT, "notes.txt"),
+		filepath.Join(juncBrainToOutside, "private.txt"),
+	}
+	for _, p := range webEscapeTargets {
+		if rec := doWebReq(p); rec.Code != http.StatusForbidden {
+			t.Fatalf("P0-LIVE-WIN-JUNCTION-BYPASS: RelayTransportWeb /api/agy/file(%q) got %d, want 403 (body=%q)", p, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Confirm legitimate brain report STILL returns 200 on local /api/agy/file and repo file returns 200 on Web!
+	if rec := doLocalReq(legitReport); rec.Code != http.StatusOK {
+		t.Fatalf("legitimate brain report regression: got %d, want 200", rec.Code)
+	}
+	if rec := doWebReq(repoOAuthCode); rec.Code != http.StatusOK {
+		t.Fatalf("legitimate active CWD file regression on RelayTransportWeb: got %d, want 200", rec.Code)
+	}
+
+	// Confirm UNC paths are strictly rejected by evalCanonicalPath and isBlockedDownloadFile.
+	for _, unc := range []string{`\\evil-host\share\secret.txt`, `\\?\UNC\evil-host\share\secret.txt`, `\\UNC\evil-host\share\secret.txt`} {
+		if _, uerr := evalCanonicalPath(unc); uerr == nil {
+			t.Fatalf("expected evalCanonicalPath(%q) to reject UNC path", unc)
+		}
+		if !isBlockedDownloadFile(unc) {
+			t.Fatalf("expected isBlockedDownloadFile(%q) to block UNC path", unc)
+		}
 	}
 }
