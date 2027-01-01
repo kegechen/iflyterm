@@ -893,3 +893,132 @@ func TestRoundtableConvergePurgesQueueTempWebAndBlockedPorts(t *testing.T) {
 		t.Fatalf("expected blocked loopback ports to include 17681 & 17682, got %v", ports)
 	}
 }
+
+// Regression P0-LIVE-ROUNDTABLE-ALIAS: real agyManager (WITHOUT mocking rtMgr.listTabsFn) MUST
+// enrich live tabs with Alias and Role so creating a roundtable by @alias ("@架构师", "@test")
+// or by numeric PID resolves seats and preserves real Alias, RoleBadge, and ColorSlot.
+func TestRoundtableCreateByAliasWithRealAgyManager(t *testing.T) {
+	dir := t.TempDir()
+	const (
+		archPID  uint32 = 32876
+		testPID  uint32 = 42332
+		archConv        = "76932c49-7d60-4043-ab3a-c02849fab8e8"
+		testConv        = "d675b7ba-edf9-40a5-96ee-06a5e32623f6"
+	)
+	startedAt := time.Now().UTC().Truncate(time.Second)
+
+	origListLive := listLiveSessionsForTabsFn
+	listLiveSessionsForTabsFn = func() []liveSession {
+		return []liveSession{
+			{
+				Info: SessionInfo{PID: archPID, Title: "架构设计，方案评审", Cwd: dir, StartedAt: startedAt, LastActivity: startedAt},
+			},
+			{
+				Info: SessionInfo{PID: testPID, Title: "测试 A", Cwd: dir, StartedAt: startedAt, LastActivity: startedAt},
+			},
+		}
+	}
+	t.Cleanup(func() { listLiveSessionsForTabsFn = origListLive })
+
+	mgr := newAgyManager()
+	mgr.queues = newAgyQueueStore(filepath.Join(dir, "queues.json"))
+	mgr.aliases = newAgyAliasStore(filepath.Join(dir, "aliases.json"))
+	mgr.roles = newAgyRoleStore(filepath.Join(dir, "roles.json"))
+	mgr.SetUINonces(newFedUINonceManager())
+
+	mgr.mu.Lock()
+	mgr.bindingsByWT[archPID] = agyBinding{
+		WTPID: archPID, ConversationID: archConv, Provider: providerAgy,
+		Source: "hook", SessionStartedAt: startedAt, UpdatedAt: startedAt,
+	}
+	mgr.bindingsByWT[testPID] = agyBinding{
+		WTPID: testPID, ConversationID: testConv, Provider: providerAgy,
+		Source: "hook", SessionStartedAt: startedAt, UpdatedAt: startedAt,
+	}
+	mgr.mu.Unlock()
+
+	if _, _, err := mgr.aliases.Set(archConv, archPID, "架构师", false, nil); err != nil {
+		t.Fatalf("aliases.Set(架构师): %v", err)
+	}
+	if _, _, err := mgr.aliases.Set(testConv, testPID, "test", false, nil); err != nil {
+		t.Fatalf("aliases.Set(test): %v", err)
+	}
+	// Use colors distinct from defaultSeatColorSlot (indigo/amber) to verify real Role ColorSlot is preserved.
+	if _, err := mgr.roles.Set(archConv, archPID, SessionRoleInput{
+		RoleID: "custom", Name: "架构设计", Badge: "架构师", Color: "violet", Prompt: "负责架构评审",
+	}); err != nil {
+		t.Fatalf("roles.Set(架构师): %v", err)
+	}
+	if _, err := mgr.roles.Set(testConv, testPID, SessionRoleInput{
+		RoleID: "custom", Name: "测试验证", Badge: "测试", Color: "emerald", Prompt: "负责测试验收",
+	}); err != nil {
+		t.Fatalf("roles.Set(test): %v", err)
+	}
+
+	// Verify listLiveTabsOnly / listLiveTabsEnriched both expose Alias & Role directly.
+	tabs := mgr.listLiveTabsOnly(nil)
+	if len(tabs) != 2 {
+		t.Fatalf("expected 2 live tabs, got %d", len(tabs))
+	}
+	for _, tab := range tabs {
+		if tab.WTPID == archPID && (tab.Alias != "架构师" || tab.Role == nil || tab.Role.Badge != "架构师" || tab.Role.Color != "violet") {
+			t.Fatalf("listLiveTabsOnly missing arch alias/role: %+v", tab)
+		}
+		if tab.WTPID == testPID && (tab.Alias != "test" || tab.Role == nil || tab.Role.Badge != "测试" || tab.Role.Color != "emerald") {
+			t.Fatalf("listLiveTabsOnly missing test alias/role: %+v", tab)
+		}
+	}
+
+	// Wire real roundtableManager WITHOUT mocking rtMgr.listTabsFn!
+	rtMgr := newRoundtableManager(dir, mgr, nil)
+	rtMgr.isAliveFn = func(pid uint32) bool { return pid == archPID || pid == testPID }
+	rtMgr.deliverSeatFn = func(ctx context.Context, seat RoundtableSeat, reqID, prompt string, env *PeerEnvelope) roundtableDeliverResult {
+		return roundtableDeliverResult{Delivered: true}
+	}
+	mux := http.NewServeMux()
+	registerCollabRoundtableRoutes(mux, nil, rtMgr)
+
+	// 1. Create roundtable via @alias selectors ("@架构师", "@test")
+	reqAlias := httptest.NewRequest(http.MethodPost, "/api/collab/roundtables", strings.NewReader(`{"topic":"别名发起圆桌回归","selectors":["@架构师","@test"]}`))
+	recAlias := httptest.NewRecorder()
+	mux.ServeHTTP(recAlias, reqAlias)
+	if recAlias.Code != http.StatusCreated {
+		t.Fatalf("expected 201 creating roundtable by @alias, got %d: %s", recAlias.Code, recAlias.Body.String())
+	}
+	var respAlias struct {
+		OK         bool             `json:"ok"`
+		Roundtable CollabRoundtable `json:"roundtable"`
+	}
+	if err := json.Unmarshal(recAlias.Body.Bytes(), &respAlias); err != nil {
+		t.Fatalf("decode roundtable response: %v", err)
+	}
+	if len(respAlias.Roundtable.Seats) != 2 {
+		t.Fatalf("expected 2 seats, got %+v", respAlias.Roundtable.Seats)
+	}
+	s0, s1 := respAlias.Roundtable.Seats[0], respAlias.Roundtable.Seats[1]
+	if s0.WTPID != archPID || s0.Alias != "架构师" || s0.RoleBadge != "架构师" || s0.ColorSlot != "violet" {
+		t.Fatalf("seat 0 lost alias/role metadata: %+v", s0)
+	}
+	if s1.WTPID != testPID || s1.Alias != "test" || s1.RoleBadge != "测试" || s1.ColorSlot != "emerald" {
+		t.Fatalf("seat 1 lost alias/role metadata: %+v", s1)
+	}
+
+	// 2. Create roundtable via numeric PIDs -> MUST also preserve real Alias, RoleBadge, and ColorSlot!
+	reqPID := httptest.NewRequest(http.MethodPost, "/api/collab/roundtables", strings.NewReader(`{"topic":"PID 发起圆桌回归","selectors":["32876","42332"]}`))
+	recPID := httptest.NewRecorder()
+	mux.ServeHTTP(recPID, reqPID)
+	if recPID.Code != http.StatusCreated {
+		t.Fatalf("expected 201 creating roundtable by PID, got %d: %s", recPID.Code, recPID.Body.String())
+	}
+	var respPID struct {
+		Roundtable CollabRoundtable `json:"roundtable"`
+	}
+	if err := json.Unmarshal(recPID.Body.Bytes(), &respPID); err != nil {
+		t.Fatalf("decode PID roundtable response: %v", err)
+	}
+	p0, p1 := respPID.Roundtable.Seats[0], respPID.Roundtable.Seats[1]
+	if p0.Alias != "架构师" || p0.RoleBadge != "架构师" || p0.ColorSlot != "violet" ||
+		p1.Alias != "test" || p1.RoleBadge != "测试" || p1.ColorSlot != "emerald" {
+		t.Fatalf("PID roundtable lost real alias/role/color: s0=%+v s1=%+v", p0, p1)
+	}
+}

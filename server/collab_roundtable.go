@@ -188,7 +188,7 @@ func newRoundtableManager(stateDir string, mgr *agyManager, getCachedTitle func(
 		if m.mgr == nil {
 			return nil
 		}
-		return m.mgr.listLiveTabsOnly(m.getCachedTitle)
+		return m.mgr.listLiveTabsEnriched(m.getCachedTitle)
 	}
 	m.deliverSeatFn = m.defaultDeliverSeat
 	m.summarizeFn = m.defaultSummarizeWithLLM
@@ -423,7 +423,9 @@ func (m *roundtableManager) resolveSeats(selectors []string) ([]RoundtableSeat, 
 			colorSlot = strings.TrimSpace(target.Role.Color)
 		}
 		if alias == "" {
-			if roleBadge != "" {
+			if ml := strings.TrimSpace(target.MentionLabel); ml != "" {
+				alias = ml
+			} else if roleBadge != "" {
 				alias = roleBadge
 			} else if sc := peerShortCode(target.ConversationID); sc != "" {
 				alias = "#" + sc

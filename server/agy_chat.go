@@ -6401,6 +6401,30 @@ func (m *agyManager) listLiveTabsOnly(getCachedTitle func(uint32) string) []AgyT
 	return m.listLiveTabsInternal(getCachedTitle, true)
 }
 
+// listLiveTabsEnriched returns live terminal tabs enriched with Alias, Role, and MentionLabel
+// so HTTP /api/agy/conversations?tabs_only=1, collab_roundtable, and internal peer/fed callers
+// always read from one single source of truth.
+func (m *agyManager) listLiveTabsEnriched(getCachedTitle func(uint32) string) []AgyTabSummary {
+	return m.listLiveTabsInternal(getCachedTitle, true)
+}
+
+func (m *agyManager) enrichTabsWithAliasesAndRoles(tabs []AgyTabSummary) {
+	if m == nil || len(tabs) == 0 {
+		return
+	}
+	if m.aliases != nil {
+		for i := range tabs {
+			tabs[i].Alias = m.aliases.Get(tabs[i].ConversationID, tabs[i].WTPID)
+		}
+	}
+	if m.roles != nil {
+		for i := range tabs {
+			tabs[i].Role = m.roles.GetSummary(tabs[i].ConversationID, tabs[i].WTPID)
+		}
+	}
+	assignBlankTabMentionLabels(tabs)
+}
+
 // listLiveTabsLightweight returns live terminal tabs without transcript/telemetry hydration,
 // used by hot send-path alias/mention lookup and search candidate discovery.
 func (m *agyManager) listLiveTabsLightweight(getCachedTitle func(uint32) string) []AgyTabSummary {
@@ -6556,6 +6580,7 @@ func (m *agyManager) listLiveTabsInternal(getCachedTitle func(uint32) string, in
 			tabs = append(tabs, atabs...)
 		}
 	}
+	m.enrichTabsWithAliasesAndRoles(tabs)
 	return tabs
 }
 
@@ -8956,15 +8981,12 @@ func registerAgyChatRoutes(
 			mgr.authPrompts.TouchMobileActivity()
 		}
 		if r.URL.Query().Get("tabs_only") == "1" {
-			tabs := mgr.listLiveTabsOnly(getCachedTitle)
-			for i := range tabs {
-				tabs[i].Alias = aliases.Get(tabs[i].ConversationID, tabs[i].WTPID)
-				tabs[i].Role = roles.GetSummary(tabs[i].ConversationID, tabs[i].WTPID)
-				if mgr.sessionMeta != nil {
+			tabs := mgr.listLiveTabsEnriched(getCachedTitle)
+			if mgr.sessionMeta != nil {
+				for i := range tabs {
 					tabs[i].ResumeMetaView = mgr.sessionMeta.BuildResumeMetaView(tabs[i].ConversationID, tabs[i].WTPID, tabs[i].Cwd, cwdSourceTab)
 				}
 			}
-			assignBlankTabMentionLabels(tabs)
 			decorateTabsWithFedState(tabs, mgr.getFedMgr())
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
