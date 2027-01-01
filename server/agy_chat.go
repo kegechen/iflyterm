@@ -40,6 +40,15 @@ type AgyChatTool struct {
 	ExitCode      *int          `json:"exit_code,omitempty"`
 	Status        string        `json:"status"` // "running" | "done" | "error"
 	PlanSteps     []AgyPlanStep `json:"-"`
+	FilePaths     []string      `json:"-"`
+}
+
+// AgyChatAttachment stores lossless attachment metadata (internal-only, zero wire bloat).
+type AgyChatAttachment struct {
+	Name      string `json:"-"`
+	MimeType  string `json:"-"`
+	SizeBytes int64  `json:"-"`
+	LocalPath string `json:"-"`
 }
 
 // AgyPlanStep represents one checklist step from agy `update_steps` or Claude `TodoWrite`.
@@ -64,16 +73,17 @@ type AgyPendingQuestion struct {
 
 // AgyChatItem is a normalized chat message rendered in the mobile/web Chat UI.
 type AgyChatItem struct {
-	Seq       int           `json:"seq"`
-	ID        string        `json:"id"`
-	Role      string        `json:"role"` // "user" | "assistant" | "tool" | "system"
-	Content   string        `json:"content,omitempty"`
-	Thinking  string        `json:"thinking,omitempty"`
-	Status    string        `json:"status"` // "done" | "running" | "error"
-	CreatedAt string        `json:"created_at,omitempty"`
-	Model     string        `json:"model,omitempty"`
-	Tools     []AgyChatTool `json:"tools,omitempty"`
-	Questions []AgyQuestion `json:"questions,omitempty"`
+	Seq         int                 `json:"seq"`
+	ID          string              `json:"id"`
+	Role        string              `json:"role"` // "user" | "assistant" | "tool" | "system"
+	Content     string              `json:"content,omitempty"`
+	Thinking    string              `json:"thinking,omitempty"`
+	Status      string              `json:"status"` // "done" | "running" | "error"
+	CreatedAt   string              `json:"created_at,omitempty"`
+	Model       string              `json:"model,omitempty"`
+	Tools       []AgyChatTool       `json:"tools,omitempty"`
+	Questions   []AgyQuestion       `json:"questions,omitempty"`
+	Attachments []AgyChatAttachment `json:"-"`
 }
 
 // AgyTabSummary describes a live wt-mirror tab and its detected AI CLI child process.
@@ -424,6 +434,7 @@ type agyManager struct {
 	transcriptCache      map[string]cachedTranscript
 	transcriptLRUClock   atomic.Int64
 	transcriptSF         convSingleflight[cachedTranscript]
+	sessionFileIndex     *sessionFileIndexCache
 	subscribers          map[chan struct{}]struct{}
 	eventSubs            map[chan []byte]struct{}
 	onTabCleared         func(uint32)
@@ -4014,6 +4025,7 @@ func summarizeToolCall(tc rawAgyToolReq) AgyChatTool {
 	if len(tc.Args) == 0 {
 		return t
 	}
+	t.FilePaths = extractToolFilePaths(tc.Name, tc.Args, "")
 	if steps := parsePlanStepsFromToolCall(tc); len(steps) > 0 {
 		t.PlanSteps = steps
 		t.Summary, t.ArgsPreview = formatPlanStepsSummaryAndPreview(steps)
@@ -7395,10 +7407,9 @@ func normalizeDownloadPath(raw string) (string, error) {
 	if s == "" {
 		return "", fmt.Errorf("缺少文件路径")
 	}
-	// Strip optional #L10-L20 line fragment.
-	if idx := strings.IndexByte(s, '#'); idx >= 0 {
-		s = s[:idx]
-	}
+	// Strip ONLY line-anchor fragment (#L10 or #L10-L20), preserving legitimate '#' in filenames
+	// such as C#\Program.cs or issue#42.md.
+	s = markdownLineFragRe.ReplaceAllString(s, "")
 	if strings.HasPrefix(strings.ToLower(s), "file://") {
 		u, err := url.Parse(s)
 		if err != nil {
@@ -7591,96 +7602,83 @@ func isAllowedAgentArtifactPath(canonicalPath, home string) bool {
 	return allowedAgentArtifactExemptRoot(canonicalPath, home) != ""
 }
 
-func isBlockedDownloadFile(absPath string) bool {
-	// Resolve symlinks, unprivileged Windows NTFS directory junctions (IO_REPARSE_TAG_MOUNT_POINT),
-	// volume mount points, and 8.3 short paths via OS-native canonicalization.
-	candidates := expandPathWithSymlinks([]string{absPath})
-	canonicalPath := filepath.Clean(absPath)
-	resolvedOK := false
-	if resolved, err := evalCanonicalPath(absPath); err == nil && resolved != "" {
-		canonicalPath = filepath.Clean(resolved)
-		resolvedOK = true
-	} else {
-		if errors.Is(err, errCanonicalUNCPath) {
-			return true
-		}
-		canonicalPath = resolveCanonicalWithAncestors(absPath)
-	}
-	if canonicalPath != "" {
-		hasCanon := false
-		for _, c := range candidates {
-			if c == canonicalPath {
-				hasCanon = true
-				break
-			}
-		}
-		if !hasCanon {
-			candidates = append(candidates, canonicalPath)
-		}
-	}
-	// Reject UNC paths across all candidates immediately.
-	for _, p := range candidates {
-		if strings.HasPrefix(p, `\\`) {
-			return true
-		}
-	}
-	if strings.HasPrefix(canonicalPath, `\\`) {
-		return true
-	}
-	// If absPath itself is an unresolvable/broken symlink or reparse point, never grant artifact exemption.
-	isBrokenSymlink := false
-	if !resolvedOK {
-		if fi, err := os.Lstat(absPath); err == nil && fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
-			isBrokenSymlink = true
-		}
-	}
+// downloadFilePolicy holds per-request pre-expanded denylist/allowlist/artifact/uploads roots
+// so batch checks (e.g. GET /api/agy/session-files across hundreds of paths) avoid re-expanding
+// ~25 sensitive directories on every candidate path (~50x fewer kernel syscalls).
+type downloadFilePolicy struct {
+	home            string
+	homeCandidates  []string
+	geminiRoots     []string
+	claudeRoots     []string
+	geminiExemptSet map[string]bool
+	claudeExemptSet map[string]bool
+	blockedDirs     []string
+	allowedRoots    []string
+	uploadsRoots    []string
+}
 
+func newDownloadFilePolicy() *downloadFilePolicy {
+	pol := &downloadFilePolicy{}
 	home, _ := os.UserHomeDir()
-	// Exempt ONLY the matching parent dir (.gemini or .claude) when canonicalPath is strictly inside
-	// a permitted artifact dir (antigravity-cli/brain, antigravity/brain, or .claude/plans) with no
-	// .system_generated segment and no broken symlink/junction escape. All other blocked dirs and ALL
-	// sensitive filename/extension checks remain 100% enforced.
-	var exemptDirSet map[string]bool
-	if !isBrokenSymlink && !hasSystemGeneratedPathSegment(absPath) && !hasSystemGeneratedPathSegment(canonicalPath) && isAllowedAgentArtifactPath(canonicalPath, home) {
-		if rootName := allowedAgentArtifactExemptRoot(canonicalPath, home); rootName != "" && home != "" {
-			exemptDirSet = make(map[string]bool)
-			for _, ed := range expandPathWithSymlinks([]string{filepath.Join(home, rootName)}) {
+	pol.home = strings.TrimSpace(home)
+	if pol.home != "" {
+		pol.homeCandidates = expandPathWithSymlinks([]string{pol.home})
+		var geminiRaw, claudeRaw []string
+		for _, hc := range pol.homeCandidates {
+			geminiRaw = append(geminiRaw,
+				filepath.Join(hc, ".gemini", "antigravity-cli", "brain"),
+				filepath.Join(hc, ".gemini", "antigravity", "brain"),
+			)
+			claudeRaw = append(claudeRaw,
+				filepath.Join(hc, ".claude", "plans"),
+			)
+		}
+		pol.geminiRoots = expandPathWithSymlinks(geminiRaw)
+		pol.claudeRoots = expandPathWithSymlinks(claudeRaw)
+
+		buildExempt := func(dirName string) map[string]bool {
+			m := make(map[string]bool, 2)
+			for _, ed := range expandPathWithSymlinks([]string{filepath.Join(pol.home, dirName)}) {
 				key := filepath.Clean(ed)
 				if runtime.GOOS == "windows" {
 					key = strings.ToLower(key)
 				}
-				exemptDirSet[key] = true
+				m[key] = true
 			}
+			return m
 		}
+		pol.geminiExemptSet = buildExempt(".gemini")
+		pol.claudeExemptSet = buildExempt(".claude")
 	}
+
 	appData := os.Getenv("APPDATA")
 	localAppData := os.Getenv("LOCALAPPDATA")
 	rawBlockedDirs := []string{
 		stateRootDir(),
 	}
-	if home != "" {
+	if pol.home != "" {
 		rawBlockedDirs = append(rawBlockedDirs,
-			filepath.Join(home, ".wt-mirror"),
-			filepath.Join(home, ".iflyterm"),
-			filepath.Join(home, ".claude"),
-			filepath.Join(home, ".codex"),
-			filepath.Join(home, ".pi"),
-			filepath.Join(home, ".gemini"),
-			filepath.Join(home, ".ssh"),
-			filepath.Join(home, ".aws"),
-			filepath.Join(home, ".kube"),
-			filepath.Join(home, ".gnupg"),
-			filepath.Join(home, ".docker"),
-			filepath.Join(home, ".azure"),
-			filepath.Join(home, ".config", "gcloud"),
-			filepath.Join(home, ".config", "gh"),
-			filepath.Join(home, ".config", "tailscale"),
-			filepath.Join(home, ".config", "iflyterm"),
-			filepath.Join(home, ".local", "state", "iflyterm"),
-			filepath.Join(home, ".local", "share", "iflyterm"),
-			filepath.Join(home, "Library", "Application Support", "iFlyTerm"),
-			filepath.Join(home, "Library", "Application Support", "iflyterm"),
-			filepath.Join(home, "Library", "Keychains"),
+			filepath.Join(pol.home, ".wt-mirror"),
+			filepath.Join(pol.home, ".iflyterm"),
+			filepath.Join(pol.home, ".claude"),
+			filepath.Join(pol.home, ".codex"),
+			filepath.Join(pol.home, ".pi"),
+			filepath.Join(pol.home, ".gemini"),
+			filepath.Join(pol.home, ".ssh"),
+			filepath.Join(pol.home, ".aws"),
+			filepath.Join(pol.home, ".kube"),
+			filepath.Join(pol.home, ".gnupg"),
+			filepath.Join(pol.home, ".docker"),
+			filepath.Join(pol.home, ".azure"),
+			filepath.Join(pol.home, ".config", "gcloud"),
+			filepath.Join(pol.home, ".config", "gh"),
+			filepath.Join(pol.home, ".config", "tailscale"),
+			filepath.Join(pol.home, ".config", "iflyterm"),
+			filepath.Join(pol.home, ".local", "state", "iflyterm"),
+			filepath.Join(pol.home, ".local", "share", "iflyterm"),
+			filepath.Join(pol.home, "Library", "Application Support", "iFlyTerm"),
+			filepath.Join(pol.home, "Library", "Application Support", "iflyterm"),
+			filepath.Join(pol.home, "Library", "Keychains"),
 		)
 	}
 	if xdgState := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdgState != "" {
@@ -7707,30 +7705,94 @@ func isBlockedDownloadFile(absPath string) bool {
 			"/run",
 		)
 	}
-	blockedDirs := expandPathWithSymlinks(rawBlockedDirs)
+	pol.blockedDirs = expandPathWithSymlinks(rawBlockedDirs)
 
-	// Optional strict directory allowlist configured by user via env var.
 	allowedRootsRaw := strings.TrimSpace(os.Getenv("IFLYTERM_ALLOWED_FILE_ROOTS"))
 	if allowedRootsRaw == "" {
 		allowedRootsRaw = strings.TrimSpace(os.Getenv("WT_MIRROR_ALLOWED_FILE_ROOTS"))
 	}
-	var rawAllowedRoots []string
 	if allowedRootsRaw != "" {
+		var rawAllowedRoots []string
 		for _, r := range filepath.SplitList(allowedRootsRaw) {
 			if rc := strings.TrimSpace(r); rc != "" {
 				rawAllowedRoots = append(rawAllowedRoots, rc)
 			}
 		}
+		pol.allowedRoots = expandPathWithSymlinks(rawAllowedRoots)
 	}
-	allowedRoots := expandPathWithSymlinks(rawAllowedRoots)
+	pol.uploadsRoots = expandPathWithSymlinks([]string{uploadsRootDirPath()})
+	return pol
+}
 
-	// Allowlist check runs strictly on canonicalPath (after EvalSymlinks) so symlink escapes
-	// are blocked while legitimate symlinks (including macOS /var -> /private/var) are allowed.
-	// Uploaded chat images inside uploadsRootDir() are also permitted for thumbnail preview.
-	if len(allowedRoots) > 0 && !isUploadedImageFile(canonicalPath) {
+func (pol *downloadFilePolicy) isUploadedImageFile(canonicalPath string) bool {
+	if pol == nil {
+		return isUploadedImageFile(canonicalPath)
+	}
+	if strings.TrimSpace(canonicalPath) == "" || !isAllowedImageExt(canonicalPath) {
+		return false
+	}
+	for _, r := range pol.uploadsRoots {
+		if pathWithinDir(canonicalPath, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func (pol *downloadFilePolicy) exemptDirSetFor(canonicalPath string) map[string]bool {
+	if pol == nil || pol.home == "" {
+		return nil
+	}
+	cp := strings.TrimSpace(canonicalPath)
+	if cp == "" || strings.HasPrefix(cp, `\\`) || hasSystemGeneratedPathSegment(cp) {
+		return nil
+	}
+	for _, root := range pol.geminiRoots {
+		if pathWithinDir(cp, root) {
+			return pol.geminiExemptSet
+		}
+	}
+	for _, root := range pol.claudeRoots {
+		if pathWithinDir(cp, root) {
+			return pol.claudeExemptSet
+		}
+	}
+	return nil
+}
+
+// isBlockedWithResolved runs the exact same denylist/allowlist checks as isBlockedDownloadFile
+// using pre-expanded policy roots and an already-resolved canonicalPath (zero duplicate syscalls).
+func (pol *downloadFilePolicy) isBlockedWithResolved(absPath, canonicalPath string, resolvedOK bool) bool {
+	if pol == nil {
+		return isBlockedDownloadFile(absPath)
+	}
+	cleanAbs := filepath.Clean(strings.TrimSpace(absPath))
+	cleanCanon := filepath.Clean(strings.TrimSpace(canonicalPath))
+	if cleanAbs == "" || strings.HasPrefix(cleanAbs, `\\`) || strings.HasPrefix(cleanCanon, `\\`) {
+		return true
+	}
+	candidates := make([]string, 0, 2)
+	candidates = append(candidates, cleanAbs)
+	if cleanCanon != "" && cleanCanon != cleanAbs {
+		candidates = append(candidates, cleanCanon)
+	}
+
+	isBrokenSymlink := false
+	if !resolvedOK {
+		if fi, err := os.Lstat(cleanAbs); err == nil && fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			isBrokenSymlink = true
+		}
+	}
+
+	var exemptDirSet map[string]bool
+	if !isBrokenSymlink && !hasSystemGeneratedPathSegment(cleanAbs) && !hasSystemGeneratedPathSegment(cleanCanon) {
+		exemptDirSet = pol.exemptDirSetFor(cleanCanon)
+	}
+
+	if len(pol.allowedRoots) > 0 && !pol.isUploadedImageFile(cleanCanon) {
 		okRoot := false
-		for _, ar := range allowedRoots {
-			if pathWithinDir(canonicalPath, ar) {
+		for _, ar := range pol.allowedRoots {
+			if pathWithinDir(cleanCanon, ar) {
 				okRoot = true
 				break
 			}
@@ -7740,12 +7802,11 @@ func isBlockedDownloadFile(absPath string) bool {
 		}
 	}
 
-	// Denylist checks run with OR semantics across both original and resolved paths.
 	for _, p := range candidates {
 		if strings.HasPrefix(p, `\\`) {
 			return true
 		}
-		for _, bd := range blockedDirs {
+		for _, bd := range pol.blockedDirs {
 			if len(exemptDirSet) > 0 {
 				bdKey := filepath.Clean(bd)
 				if runtime.GOOS == "windows" {
@@ -7761,7 +7822,6 @@ func isBlockedDownloadFile(absPath string) bool {
 		}
 		baseName := filepath.Base(p)
 		if runtime.GOOS == "windows" {
-			// Strip Windows trailing dots/spaces before checking filename/extension.
 			baseName = strings.TrimRight(baseName, ". ")
 		}
 		base := strings.ToLower(baseName)
@@ -7781,9 +7841,6 @@ func isBlockedDownloadFile(absPath string) bool {
 			".env", ".env.local", ".env.production", ".env.development":
 			return true
 		}
-		// Sensitive CLI/provider config filenames are blocked ONLY when an ancestor path segment
-		// belongs to a sensitive config root (e.g. .claude/.codex/.pi/.gemini/.config/AppData),
-		// avoiding false positives on legitimate repository files like .vscode/settings.json or src/models.json.
 		if base == "settings.json" || base == "auth.json" || base == "models.json" || strings.Contains(base, "oauth") {
 			if hasSensitiveConfigAncestorDir(p) {
 				return true
@@ -7802,6 +7859,25 @@ func isBlockedDownloadFile(absPath string) bool {
 		}
 	}
 	return false
+}
+
+func (pol *downloadFilePolicy) isBlockedDownloadFile(absPath string) bool {
+	canonicalPath := filepath.Clean(absPath)
+	resolvedOK := false
+	if resolved, err := evalCanonicalPath(absPath); err == nil && resolved != "" {
+		canonicalPath = filepath.Clean(resolved)
+		resolvedOK = true
+	} else {
+		if errors.Is(err, errCanonicalUNCPath) {
+			return true
+		}
+		canonicalPath = resolveCanonicalWithAncestors(absPath)
+	}
+	return pol.isBlockedWithResolved(absPath, canonicalPath, resolvedOK)
+}
+
+func isBlockedDownloadFile(absPath string) bool {
+	return newDownloadFilePolicy().isBlockedDownloadFile(absPath)
 }
 
 // hasSensitiveConfigAncestorDir reports whether any ancestor directory segment of p belongs to a
@@ -8297,52 +8373,29 @@ func registerAgyChatRoutes(
 			http.Error(w, "GET/HEAD only", http.StatusMethodNotAllowed)
 			return
 		}
-		absPath, err := normalizeDownloadPath(r.URL.Query().Get("path"))
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		openPath := absPath
-		resolvedPath, evalErr := evalCanonicalPath(absPath)
-		if evalErr == nil && resolvedPath != "" {
-			openPath = filepath.Clean(resolvedPath)
-		}
-		if errors.Is(evalErr, errCanonicalUNCPath) || isBlockedDownloadFile(absPath) || isBlockedDownloadFile(openPath) {
-			http.Error(w, "禁止下载敏感凭证文件", http.StatusForbidden)
-			return
-		}
-		// Public Web Gateway (RelayTransportWeb) Fail-Closed file read sandbox:
-		// strictly confine /api/agy/file to active session CWD allowlist and uploads directory
-		// after OS-native canonical path resolution (symlinks + Windows NTFS junctions) + sensitive file filtering.
+		pol := newDownloadFilePolicy()
 		isWebGateway := false
+		var webAllowedRoots []string
 		if ra, ok := RelayAuthFromContext(r.Context()); ok && (ra.IsWebGateway() || ra.Transport == RelayTransportWeb) {
 			isWebGateway = true
-			if evalErr != nil || resolvedPath == "" {
-				if os.IsNotExist(evalErr) {
-					http.Error(w, "文件不存在: "+filepath.Base(absPath), http.StatusNotFound)
-					return
-				}
-				http.Error(w, "公网网页会话禁止访问无法解析真实路径的文件", http.StatusForbidden)
-				return
-			}
-			if !mgr.isPathAllowedForWebGatewayFile(openPath, getCachedTitle) {
-				http.Error(w, "公网网页会话仅允许读取活跃会话工作区或上传目录内的文件", http.StatusForbidden)
-				return
-			}
+			webAllowedRoots = mgr.collectWebGatewayAllowedRoots(getCachedTitle)
 		}
-		fi, err := os.Lstat(openPath)
-		if err != nil {
+		acc := checkSessionFileAccessWithPolicy(r.URL.Query().Get("path"), isWebGateway, webAllowedRoots, pol, os.Lstat)
+		if !acc.Allowed {
+			code := acc.StatusCode
+			if code == 0 {
+				code = http.StatusForbidden
+			}
+			http.Error(w, acc.ErrorMessage, code)
+			return
+		}
+		absPath := acc.AbsPath
+		openPath := acc.CanonicalPath
+		if !acc.Exists || acc.FileInfo == nil {
 			http.Error(w, "文件不存在: "+filepath.Base(absPath), http.StatusNotFound)
 			return
 		}
-		if fi.IsDir() {
-			http.Error(w, "不支持直接下载目录", http.StatusBadRequest)
-			return
-		}
-		if !fi.Mode().IsRegular() {
-			http.Error(w, "仅支持下载普通文件", http.StatusBadRequest)
-			return
-		}
+		fi := acc.FileInfo
 		f, err := openRegularFileReadOnly(openPath)
 		if err != nil {
 			http.Error(w, "打开文件失败: "+err.Error(), http.StatusForbidden)
@@ -8360,13 +8413,15 @@ func registerAgyChatRoutes(
 			http.Error(w, "禁止访问无法验证真实路径的文件", http.StatusForbidden)
 			return
 		}
-		if isBlockedDownloadFile(handlePath) {
+		if pol.isBlockedWithResolved(handlePath, handlePath, true) {
 			http.Error(w, "禁止下载敏感凭证文件", http.StatusForbidden)
 			return
 		}
-		if isWebGateway && !mgr.isPathAllowedForWebGatewayFile(handlePath, getCachedTitle) {
-			http.Error(w, "公网网页会话仅允许读取活跃会话工作区或上传目录内的文件", http.StatusForbidden)
-			return
+		if isWebGateway {
+			if _, _, ok := matchWebGatewayAllowedPathFast(filepath.Clean(handlePath), webAllowedRoots, pol); !ok {
+				http.Error(w, "公网网页会话仅允许读取活跃会话工作区或上传目录内的文件", http.StatusForbidden)
+				return
+			}
 		}
 
 		baseName := filepath.Base(absPath)
@@ -8386,6 +8441,107 @@ func registerAgyChatRoutes(
 		}
 		w.Header().Set("Content-Disposition", fmt.Sprintf("%s; filename*=UTF-8''%s", disposition, url.PathEscape(baseName)))
 		http.ServeContent(w, r, baseName, fi.ModTime(), f)
+	})
+
+	// Session Files Hub: list, categorize, deduplicate, and full-history search files referenced in one session.
+	mux.HandleFunc("/api/agy/session-files", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		if r.Method != http.MethodGet {
+			http.Error(w, "GET only", http.StatusMethodNotAllowed)
+			return
+		}
+		convID := strings.TrimSpace(r.URL.Query().Get("conversation_id"))
+		pidNum, _ := strconv.Atoi(r.URL.Query().Get("pid"))
+		category := normalizeSessionFileCategoryParam(r.URL.Query().Get("category"))
+		query := r.URL.Query().Get("q")
+		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+		if offset < 0 {
+			offset = 0
+		}
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		if limit <= 0 {
+			limit = sessionFilesDefaultLimit
+		}
+		if limit > sessionFilesMaxLimit {
+			limit = sessionFilesMaxLimit
+		}
+
+		convID, boundPID, _ := mgr.resolveBindingFast(convID, pidNum, getCachedTitle)
+		emptyResp := func(cid string, bpid uint32) SessionFilesResponse {
+			normQ, _ := parseSessionFileQueryTokens(query)
+			return SessionFilesResponse{
+				OK:             true,
+				ConversationID: cid,
+				BoundPID:       bpid,
+				Category:       category,
+				Query:          normQ,
+				Counts:         SessionFileCounts{},
+				Total:          0,
+				Offset:         offset,
+				Limit:          limit,
+				HasMore:        false,
+				Items:          []SessionFileItem{},
+			}
+		}
+
+		isWebGateway := false
+		var webAllowedRoots []string
+		if ra, ok := RelayAuthFromContext(r.Context()); ok && (ra.IsWebGateway() || ra.Transport == RelayTransportWeb) {
+			isWebGateway = true
+			webAllowedRoots = mgr.collectWebGatewayAllowedRoots(getCachedTitle)
+		}
+
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		if !isValidConvID(convID) {
+			_ = json.NewEncoder(w).Encode(emptyResp("", boundPID))
+			return
+		}
+		if prov, rawID := splitConvID(convID); prov == providerAStudio && mgr.astudio != nil {
+			_ = mgr.astudio.EnsureSessionLoaded(r.Context(), rawID)
+		}
+		parsed, err := mgr.getParsedTranscript(convID)
+		if err != nil {
+			if boundPID != 0 && errors.Is(err, os.ErrNotExist) {
+				_ = json.NewEncoder(w).Encode(emptyResp(convID, boundPID))
+				return
+			}
+			if isWebGateway {
+				http.Error(w, "读取对话日志失败", http.StatusNotFound)
+			} else {
+				http.Error(w, "读取对话日志失败: "+err.Error(), http.StatusNotFound)
+			}
+			return
+		}
+		sessionCwd := strings.TrimSpace(lookupSessionCwd(convID))
+		if sessionCwd == "" && mgr.sessionMeta != nil {
+			if rec, ok := mgr.sessionMeta.Get(convID, boundPID); ok && strings.TrimSpace(rec.Cwd) != "" {
+				sessionCwd = strings.TrimSpace(rec.Cwd)
+			}
+		}
+		if sessionCwd == "" && boundPID > 0 {
+			for _, tab := range mgr.listLiveTabsOnly(getCachedTitle) {
+				if tab.WTPID == boundPID && strings.TrimSpace(tab.Cwd) != "" {
+					sessionCwd = strings.TrimSpace(tab.Cwd)
+					break
+				}
+			}
+		}
+
+		resp := mgr.querySessionFiles(parsed, sessionFilesQueryParams{
+			ConversationID:  convID,
+			BoundPID:        boundPID,
+			Category:        category,
+			Query:           query,
+			Offset:          offset,
+			Limit:           limit,
+			IsWebGateway:    isWebGateway,
+			WebAllowedRoots: webAllowedRoots,
+			Cwd:             sessionCwd,
+		})
+		_ = json.NewEncoder(w).Encode(resp)
 	})
 
 	// Upload a mobile chat image (PNG/JPEG/WEBP/GIF) to the host's isolated uploads directory.
@@ -8956,9 +9112,16 @@ func registerAgyChatRoutes(
 		convID := strings.TrimSpace(r.URL.Query().Get("conversation_id"))
 		pidNum, _ := strconv.Atoi(r.URL.Query().Get("pid"))
 		beforeSeq, _ := strconv.Atoi(r.URL.Query().Get("before_seq"))
+		aroundSeq, _ := strconv.Atoi(r.URL.Query().Get("around_seq"))
 		includeSeq, _ := strconv.Atoi(r.URL.Query().Get("include_seq"))
-		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-		if limit <= 0 || limit > 200 {
+		limit, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("limit")))
+		if beforeSeq <= 0 && aroundSeq > 0 {
+			if limit <= 0 {
+				limit = 40
+			} else if limit > 200 {
+				limit = 200
+			}
+		} else if limit <= 0 || limit > 200 {
 			limit = 25
 		}
 
@@ -9082,7 +9245,20 @@ func registerAgyChatRoutes(
 			activeTasks = []AgyTaskSummary{}
 		}
 		sv := mgr.resolveUnifiedSessionStateWithSizeNonBlocking(convID, boundPID, parsed.runState, parsed.stateReason, parsed.stateSeq, parsed.size, hookRunState, hookStateReason, liveTitle, runningTasks, runningSubagents, waitingTimers)
-		pageItems, hasMore := sliceChatItemsWithIncludeSeq(parsed.items, beforeSeq, includeSeq, limit)
+		var (
+			pageItems    []AgyChatItem
+			hasMore      bool
+			windowMode   string
+			anchorSeq    int
+			hasMoreOlder bool
+			hasMoreNewer bool
+		)
+		if beforeSeq <= 0 && aroundSeq > 0 {
+			pageItems, windowMode, anchorSeq, hasMoreOlder, hasMoreNewer = sliceChatItemsAroundSeq(parsed.items, aroundSeq, limit)
+			hasMore = hasMoreOlder
+		} else {
+			pageItems, hasMore = sliceChatItemsWithIncludeSeq(parsed.items, beforeSeq, includeSeq, limit)
+		}
 		respType := "snapshot"
 		if beforeSeq > 0 {
 			respType = "page"
@@ -9145,6 +9321,12 @@ func registerAgyChatRoutes(
 		}
 		if sv.Reason != "" {
 			resp["state_reason"] = sv.Reason
+		}
+		if windowMode != "" {
+			resp["window_mode"] = windowMode
+			resp["anchor_seq"] = anchorSeq
+			resp["has_more_older"] = hasMoreOlder
+			resp["has_more_newer"] = hasMoreNewer
 		}
 		if mgr.sessionMeta != nil {
 			applyResumeMetaToMap(resp, mgr.sessionMeta.BuildResumeMetaView(convID, boundPID, lookupSessionCwd(convID), cwdSourceTranscript))
@@ -11050,31 +11232,9 @@ func (m *agyManager) isPathAllowedForWebGatewayFile(resolvedFilePath string, get
 	if isUploadedImageFile(cleanTarget) {
 		return true
 	}
-	var rawRoots []string
-	if m != nil {
-		for _, tab := range m.listLiveTabsOnly(getCachedTitle) {
-			if c := strings.TrimSpace(tab.Cwd); c != "" && filepath.IsAbs(c) && !isOverlyBroadWebGatewayRoot(c) {
-				rawRoots = append(rawRoots, c)
-			}
-			if m.sessionMeta != nil {
-				if rec, ok := m.sessionMeta.Get(tab.ConversationID, tab.WTPID); ok {
-					if c := strings.TrimSpace(rec.Cwd); c != "" && filepath.IsAbs(c) && !isOverlyBroadWebGatewayRoot(c) {
-						rawRoots = append(rawRoots, c)
-					}
-				}
-			}
-		}
-	}
-	for _, r := range expandPathWithSymlinks(rawRoots) {
-		rc := filepath.Clean(r)
-		if rc == "" || isBlockedDownloadFile(rc) || isOverlyBroadWebGatewayRoot(rc) {
-			continue
-		}
-		if pathWithinDir(cleanTarget, rc) {
-			return true
-		}
-	}
-	return false
+	roots := m.collectWebGatewayAllowedRoots(getCachedTitle)
+	_, _, ok := matchWebGatewayAllowedPath(cleanTarget, roots)
+	return ok
 }
 
 type dispatchPromptResult struct {

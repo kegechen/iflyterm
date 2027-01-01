@@ -1759,6 +1759,20 @@ func buildAStudioChatItems(sc *astudioSessionCache) []AgyChatItem {
 					}
 				}
 			}
+			var itemAttachments []AgyChatAttachment
+			if len(msg.Attachments) > 0 {
+				itemAttachments = make([]AgyChatAttachment, 0, len(msg.Attachments))
+				for _, a := range msg.Attachments {
+					if strings.TrimSpace(a.Name) == "" {
+						continue
+					}
+					itemAttachments = append(itemAttachments, AgyChatAttachment{
+						Name:      strings.TrimSpace(a.Name),
+						MimeType:  strings.TrimSpace(a.MimeType),
+						SizeBytes: a.SizeBytes,
+					})
+				}
+			}
 			if strings.TrimSpace(text) == "" && len(msg.Attachments) > 0 {
 				var names []string
 				for _, a := range msg.Attachments {
@@ -1779,12 +1793,13 @@ func buildAStudioChatItems(sc *astudioSessionCache) []AgyChatItem {
 			}
 			seq++
 			item := AgyChatItem{
-				Seq:       seq,
-				ID:        firstNonEmpty(mid, fmt.Sprintf("%s-%d", turn.TurnID, seq)),
-				Role:      role,
-				Content:   text,
-				Status:    status,
-				CreatedAt: firstNonEmpty(msg.CreatedAt, turn.RequestedAt),
+				Seq:         seq,
+				ID:          firstNonEmpty(mid, fmt.Sprintf("%s-%d", turn.TurnID, seq)),
+				Role:        role,
+				Content:     text,
+				Status:      status,
+				CreatedAt:   firstNonEmpty(msg.CreatedAt, turn.RequestedAt),
+				Attachments: itemAttachments,
 			}
 			if role == "assistant" && !assistantAttachedTools && len(tools) > 0 {
 				item.Tools = tools

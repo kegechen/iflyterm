@@ -95,6 +95,61 @@ func sliceChatItemsWithIncludeSeq(all []AgyChatItem, beforeSeq, includeSeq, limi
 	return out, start > 0
 }
 
+// sliceChatItemsAroundSeq returns a centered history window around aroundSeq (roughly
+// [idx-15, idx+25) for limit=40) so jumping to messages older than agyChatMaxIncludeSeqItems (300)
+// completes in a single O(limit) request without pulling hundreds of intermediate items.
+// Returns (items, windowMode, anchorSeq, hasMoreOlder, hasMoreNewer).
+func sliceChatItemsAroundSeq(all []AgyChatItem, aroundSeq, limit int) ([]AgyChatItem, string, int, bool, bool) {
+	if limit <= 0 {
+		limit = 40
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	if len(all) == 0 || aroundSeq <= 0 {
+		items, hasMore := sliceChatItems(all, 0, limit)
+		return items, "tail", 0, hasMore, false
+	}
+	idx := -1
+	for i := range all {
+		if all[i].Seq >= aroundSeq {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		items, hasMore := sliceChatItems(all, 0, limit)
+		return items, "tail", 0, hasMore, false
+	}
+
+	beforeCount := (limit * 3) / 8 // 15 when limit == 40
+	if beforeCount < 1 && limit > 1 {
+		beforeCount = 1
+	}
+	start := idx - beforeCount
+	if start < 0 {
+		start = 0
+	}
+	end := start + limit
+	if end > len(all) {
+		end = len(all)
+		start = end - limit
+		if start < 0 {
+			start = 0
+		}
+	}
+	out := make([]AgyChatItem, end-start)
+	copy(out, all[start:end])
+
+	hasMoreOlder := start > 0
+	hasMoreNewer := end < len(all)
+	windowMode := "around_seq"
+	if !hasMoreNewer {
+		windowMode = "tail"
+	}
+	return out, windowMode, all[idx].Seq, hasMoreOlder, hasMoreNewer
+}
+
 func parseSearchTokens(raw string) ([]string, bool) {
 	q := strings.TrimSpace(raw)
 	if q == "" {

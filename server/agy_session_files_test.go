@@ -1,0 +1,885 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func setupSessionFilesTestEnv(t *testing.T) (workDir string, uploadsDir string) {
+	t.Helper()
+	tmp := t.TempDir()
+	// Keep HOME / APPDATA / LOCALAPPDATA / state / uploads isolated from host machine.
+	homeDir := filepath.Join(tmp, "home")
+	localApp := filepath.Join(tmp, "localappdata")
+	stateDir := filepath.Join(tmp, "state")
+	uploadsDir = filepath.Join(tmp, "uploads")
+	workDir = filepath.Join(tmp, "workspace")
+	for _, d := range []string{homeDir, localApp, stateDir, uploadsDir, workDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
+	t.Setenv("LOCALAPPDATA", localApp)
+	t.Setenv("APPDATA", filepath.Join(tmp, "appdata"))
+	t.Setenv("IFLYTERM_STATE_DIR", stateDir)
+	t.Setenv("IFLYTERM_UPLOADS_DIR", uploadsDir)
+	t.Setenv("IFLYTERM_ALLOWED_FILE_ROOTS", "")
+	t.Setenv("WT_MIRROR_ALLOWED_FILE_ROOTS", "")
+	return workDir, uploadsDir
+}
+
+func mustWriteSessionFile(t *testing.T, p string, body string) string {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", filepath.Dir(p), err)
+	}
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatalf("write %s: %v", p, err)
+	}
+	return p
+}
+
+// 1. Long Content truncation resistance across Agy, Claude, Codex (apply_patch), Pi, and call_mcp_tool.
+func TestSessionFiles_01_LongContentTruncationResistance(t *testing.T) {
+	workDir, _ := setupSessionFilesTestEnv(t)
+	bigBody := strings.Repeat("A", 20*1024)
+
+	agyFile := mustWriteSessionFile(t, filepath.Join(workDir, "agy_big.md"), "# agy")
+	claudeFile := mustWriteSessionFile(t, filepath.Join(workDir, "claude_big.go"), "package main")
+	codexFile := mustWriteSessionFile(t, filepath.Join(workDir, "codex_patch.ts"), "export const x = 1;")
+	piFile := mustWriteSessionFile(t, filepath.Join(workDir, "pi_big.py"), "print(1)")
+	mcpFile := mustWriteSessionFile(t, filepath.Join(workDir, "mcp_export.png"), "png")
+
+	// Agy write_file: Content sorts alphabetically before Path so ArgsPreview truncates Path out,
+	// yet FilePaths MUST preserve the full untruncated Path!
+	agyTool := summarizeToolCall(rawAgyToolReq{
+		Name: "write_file",
+		Args: map[string]any{
+			"Content": bigBody,
+			"Path":    agyFile,
+		},
+	})
+	if len(agyTool.FilePaths) != 1 || agyTool.FilePaths[0] != agyFile {
+		t.Fatalf("Agy write_file lost Path under 20KB Content: %+v", agyTool.FilePaths)
+	}
+
+	// Agy call_mcp_tool nested Arguments (JSON string & map)
+	mcpTool := summarizeToolCall(rawAgyToolReq{
+		Name: "call_mcp_tool",
+		Args: map[string]any{
+			"ServerName": "mastergo",
+			"ToolName":   "export",
+			"Arguments": map[string]any{
+				"Payload":    bigBody,
+				"OutputPath": mcpFile,
+			},
+		},
+	})
+	if len(mcpTool.FilePaths) != 1 || mcpTool.FilePaths[0] != mcpFile {
+		t.Fatalf("call_mcp_tool lost nested OutputPath: %+v", mcpTool.FilePaths)
+	}
+
+	// Claude JSONL parser with 20KB content
+	claudeLog := filepath.Join(t.TempDir(), "claude.jsonl")
+	clLine, _ := json.Marshal(map[string]any{
+		"type":      "assistant",
+		"timestamp": "2027-01-01T10:00:00Z",
+		"message": map[string]any{
+			"role": "assistant",
+			"content": []map[string]any{{
+				"type": "tool_use",
+				"id":   "tu-1",
+				"name": "Write",
+				"input": map[string]any{
+					"content":   bigBody,
+					"file_path": claudeFile,
+				},
+			}},
+		},
+	})
+	mustWriteSessionFile(t, claudeLog, string(clLine)+"\n")
+	clItems, _, _, _, err := parseClaudeJSONL(claudeLog, 0)
+	if err != nil || len(clItems) == 0 || len(clItems[0].Tools) == 0 || len(clItems[0].Tools[0].FilePaths) != 1 || clItems[0].Tools[0].FilePaths[0] != claudeFile {
+		t.Fatalf("Claude parser lost file_path under 20KB content: err=%v items=%+v", err, clItems)
+	}
+
+	// Codex JSONL parser with apply_patch > 20KB (relative path resolved against cwd)
+	codexLog := filepath.Join(t.TempDir(), "codex.jsonl")
+	patchText := "*** Begin Patch\n*** Update File: codex_patch.ts\n@@\n+" + bigBody + "\n*** End Patch\n"
+	cxLine, _ := json.Marshal(map[string]any{
+		"type":      "response_item",
+		"timestamp": "2027-01-01T10:01:00Z",
+		"payload": map[string]any{
+			"type":    "custom_tool_call",
+			"call_id": "cx-1",
+			"name":    "apply_patch",
+			"input":   patchText,
+		},
+	})
+	mustWriteSessionFile(t, codexLog, string(cxLine)+"\n")
+	cxItems, _, _, _, err := parseCodexJSONL(codexLog, 0)
+	if err != nil || len(cxItems) == 0 || len(cxItems[0].Tools) == 0 || len(cxItems[0].Tools[0].FilePaths) != 1 || cxItems[0].Tools[0].FilePaths[0] != "codex_patch.ts" {
+		t.Fatalf("Codex apply_patch parser lost path: err=%v items=%+v", err, cxItems)
+	}
+
+	// Pi JSONL parser with 20KB content
+	piLog := filepath.Join(t.TempDir(), "pi.jsonl")
+	piLine, _ := json.Marshal(map[string]any{
+		"type":      "message",
+		"timestamp": "2027-01-01T10:02:00Z",
+		"message": map[string]any{
+			"role": "assistant",
+			"content": []map[string]any{{
+				"type": "toolCall",
+				"id":   "pi-1",
+				"name": "write",
+				"arguments": map[string]any{
+					"content": bigBody,
+					"path":    piFile,
+				},
+			}},
+		},
+	})
+	mustWriteSessionFile(t, piLog, string(piLine)+"\n")
+	piItems, _, _, _, err := parsePiJSONL(piLog, 0)
+	if err != nil || len(piItems) == 0 || len(piItems[0].Tools) == 0 || len(piItems[0].Tools[0].FilePaths) != 1 || piItems[0].Tools[0].FilePaths[0] != piFile {
+		t.Fatalf("Pi parser lost path under 20KB content: err=%v items=%+v", err, piItems)
+	}
+
+	// End-to-end aggregation across all extracted items confirms zero wire bloat (`FilePaths` json:"-")
+	// and all 5 files present including relative codex_patch.ts resolved via cwd.
+	allItems := []AgyChatItem{
+		{Seq: 1, ID: "a1", Role: "tool", Tools: []AgyChatTool{agyTool, mcpTool}},
+		{Seq: 2, ID: "c1", Role: "tool", Tools: clItems[0].Tools},
+		{Seq: 3, ID: "x1", Role: "tool", Tools: cxItems[0].Tools},
+		{Seq: 4, ID: "p1", Role: "tool", Tools: piItems[0].Tools},
+	}
+	wireBytes, _ := json.Marshal(allItems)
+	if strings.Contains(string(wireBytes), "FilePaths") || strings.Contains(string(wireBytes), "file_paths") {
+		t.Fatalf("AgyChatTool.FilePaths leaked into JSON wire payload: %s", string(wireBytes))
+	}
+
+	mgr := newAgyManager()
+	resp := mgr.querySessionFiles(cachedTranscript{items: allItems, lastSeq: 4}, sessionFilesQueryParams{
+		ConversationID: "conv-01",
+		Cwd:            workDir,
+	})
+	if resp.Total != 5 {
+		t.Fatalf("expected 5 aggregated files, got %d: %+v", resp.Total, resp.Items)
+	}
+	foundCodex := false
+	for _, it := range resp.Items {
+		if it.Name == "codex_patch.ts" && canonicalFileDedupKey(it.Path) == canonicalFileDedupKey(codexFile) {
+			foundCodex = true
+		}
+	}
+	if !foundCodex {
+		t.Fatalf("expected codex_patch.ts resolved to %s, got %+v", codexFile, resp.Items)
+	}
+}
+
+// 2. Multi-source extraction from Content without false positives on /api/agy/chat or /clear.
+func TestSessionFiles_02_MultiSourceContentExtractionAndNoFalsePositives(t *testing.T) {
+	workDir, uploadsDir := setupSessionFilesTestEnv(t)
+	uploadImg := mustWriteSessionFile(t, filepath.Join(uploadsDir, "shot.png"), "pngdata")
+	localDoc := mustWriteSessionFile(t, filepath.Join(workDir, "spec.md"), "# spec")
+	mdFile := mustWriteSessionFile(t, filepath.Join(workDir, "linked.go"), "package main")
+
+	mdURI := "file:///" + strings.TrimPrefix(filepath.ToSlash(mdFile), "/")
+	items := []AgyChatItem{
+		{
+			Seq:     1,
+			ID:      "u1",
+			Role:    "user",
+			Content: fmt.Sprintf("[附图路径: %s]\n请查看 /api/agy/chat 和 /clear 命令，还有 https://example.com/home/user/fake.png", uploadImg),
+		},
+		{
+			Seq:     2,
+			ID:      "a1",
+			Role:    "assistant",
+			Content: fmt.Sprintf("[本地路径：%s]\n详见 [linked.go](%s) 以及 %s:10-20", localDoc, mdURI, localDoc),
+		},
+	}
+
+	mgr := newAgyManager()
+	resp := mgr.querySessionFiles(cachedTranscript{items: items, lastSeq: 2}, sessionFilesQueryParams{
+		ConversationID: "conv-02",
+		Cwd:            workDir,
+	})
+	if resp.Total != 3 {
+		t.Fatalf("expected exactly 3 valid files (no /api/agy/chat, /clear, or URL false positives), got %d: %+v", resp.Total, resp.Items)
+	}
+	byName := make(map[string]SessionFileItem)
+	for _, it := range resp.Items {
+		byName[it.Name] = it
+	}
+	if byName["shot.png"].SourceKind != "user_upload" {
+		t.Fatalf("expected shot.png source_kind=user_upload, got %+v", byName["shot.png"])
+	}
+	if byName["spec.md"].Category != "doc" || byName["linked.go"].Category != "code" {
+		t.Fatalf("unexpected categories: spec=%+v linked=%+v", byName["spec.md"], byName["linked.go"])
+	}
+	if _, bad := byName["chat"]; bad {
+		t.Fatalf("false positive extracted /api/agy/chat")
+	}
+	if _, bad := byName["fake.png"]; bad {
+		t.Fatalf("false positive extracted URL path fake.png")
+	}
+}
+
+// 3. AStudio cloud attachments: searchable, categorized, jumpable, downloadable=false.
+func TestSessionFiles_03_AStudioAttachments(t *testing.T) {
+	workDir, _ := setupSessionFilesTestEnv(t)
+	sc := &astudioSessionCache{
+		Turns: []astudioTurnWire{{
+			TurnID: "turn-1",
+			State:  "completed",
+			Messages: []astudioMessageWire{{
+				ID:        "msg-att-1",
+				Role:      "user",
+				Text:      "请帮我评审这份需求稿",
+				CreatedAt: "2027-01-01T10:00:00Z",
+				Attachments: []astudioMessageAttachmentWire{
+					{Name: "architecture_review.pdf", MimeType: "application/pdf", SizeBytes: 40960},
+					{Name: "ui_mockup.png", MimeType: "image/png", SizeBytes: 12000},
+				},
+			}},
+		}},
+	}
+	items := buildAStudioChatItems(sc)
+	if len(items) != 1 || len(items[0].Attachments) != 2 {
+		t.Fatalf("buildAStudioChatItems did not populate Attachments: %+v", items)
+	}
+	// Attachments must be json:"-"
+	wire, _ := json.Marshal(items)
+	if strings.Contains(string(wire), "architecture_review.pdf") {
+		t.Fatalf("AgyChatItem.Attachments leaked into wire JSON: %s", string(wire))
+	}
+
+	mgr := newAgyManager()
+	resp := mgr.querySessionFiles(cachedTranscript{items: items, lastSeq: 1, stateSeq: 1}, sessionFilesQueryParams{
+		ConversationID: "astudio:sess-1",
+		Cwd:            workDir,
+		Query:          "pdf",
+	})
+	if resp.Total != 1 || len(resp.Items) != 1 {
+		t.Fatalf("expected 1 matched AStudio pdf attachment, got %+v", resp)
+	}
+	got := resp.Items[0]
+	if got.Name != "architecture_review.pdf" || got.Category != "doc" || got.Downloadable || got.Exists || got.SourceKind != "astudio_attachment" || got.LatestSeq != 1 {
+		t.Fatalf("unexpected AStudio attachment item: %+v", got)
+	}
+}
+
+// 4. Zero existence side-channel for sensitive files + symlinks + Windows NTFS directory junctions.
+func TestSessionFiles_04_ZeroSideChannelSensitiveFilesAndJunction(t *testing.T) {
+	workDir, _ := setupSessionFilesTestEnv(t)
+	homeDir := os.Getenv("HOME")
+
+	safeFile := mustWriteSessionFile(t, filepath.Join(workDir, "readme.md"), "# safe")
+	dotEnv := mustWriteSessionFile(t, filepath.Join(workDir, ".env"), "SECRET=123")
+	webJSON := mustWriteSessionFile(t, filepath.Join(stateRootDir(), "web.json"), `{"token":"secret"}`)
+	sshKey := mustWriteSessionFile(t, filepath.Join(homeDir, ".ssh", "id_rsa"), "PRIVATE KEY")
+
+	toolPaths := []string{safeFile, dotEnv, webJSON, sshKey}
+
+	// Symlink or Windows NTFS Junction pointing to sensitive target
+	if runtime.GOOS == "windows" {
+		juncDir := filepath.Join(workDir, "junc_state")
+		cmd := exec.Command("cmd", "/c", "mklink", "/J", juncDir, stateRootDir())
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("mklink /J failed: %v (%s)", err, string(out))
+		}
+		toolPaths = append(toolPaths, filepath.Join(juncDir, "web.json"))
+	} else {
+		linkEnv := filepath.Join(workDir, "disguised.txt")
+		if err := os.Symlink(dotEnv, linkEnv); err != nil {
+			t.Fatalf("symlink failed: %v", err)
+		}
+		toolPaths = append(toolPaths, linkEnv)
+	}
+
+	items := []AgyChatItem{{
+		Seq:   10,
+		ID:    "t10",
+		Role:  "tool",
+		Tools: []AgyChatTool{{Name: "read_file", FilePaths: toolPaths}},
+	}}
+	mgr := newAgyManager()
+
+	allResp := mgr.querySessionFiles(cachedTranscript{items: items, lastSeq: 10}, sessionFilesQueryParams{
+		ConversationID: "conv-04",
+		Cwd:            workDir,
+	})
+	if allResp.Total != 1 || allResp.Counts.All != 1 || len(allResp.Items) != 1 || allResp.Items[0].Name != "readme.md" {
+		t.Fatalf("SIDE-CHANNEL VIOLATION: sensitive files leaked into items/counts/total: %+v", allResp)
+	}
+
+	for _, probe := range []string{".env", "web.json", "id_rsa", "disguised"} {
+		qResp := mgr.querySessionFiles(cachedTranscript{items: items, lastSeq: 10}, sessionFilesQueryParams{
+			ConversationID: "conv-04",
+			Cwd:            workDir,
+			Query:          probe,
+		})
+		if qResp.Total != 0 || qResp.Counts.All != 0 || len(qResp.Items) != 0 {
+			t.Fatalf("SIDE-CHANNEL VIOLATION: query %q leaked blocked file: %+v", probe, qResp)
+		}
+	}
+}
+
+// 5 & 6. RelayTransportWeb workspace sandbox + display_path scrubbing + cache MUST NOT mix security contexts.
+func TestSessionFiles_05_06_WebGatewaySandboxAndNoCrossContextCacheLeak(t *testing.T) {
+	workDir, uploadsDir := setupSessionFilesTestEnv(t)
+	outsideDir := filepath.Join(t.TempDir(), "secret_other_repo")
+
+	insideFile := mustWriteSessionFile(t, filepath.Join(workDir, "server", "agy_chat.go"), "package main")
+	uploadFile := mustWriteSessionFile(t, filepath.Join(uploadsDir, "pic.png"), "png")
+	outsideExisting := mustWriteSessionFile(t, filepath.Join(outsideDir, "payroll.xlsx"), "secret")
+	outsideDeleted := filepath.Join(outsideDir, "deleted_secret.md") // does not exist
+
+	items := []AgyChatItem{{
+		Seq:   5,
+		ID:    "m5",
+		Role:  "tool",
+		Tools: []AgyChatTool{{Name: "read_file", FilePaths: []string{insideFile, uploadFile, outsideExisting, outsideDeleted}}},
+	}}
+	ct := cachedTranscript{items: items, lastSeq: 5, size: 123, modNano: 456}
+	mgr := newAgyManager()
+
+	// Step A: Local caller warms L1 raw index cache -> sees all 4 files (outsideDeleted with exists=false).
+	localResp := mgr.querySessionFiles(ct, sessionFilesQueryParams{
+		ConversationID: "conv-05",
+		Cwd:            workDir,
+		IsWebGateway:   false,
+	})
+	if localResp.Total != 4 {
+		t.Fatalf("local caller expected 4 items (including deleted local history), got %d: %+v", localResp.Total, localResp.Items)
+	}
+
+	// Step B: Immediately query SAME conversation via RelayTransportWeb (hitting same L1 cache!).
+	webRoots := expandPathWithSymlinks([]string{workDir})
+	webResp := mgr.querySessionFiles(ct, sessionFilesQueryParams{
+		ConversationID:  "conv-05",
+		Cwd:             workDir,
+		IsWebGateway:    true,
+		WebAllowedRoots: webRoots,
+	})
+	if webResp.Total != 2 || webResp.Counts.All != 2 || len(webResp.Items) != 2 {
+		t.Fatalf("WEB SANDBOX / CACHE ISOLATION VIOLATION: expected 2 allowed files, got %+v", webResp)
+	}
+	for _, it := range webResp.Items {
+		if it.Name == "payroll.xlsx" || it.Name == "deleted_secret.md" {
+			t.Fatalf("outside-workspace file leaked to RelayTransportWeb: %+v", it)
+		}
+		if strings.Contains(strings.ToLower(it.DisplayPath), "home") || filepath.IsAbs(it.DisplayPath) {
+			t.Fatalf("RelayTransportWeb display_path leaked host absolute path: %q", it.DisplayPath)
+		}
+	}
+	// Querying outside file name under RelayTransportWeb must return total=0
+	probeResp := mgr.querySessionFiles(ct, sessionFilesQueryParams{
+		ConversationID:  "conv-05",
+		Cwd:             workDir,
+		IsWebGateway:    true,
+		WebAllowedRoots: webRoots,
+		Query:           "payroll",
+	})
+	if probeResp.Total != 0 || probeResp.Counts.All != 0 {
+		t.Fatalf("RelayTransportWeb search leaked outside file: %+v", probeResp)
+	}
+}
+
+// 7. Single-pass os.Lstat across the entire pipeline: 200 unique files referenced 3x each (600 raw refs)
+// invoke statFn EXACTLY 200 times (zero duplicate Step-6 stat, zero repeated stat for duplicate refs).
+func TestSessionFiles_07_DeferredLstatPerformanceCap(t *testing.T) {
+	workDir, _ := setupSessionFilesTestEnv(t)
+	var paths []string
+	for i := 0; i < 200; i++ {
+		p := mustWriteSessionFile(t, filepath.Join(workDir, fmt.Sprintf("file_%03d.go", i)), "package p")
+		paths = append(paths, p)
+	}
+	items := []AgyChatItem{
+		{Seq: 1, ID: "m1", Role: "tool", Tools: []AgyChatTool{{Name: "read_file", FilePaths: paths}}},
+		{Seq: 2, ID: "m2", Role: "tool", Tools: []AgyChatTool{{Name: "edit_file", FilePaths: paths}}},
+		{Seq: 3, ID: "m3", Role: "tool", Tools: []AgyChatTool{{Name: "read_file", FilePaths: paths}}},
+	}
+
+	var statCalls atomic.Int32
+	mgr := newAgyManager()
+	resp := mgr.querySessionFiles(cachedTranscript{items: items, lastSeq: 3}, sessionFilesQueryParams{
+		ConversationID: "conv-07",
+		Cwd:            workDir,
+		Offset:         0,
+		Limit:          20,
+		StatFn: func(p string) (os.FileInfo, error) {
+			statCalls.Add(1)
+			return os.Lstat(p)
+		},
+	})
+	if resp.Total != 200 || len(resp.Items) != 20 || !resp.HasMore {
+		t.Fatalf("unexpected paging response: total=%d len=%d hasMore=%v", resp.Total, len(resp.Items), resp.HasMore)
+	}
+	if resp.Items[0].SizeBytes != int64(len("package p")) || resp.Items[0].MtimeMs <= 0 {
+		t.Fatalf("expected SizeBytes & MtimeMs populated from single-pass Step 2 Lstat, got %+v", resp.Items[0])
+	}
+	if n := statCalls.Load(); n != 200 {
+		t.Fatalf("DUPLICATE LSTAT VIOLATION: expected exactly 200 single-pass statFn calls across 600 refs (zero duplicate Step-6 stat), got %d", n)
+	}
+}
+
+// 8. Same-path deduplication preserves latest_seq, occurrence_count, and recent_seqs (<=5 descending).
+func TestSessionFiles_08_SamePathDedupAndRecentSeqs(t *testing.T) {
+	workDir, _ := setupSessionFilesTestEnv(t)
+	f := mustWriteSessionFile(t, filepath.Join(workDir, "main.go"), "package main")
+
+	seqs := []int{10, 50, 120}
+	var items []AgyChatItem
+	for _, s := range seqs {
+		items = append(items, AgyChatItem{
+			Seq:       s,
+			ID:        fmt.Sprintf("msg-%d", s),
+			Role:      "tool",
+			CreatedAt: fmt.Sprintf("2027-01-01T10:%02d:00Z", s%60),
+			Tools:     []AgyChatTool{{Name: "edit_file", FilePaths: []string{f}}},
+		})
+	}
+	mgr := newAgyManager()
+	resp := mgr.querySessionFiles(cachedTranscript{items: items, lastSeq: 120}, sessionFilesQueryParams{
+		ConversationID: "conv-08",
+		Cwd:            workDir,
+	})
+	if resp.Total != 1 || len(resp.Items) != 1 {
+		t.Fatalf("expected 1 deduplicated item, got %+v", resp)
+	}
+	got := resp.Items[0]
+	if got.LatestSeq != 120 || got.OccurrenceCount != 3 {
+		t.Fatalf("expected latest_seq=120 occurrence_count=3, got %+v", got)
+	}
+	wantSeqs := []int{120, 50, 10}
+	if len(got.RecentSeqs) != len(wantSeqs) {
+		t.Fatalf("expected recent_seqs=%v, got %v", wantSeqs, got.RecentSeqs)
+	}
+	for i := range wantSeqs {
+		if got.RecentSeqs[i] != wantSeqs[i] {
+			t.Fatalf("expected recent_seqs=%v, got %v", wantSeqs, got.RecentSeqs)
+		}
+	}
+}
+
+// 9. Category classification (.md/.mdx -> doc) and counts sync with q.
+func TestSessionFiles_09_CategoriesAndQuerySyncedCounts(t *testing.T) {
+	workDir, _ := setupSessionFilesTestEnv(t)
+	files := []string{
+		mustWriteSessionFile(t, filepath.Join(workDir, "arch_notes.md"), "# md"),
+		mustWriteSessionFile(t, filepath.Join(workDir, "arch_guide.mdx"), "# mdx"),
+		mustWriteSessionFile(t, filepath.Join(workDir, "arch_diagram.png"), "png"),
+		mustWriteSessionFile(t, filepath.Join(workDir, "arch_engine.go"), "package p"),
+		mustWriteSessionFile(t, filepath.Join(workDir, "arch_build.apk"), "apk"),
+		mustWriteSessionFile(t, filepath.Join(workDir, "unrelated.txt"), "txt"),
+	}
+	items := []AgyChatItem{{
+		Seq:   1,
+		ID:    "m1",
+		Role:  "tool",
+		Tools: []AgyChatTool{{Name: "write_file", FilePaths: files}},
+	}}
+	mgr := newAgyManager()
+	resp := mgr.querySessionFiles(cachedTranscript{items: items, lastSeq: 1}, sessionFilesQueryParams{
+		ConversationID: "conv-09",
+		Cwd:            workDir,
+		Category:       "doc",
+		Query:          "arch",
+	})
+	if resp.Counts.All != 5 || resp.Counts.Doc != 2 || resp.Counts.Image != 1 || resp.Counts.Code != 1 || resp.Counts.Other != 1 {
+		t.Fatalf("unexpected query-synced counts: %+v", resp.Counts)
+	}
+	if resp.Total != 2 || len(resp.Items) != 2 {
+		t.Fatalf("expected 2 doc items matching 'arch', got total=%d items=%+v", resp.Total, resp.Items)
+	}
+	for _, it := range resp.Items {
+		if it.Category != "doc" || !it.Previewable {
+			t.Fatalf("expected .md/.mdx to be category=doc previewable=true, got %+v", it)
+		}
+	}
+}
+
+// 10. Full-history extension + fuzzy subsequence + multi-token AND search across unloaded items.
+func TestSessionFiles_10_FullHistoryExtensionAndFuzzySearch(t *testing.T) {
+	workDir, _ := setupSessionFilesTestEnv(t)
+	var items []AgyChatItem
+	// Older target files (seq 5 and seq 6 — far beyond first page limit=10 of 100 items!)
+	targetVBI := mustWriteSessionFile(t, filepath.Join(workDir, "voice_barge_in_arch.md"), "# vbi")
+	targetPDF := mustWriteSessionFile(t, filepath.Join(workDir, "quarterly_report.pdf"), "%PDF")
+	sparseNoise := mustWriteSessionFile(t, filepath.Join(workDir, "v1_aaaa_bbbb_cccc_dddd_index.txt"), "noise")
+
+	items = append(items,
+		AgyChatItem{Seq: 4, ID: "m4", Role: "tool", Tools: []AgyChatTool{{Name: "read_file", FilePaths: []string{sparseNoise}}}},
+		AgyChatItem{Seq: 5, ID: "m5", Role: "tool", Tools: []AgyChatTool{{Name: "write_file", FilePaths: []string{targetVBI}}}},
+		AgyChatItem{Seq: 6, ID: "m6", Role: "tool", Tools: []AgyChatTool{{Name: "read_file", FilePaths: []string{targetPDF}}}},
+	)
+	for i := 7; i <= 103; i++ {
+		p := mustWriteSessionFile(t, filepath.Join(workDir, fmt.Sprintf("zz_filler_%03d.go", i)), "package f")
+		items = append(items, AgyChatItem{
+			Seq:   i,
+			ID:    fmt.Sprintf("m%d", i),
+			Role:  "tool",
+			Tools: []AgyChatTool{{Name: "read_file", FilePaths: []string{p}}},
+		})
+	}
+	ct := cachedTranscript{items: items, lastSeq: 103}
+	mgr := newAgyManager()
+
+	// Unfiltered page 1 (limit=10) only contains newest filler files, NOT seq 5 or 6.
+	page1 := mgr.querySessionFiles(ct, sessionFilesQueryParams{ConversationID: "conv-10", Cwd: workDir, Limit: 10})
+	if page1.Total != 100 || len(page1.Items) != 10 || !page1.HasMore {
+		t.Fatalf("unexpected page 1: total=%d len=%d hasMore=%v", page1.Total, len(page1.Items), page1.HasMore)
+	}
+
+	// Search ".md" hits seq 5
+	rMD := mgr.querySessionFiles(ct, sessionFilesQueryParams{ConversationID: "conv-10", Cwd: workDir, Query: ".md", Limit: 10})
+	if rMD.Total != 1 || rMD.Items[0].Name != "voice_barge_in_arch.md" {
+		t.Fatalf("search '.md' failed: %+v", rMD)
+	}
+	// Search dotless "pdf" hits seq 6
+	rPDF := mgr.querySessionFiles(ct, sessionFilesQueryParams{ConversationID: "conv-10", Cwd: workDir, Query: "pdf", Limit: 10})
+	if rPDF.Total != 1 || rPDF.Items[0].Name != "quarterly_report.pdf" {
+		t.Fatalf("search 'pdf' failed: %+v", rPDF)
+	}
+	// Compact fuzzy "vbi" hits voice_barge_in_arch.md and MUST NOT match sparseNoise
+	rVBI := mgr.querySessionFiles(ct, sessionFilesQueryParams{ConversationID: "conv-10", Cwd: workDir, Query: "vbi", Limit: 10})
+	if rVBI.Total != 1 || rVBI.Items[0].Name != "voice_barge_in_arch.md" {
+		t.Fatalf("fuzzy search 'vbi' failed or matched sparse noise: %+v", rVBI)
+	}
+	// Multi-token AND "voice .md"
+	rMulti := mgr.querySessionFiles(ct, sessionFilesQueryParams{ConversationID: "conv-10", Cwd: workDir, Query: "voice .md", Limit: 10})
+	if rMulti.Total != 1 || rMulti.Items[0].Name != "voice_barge_in_arch.md" {
+		t.Fatalf("multi-token search 'voice .md' failed: %+v", rMulti)
+	}
+}
+
+// 11. around_seq centered window jumps past 300-item limit cleanly.
+func TestSessionFiles_11_AroundSeqCenteredWindowOver300Items(t *testing.T) {
+	all := make([]AgyChatItem, 600)
+	for i := 0; i < 600; i++ {
+		all[i] = AgyChatItem{Seq: i + 1, ID: fmt.Sprintf("m-%d", i+1), Role: "assistant", Content: "msg"}
+	}
+
+	window, mode, anchor, hasOlder, hasNewer := sliceChatItemsAroundSeq(all, 80, 40)
+	if mode != "around_seq" || anchor != 80 || !hasOlder || !hasNewer {
+		t.Fatalf("unexpected around_seq metadata: mode=%q anchor=%d older=%v newer=%v", mode, anchor, hasOlder, hasNewer)
+	}
+	if len(window) != 40 {
+		t.Fatalf("expected 40 items in centered window, got %d", len(window))
+	}
+	// idx=79, beforeCount=15 -> start=64 (seq 65), end=104 (seq 104)
+	if window[0].Seq != 65 || window[len(window)-1].Seq != 104 {
+		t.Fatalf("expected seq range [65..104], got [%d..%d]", window[0].Seq, window[len(window)-1].Seq)
+	}
+
+	// Near tail: hasMoreNewer == false, window_mode == "tail"
+	tailWin, tailMode, tailAnchor, tailOlder, tailNewer := sliceChatItemsAroundSeq(all, 595, 40)
+	if tailMode != "tail" || tailAnchor != 595 || !tailOlder || tailNewer || len(tailWin) != 40 || tailWin[len(tailWin)-1].Seq != 600 {
+		t.Fatalf("unexpected near-tail around_seq result: mode=%q anchor=%d older=%v newer=%v len=%d last=%d",
+			tailMode, tailAnchor, tailOlder, tailNewer, len(tailWin), tailWin[len(tailWin)-1].Seq)
+	}
+}
+
+// 12. Directories and UNC paths are silently dropped with zero errors.
+func TestSessionFiles_12_DirectoriesAndUNCSilentlyDropped(t *testing.T) {
+	workDir, _ := setupSessionFilesTestEnv(t)
+	subDir := filepath.Join(workDir, "subdir")
+	if err := os.MkdirAll(subDir, 0o700); err != nil {
+		t.Fatalf("mkdir subdir: %v", err)
+	}
+	okFile := mustWriteSessionFile(t, filepath.Join(workDir, "ok.txt"), "hello")
+
+	items := []AgyChatItem{{
+		Seq:  1,
+		ID:   "m1",
+		Role: "tool",
+		Tools: []AgyChatTool{{
+			Name: "read_file",
+			FilePaths: []string{
+				subDir,
+				subDir + string(os.PathSeparator),
+				`\\evil-server\share\leak.txt`,
+				"file://evil-server/share/leak.txt",
+				okFile,
+			},
+		}},
+	}}
+	mgr := newAgyManager()
+	resp := mgr.querySessionFiles(cachedTranscript{items: items, lastSeq: 1}, sessionFilesQueryParams{
+		ConversationID: "conv-12",
+		Cwd:            workDir,
+	})
+	if !resp.OK || resp.Total != 1 || resp.Counts.All != 1 || len(resp.Items) != 1 || resp.Items[0].Name != "ok.txt" {
+		t.Fatalf("expected only ok.txt after dropping dirs & UNC, got %+v", resp)
+	}
+}
+
+// 13. HTTP end-to-end integration test for GET /api/agy/session-files and GET /api/agy/chat?around_seq=80.
+func TestSessionFiles_13_HTTPEndpointAndAroundSeqIntegration(t *testing.T) {
+	workDir, _ := setupSessionFilesTestEnv(t)
+	convID := "11111111-2222-3333-4444-555555555555"
+	docFile := mustWriteSessionFile(t, filepath.Join(workDir, "design_v2.md"), "# design")
+	secretFile := mustWriteSessionFile(t, filepath.Join(workDir, ".env"), "SECRET=1")
+
+	// Write a 400-message agy transcript so we can exercise both /api/agy/session-files and /api/agy/chat?around_seq=80
+	brainDir := filepath.Join(os.Getenv("HOME"), ".gemini", "antigravity-cli", "brain", convID, ".system_generated", "logs")
+	if err := os.MkdirAll(brainDir, 0o700); err != nil {
+		t.Fatalf("mkdir brainDir: %v", err)
+	}
+	var sb strings.Builder
+	for i := 1; i <= 400; i++ {
+		if i == 80 {
+			rec, _ := json.Marshal(map[string]any{
+				"step_index": i,
+				"type":       "PLANNER_RESPONSE",
+				"status":     "DONE",
+				"created_at": time.Now().UTC().Format(time.RFC3339),
+				"tool_calls": []map[string]any{{
+					"name": "write_file",
+					"args": map[string]any{
+						"Path":    docFile,
+						"Content": strings.Repeat("x", 4096),
+					},
+				}, {
+					"name": "read_file",
+					"args": map[string]any{"Path": secretFile},
+				}},
+			})
+			sb.Write(rec)
+			sb.WriteByte('\n')
+			continue
+		}
+		rec, _ := json.Marshal(map[string]any{
+			"step_index": i,
+			"type":       "USER_INPUT",
+			"source":     "USER_EXPLICIT",
+			"content":    fmt.Sprintf("msg %d", i),
+			"created_at": time.Now().UTC().Format(time.RFC3339),
+		})
+		sb.Write(rec)
+		sb.WriteByte('\n')
+	}
+	mustWriteSessionFile(t, filepath.Join(brainDir, "transcript.jsonl"), sb.String())
+
+	mux := http.NewServeMux()
+	rootCtx, rootCancel := context.WithCancel(context.Background())
+	defer rootCancel()
+	checkAuth := func(w http.ResponseWriter, r *http.Request) bool { return true }
+	_ = registerAgyChatRoutes(rootCtx, mux, checkAuth, func(uint32) string { return "" })
+
+	// 1. GET /api/agy/session-files
+	req := httptest.NewRequest(http.MethodGet, "/api/agy/session-files?conversation_id="+convID+"&q=.md", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/agy/session-files failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var sfResp SessionFilesResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &sfResp); err != nil {
+		t.Fatalf("decode session-files: %v", err)
+	}
+	if !sfResp.OK || sfResp.Total != 1 || len(sfResp.Items) != 1 || sfResp.Items[0].Name != "design_v2.md" || sfResp.Items[0].LatestSeq != 80 {
+		t.Fatalf("unexpected HTTP session-files response: %+v", sfResp)
+	}
+
+	// 2. GET /api/agy/chat?around_seq=80&limit=40
+	chatReq := httptest.NewRequest(http.MethodGet, "/api/agy/chat?conversation_id="+convID+"&around_seq=80&limit=40", nil)
+	chatRec := httptest.NewRecorder()
+	mux.ServeHTTP(chatRec, chatReq)
+	if chatRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/agy/chat?around_seq=80 failed: %d %s", chatRec.Code, chatRec.Body.String())
+	}
+	var chatResp struct {
+		WindowMode   string        `json:"window_mode"`
+		AnchorSeq    int           `json:"anchor_seq"`
+		HasMoreOlder bool          `json:"has_more_older"`
+		HasMoreNewer bool          `json:"has_more_newer"`
+		HasMore      bool          `json:"has_more"`
+		Items        []AgyChatItem `json:"items"`
+	}
+	if err := json.Unmarshal(chatRec.Body.Bytes(), &chatResp); err != nil {
+		t.Fatalf("decode chat around_seq: %v", err)
+	}
+	if chatResp.WindowMode != "around_seq" || chatResp.AnchorSeq != 80 || !chatResp.HasMoreOlder || !chatResp.HasMoreNewer || !chatResp.HasMore || len(chatResp.Items) != 40 {
+		t.Fatalf("unexpected around_seq HTTP response: mode=%q anchor=%d older=%v newer=%v hasMore=%v len=%d",
+			chatResp.WindowMode, chatResp.AnchorSeq, chatResp.HasMoreOlder, chatResp.HasMoreNewer, chatResp.HasMore, len(chatResp.Items))
+	}
+	// Verify before_seq > around_seq priority
+	beforeReq := httptest.NewRequest(http.MethodGet, "/api/agy/chat?conversation_id="+convID+"&before_seq=100&around_seq=80&limit=10", nil)
+	beforeRec := httptest.NewRecorder()
+	mux.ServeHTTP(beforeRec, beforeReq)
+	if beforeRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/agy/chat with before_seq+around_seq failed: %d", beforeRec.Code)
+	}
+	var beforeResp struct {
+		Type       string `json:"type"`
+		WindowMode string `json:"window_mode"`
+	}
+	_ = json.Unmarshal(beforeRec.Body.Bytes(), &beforeResp)
+	if beforeResp.Type != "page" || beforeResp.WindowMode != "" {
+		t.Fatalf("expected before_seq to take priority over around_seq, got %+v", beforeResp)
+	}
+	// Verify P1-3: negative before_seq does not swallow around_seq, and limit=0 / limit=300 clamp to 40 / 200.
+	negBeforeReq := httptest.NewRequest(http.MethodGet, "/api/agy/chat?conversation_id="+convID+"&before_seq=-1&around_seq=80&limit=0", nil)
+	negBeforeRec := httptest.NewRecorder()
+	mux.ServeHTTP(negBeforeRec, negBeforeReq)
+	var negBeforeResp struct {
+		WindowMode string        `json:"window_mode"`
+		AnchorSeq  int           `json:"anchor_seq"`
+		Items      []AgyChatItem `json:"items"`
+	}
+	_ = json.Unmarshal(negBeforeRec.Body.Bytes(), &negBeforeResp)
+	if negBeforeResp.WindowMode != "around_seq" || negBeforeResp.AnchorSeq != 80 || len(negBeforeResp.Items) != 40 {
+		t.Fatalf("P1-3 VIOLATION: before_seq=-1&around_seq=80&limit=0 expected around_seq len=40, got %+v", negBeforeResp)
+	}
+	overLimReq := httptest.NewRequest(http.MethodGet, "/api/agy/chat?conversation_id="+convID+"&around_seq=80&limit=300", nil)
+	overLimRec := httptest.NewRecorder()
+	mux.ServeHTTP(overLimRec, overLimReq)
+	var overLimResp struct {
+		Items []AgyChatItem `json:"items"`
+	}
+	_ = json.Unmarshal(overLimRec.Body.Bytes(), &overLimResp)
+	if len(overLimResp.Items) != 200 {
+		t.Fatalf("P1-3 VIOLATION: around_seq=80&limit=300 expected clamped len=200, got %d", len(overLimResp.Items))
+	}
+}
+
+// 14. Red-team regressions: P0 dir side-channel & paging, P1-1 double-JSON Agy args,
+// P1-2 Chinese punctuation / '#' filenames / Markdown angle-bracket spaces, P2-3 URL-embedded file:///.
+func TestSessionFiles_14_RedTeamFixesRegressions(t *testing.T) {
+	workDir, _ := setupSessionFilesTestEnv(t)
+
+	// P0: Directory side-channel + pagination drift test
+	secretSubdir := filepath.Join(workDir, "secret_subdir")
+	if err := os.MkdirAll(secretSubdir, 0o700); err != nil {
+		t.Fatalf("mkdir secret_subdir: %v", err)
+	}
+	f1 := mustWriteSessionFile(t, filepath.Join(workDir, "f1.go"), "package a")
+	f2 := mustWriteSessionFile(t, filepath.Join(workDir, "f2.go"), "package a")
+	f3 := mustWriteSessionFile(t, filepath.Join(workDir, "f3.go"), "package a")
+	itemsP0 := []AgyChatItem{
+		{Seq: 4, ID: "m4", Role: "tool", Tools: []AgyChatTool{{Name: "read_file", FilePaths: []string{secretSubdir}}}},
+		{Seq: 3, ID: "m3", Role: "tool", Tools: []AgyChatTool{{Name: "read_file", FilePaths: []string{f3}}}},
+		{Seq: 2, ID: "m2", Role: "tool", Tools: []AgyChatTool{{Name: "read_file", FilePaths: []string{f2}}}},
+		{Seq: 1, ID: "m1", Role: "tool", Tools: []AgyChatTool{{Name: "read_file", FilePaths: []string{f1}}}},
+	}
+	mgr := newAgyManager()
+	webRoots := expandPathWithSymlinks([]string{workDir})
+	// Probe directory with offset=1&limit=1 under RelayTransportWeb -> MUST return counts.all=0, total=0!
+	dirProbe := mgr.querySessionFiles(cachedTranscript{items: itemsP0, lastSeq: 4}, sessionFilesQueryParams{
+		ConversationID:  "conv-p0",
+		Cwd:             workDir,
+		IsWebGateway:    true,
+		WebAllowedRoots: webRoots,
+		Query:           "secret_subdir",
+		Offset:          1,
+		Limit:           1,
+	})
+	if dirProbe.Counts.All != 0 || dirProbe.Total != 0 || len(dirProbe.Items) != 0 {
+		t.Fatalf("P0 SIDE-CHANNEL VIOLATION: directory leaked via offset probe: %+v", dirProbe)
+	}
+	// P0 order check: outside-workspace directory under RelayTransportWeb MUST return 403 (NEVER 400 directory oracle!)
+	outsideDir := filepath.Join(t.TempDir(), "outside_dir_oracle")
+	if err := os.MkdirAll(outsideDir, 0o700); err != nil {
+		t.Fatalf("mkdir outsideDir: %v", err)
+	}
+	if acc := checkSessionFileAccess(outsideDir, true, webRoots); acc.Allowed || acc.StatusCode != http.StatusForbidden {
+		t.Fatalf("P0 DIRECTORY ORACLE VIOLATION: outside-workspace dir under RelayTransportWeb must return 403, got %+v", acc)
+	}
+	// P0-1 existence oracle check: outside-workspace NON-EXISTENT file under RelayTransportWeb MUST return 403 (NEVER 404!)
+	outsideMissing := filepath.Join(outsideDir, "does_not_exist.txt")
+	if acc := checkSessionFileAccess(outsideMissing, true, webRoots); acc.Allowed || acc.StatusCode != http.StatusForbidden {
+		t.Fatalf("P0-1 EXISTENCE ORACLE VIOLATION: outside-workspace nonexistent path under RelayTransportWeb must return 403, got %+v", acc)
+	}
+	// Inside-workspace regular nonexistent path under RelayTransportWeb returns 404
+	insideMissing := filepath.Join(workDir, "does_not_exist_inside.txt")
+	if acc := checkSessionFileAccess(insideMissing, true, webRoots); acc.Allowed || acc.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected inside-workspace nonexistent regular path to return 404, got %+v", acc)
+	}
+	// Inside-workspace directory returns 400
+	if acc := checkSessionFileAccess(secretSubdir, true, webRoots); acc.Allowed || acc.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected inside-workspace dir to return 400, got %+v", acc)
+	}
+	// Pagination with leading Dir0 dropped in Step 2 -> page1=[f3, f2] (has_more=true), page2=[f1] (has_more=false), zero duplicates!
+	p1 := mgr.querySessionFiles(cachedTranscript{items: itemsP0, lastSeq: 4}, sessionFilesQueryParams{
+		ConversationID: "conv-p0", Cwd: workDir, Offset: 0, Limit: 2,
+	})
+	p2 := mgr.querySessionFiles(cachedTranscript{items: itemsP0, lastSeq: 4}, sessionFilesQueryParams{
+		ConversationID: "conv-p0", Cwd: workDir, Offset: 2, Limit: 2,
+	})
+	if p1.Total != 3 || !p1.HasMore || len(p1.Items) != 2 || p1.Items[0].Name != "f3.go" || p1.Items[1].Name != "f2.go" {
+		t.Fatalf("P0 PAGING VIOLATION page1: %+v", p1)
+	}
+	if p2.Total != 3 || p2.HasMore || len(p2.Items) != 1 || p2.Items[0].Name != "f1.go" {
+		t.Fatalf("P0 PAGING VIOLATION page2 (duplicate or bad has_more): %+v", p2)
+	}
+
+	// P1-1: Double-JSON-encoded Agy tool args (Path with \uXXXX + call_mcp_tool Arguments + JSON array Paths)
+	cnDoc := mustWriteSessionFile(t, filepath.Join(workDir, "文档.md"), "# cn")
+	mcpOut := mustWriteSessionFile(t, filepath.Join(workDir, "mcp_nested.png"), "png")
+	arrF := mustWriteSessionFile(t, filepath.Join(workDir, "arr_item.go"), "package a")
+	doubleEncodedPath, _ := json.Marshal(cnDoc)
+	innerMCP, _ := json.Marshal(map[string]any{"OutputPath": mcpOut})
+	doubleEncodedMCP, _ := json.Marshal(string(innerMCP))
+	arrJSON, _ := json.Marshal([]string{arrF})
+	doubleEncodedArr, _ := json.Marshal(string(arrJSON))
+
+	t1 := summarizeToolCall(rawAgyToolReq{Name: "write_file", Args: map[string]any{"Path": string(doubleEncodedPath)}})
+	t2 := summarizeToolCall(rawAgyToolReq{Name: "call_mcp_tool", Args: map[string]any{"ServerName": "mg", "ToolName": "exp", "Arguments": string(doubleEncodedMCP)}})
+	t3 := summarizeToolCall(rawAgyToolReq{Name: "read_file", Args: map[string]any{"Paths": string(doubleEncodedArr)}})
+	if len(t1.FilePaths) != 1 || t1.FilePaths[0] != cnDoc {
+		t.Fatalf("P1-1 VIOLATION double-encoded Path: got %+v want %q", t1.FilePaths, cnDoc)
+	}
+	if len(t2.FilePaths) != 1 || t2.FilePaths[0] != mcpOut {
+		t.Fatalf("P1-1 VIOLATION double-encoded call_mcp_tool Arguments: got %+v want %q", t2.FilePaths, mcpOut)
+	}
+	if len(t3.FilePaths) != 1 || t3.FilePaths[0] != arrF {
+		t.Fatalf("P1-1 VIOLATION double-encoded Paths JSON array: got %+v want %q", t3.FilePaths, arrF)
+	}
+
+	// P1-2 & P2-3: Chinese punctuation, '#' in filename, Markdown <...> spaces, and URL-embedded file:///
+	hashFile := mustWriteSessionFile(t, filepath.Join(workDir, "C#", "issue#42.md"), "# issue 42")
+	spaceFile := mustWriteSessionFile(t, filepath.Join(workDir, "My Docs", "space spec.md"), "# space")
+	aFile := mustWriteSessionFile(t, filepath.Join(workDir, "alpha.go"), "package a")
+	bFile := mustWriteSessionFile(t, filepath.Join(workDir, "beta.md"), "# b")
+
+	content := fmt.Sprintf(
+		"修改了 %s，请评审！见 %s、%s（草稿），以及 [设计稿](<%s>) 和 %s#L10-L20；忽略 https://example.com/file:///tmp/evil.txt",
+		aFile, aFile, bFile, filepath.ToSlash(spaceFile), hashFile,
+	)
+	respP12 := mgr.querySessionFiles(cachedTranscript{
+		items:   []AgyChatItem{{Seq: 1, ID: "c1", Role: "assistant", Content: content}},
+		lastSeq: 1,
+	}, sessionFilesQueryParams{
+		ConversationID: "conv-p12",
+		Cwd:            workDir,
+	})
+	gotNames := make(map[string]bool)
+	for _, it := range respP12.Items {
+		gotNames[it.Name] = true
+	}
+	for _, want := range []string{"alpha.go", "beta.md", "space spec.md", "issue#42.md"} {
+		if !gotNames[want] {
+			t.Fatalf("P1-2 VIOLATION: missing %q from extracted items: %+v", want, respP12.Items)
+		}
+	}
+	if gotNames["evil.txt"] {
+		t.Fatalf("P2-3 VIOLATION: URL-embedded file:/// was falsely extracted: %+v", respP12.Items)
+	}
+}

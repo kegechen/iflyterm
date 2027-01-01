@@ -1705,6 +1705,11 @@ func (s *multiCLIParseState) clone() multiCLIParseState {
 						copy(ps, tc.PlanSteps)
 						tc.PlanSteps = ps
 					}
+					if len(tc.FilePaths) > 0 {
+						fp := make([]string, len(tc.FilePaths))
+						copy(fp, tc.FilePaths)
+						tc.FilePaths = fp
+					}
 					toolsCopy[j] = tc
 				}
 				it.Tools = toolsCopy
@@ -2182,6 +2187,7 @@ func applyClaudeJSONLLine(st *multiCLIParseState, line []byte) {
 					ArgsPreview: prev,
 					Status:      "running",
 					PlanSteps:   planSteps,
+					FilePaths:   extractToolFilePaths(b.Name, b.Input, ""),
 				})
 				toolIDs = append(toolIDs, b.ID)
 			}
@@ -2401,6 +2407,7 @@ func applyPiJSONLLine(st *multiCLIParseState, line []byte) {
 						Summary:     sum,
 						ArgsPreview: prev,
 						Status:      "running",
+						FilePaths:   extractToolFilePaths(b.Name, b.Arguments, ""),
 					})
 					callIDs = append(callIDs, b.ID)
 				}
@@ -2677,7 +2684,13 @@ func applyCodexJSONLLine(st *multiCLIParseState, line []byte) {
 			st.items = append(st.items, AgyChatItem{
 				Seq: st.seq, ID: fmt.Sprintf("cx-%d", st.seq), Role: "tool", Status: "running",
 				CreatedAt: rec.Timestamp, Model: st.stats.Model,
-				Tools: []AgyChatTool{{Name: ri.Name, Summary: sum, ArgsPreview: prev, Status: "running"}},
+				Tools: []AgyChatTool{{
+					Name:        ri.Name,
+					Summary:     sum,
+					ArgsPreview: prev,
+					Status:      "running",
+					FilePaths:   extractToolFilePaths(ri.Name, argMap, rawArgs),
+				}},
 			})
 			if ri.CallID != "" {
 				st.toolCardByID[ri.CallID] = toolCardLoc{len(st.items) - 1, 0}
