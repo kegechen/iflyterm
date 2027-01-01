@@ -1326,6 +1326,10 @@ const suggestState = {
 };
 
 // Toast helper
+function clearToasts() {
+  if (toastRoot) toastRoot.innerHTML = '';
+}
+
 function showToast(msg, ms = 2400) {
   const el = document.createElement('div');
   el.className = 'toast-item';
@@ -1798,8 +1802,10 @@ function renderHostHeader() {
   const verDisp = store.host.version
     ? ((/^v/i.test(store.host.version) ? store.host.version : 'v' + store.host.version) + ' · ')
     : '';
-  hostSubEl.textContent = verDisp
-    + activeCount + ' 个活跃对话 · ' + store.conversations.length + ' 条历史';
+  const compactSub = verDisp
+    + activeCount + ' 活跃 · ' + store.conversations.length + ' 历史';
+  hostSubEl.textContent = compactSub;
+  hostSubEl.title = verDisp + activeCount + ' 个活跃对话 · ' + store.conversations.length + ' 条历史';
   const cState = resolveHostConnState();
   connDot.className = 'conn-dot ' + cState;
   const connTextMap = {
@@ -6750,6 +6756,7 @@ function closeModal() {
 }
 
 function openModal({ title, subtitle = '', bodyHtml, footHtml = '', wide = false, cardClass = '', footClass = '', returnFocusEl = null, onMount = null }) {
+  clearToasts();
   const wasHidden = modalRoot.classList.contains('hidden');
   const savedPrev = returnFocusEl || (wasHidden ? document.activeElement : modalPrevFocusEl);
   if (typeof modalRoot._shareClose === 'function' || modalTrapHandler) {

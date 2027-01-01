@@ -929,17 +929,19 @@ export function renderSidebarHtml(store) {
     showCollapseBtn = limit > 8 && totalHiddenCount === 0 && regularHistory.length > 8;
   }
 
+  const hasActiveRoundtable = Boolean(store.activeRoundtable && store.activeRoundtable.roundtable_id);
+
   const renderCard = (item, kind) => {
     const isHistory = kind === 'history';
     const isTermOnly = kind === 'other';
     const cid = item.conversation_id || '';
     const pid = isHistory ? (item.bound_pid || 0) : (item.wt_pid || 0);
-    const isSelected = isTermOnly
+    const isSelected = !hasActiveRoundtable && (isTermOnly
       ? (pid > 0 && pid === activePid && !activeConv)
       : (
         (cid && activeConv && cid === activeConv) ||
         (!isHistory && pid > 0 && pid === activePid && !activeConv)
-      );
+      ));
     const badge = runStateBadge(item.run_state, !isTermOnly, isHistory);
     const stateReason = String(item.state_reason || '').trim();
     const stateSeq = Number(item.state_seq || 0);

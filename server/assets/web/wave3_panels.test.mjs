@@ -360,3 +360,33 @@ test('Wave 3 Hygiene: all 10 monochrome 24x24 SVGs are valid and touched Web fil
     assert.equal(colorEmojiRe.test(content), false, fname + ' must not contain bare color emojis');
   }
 });
+
+test('P1-W2: entering roundtable clears active highlight on regular session cards in sidebar', async () => {
+  const { renderSidebarHtml } = await import('./components.js');
+  const baseStore = {
+    globalSearch: { query: '', hits: [], loading: false },
+    prefs: { dynamicSort: false },
+    stabilizer: { sortTabs: list => list.slice(), sortHistory: list => list.slice() },
+    tabs: [
+      { wt_pid: 101, conversation_id: 'aaaa1111-0000', has_agy: true, run_state: 'idle', title: '普通对话A', last_active_at: 2000 }
+    ],
+    conversations: [],
+    roundtables: [
+      { roundtable_id: 'rt_w2', topic: '架构圆桌', status: 'RUNNING', current_round: 1, max_rounds: 2, mode: 'review', seats: [{ seat_id: 's1' }, { seat_id: 's2' }] }
+    ],
+    active: { conversationId: 'aaaa1111-0000', boundPid: 101 },
+    activeRoundtable: { roundtable_id: 'rt_w2' },
+    roleFilter: '',
+    statusFilter: '',
+    ui: { pendingAttachments: new Map() },
+    hiddenHistory: new Set(),
+    historyVisibleLimit: 8
+  };
+  const rtHtml = renderSidebarHtml(baseStore);
+  assert.match(rtHtml, /class="rt-sidebar-card selected"/, 'roundtable card must be highlighted');
+  assert.ok(!/class="conv-card[^"]*selected/.test(rtHtml), 'regular session card must NOT stay highlighted in roundtable mode');
+
+  const chatHtml = renderSidebarHtml({ ...baseStore, activeRoundtable: null });
+  assert.ok(!/class="rt-sidebar-card selected"/.test(chatHtml), 'roundtable card must not be highlighted after exiting');
+  assert.match(chatHtml, /class="conv-card[^"]*selected/, 'regular session card highlight must restore after exiting roundtable');
+});

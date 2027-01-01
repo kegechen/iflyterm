@@ -2504,15 +2504,24 @@ const webIndexHTML = `<!DOCTYPE html>
   body.mobile-mode .mobile-tabbar { display: flex; }
   body.mobile-mode .toolbar {
     flex-wrap: nowrap;
+    justify-content: flex-start;
     overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
     scrollbar-width: none;
     gap: 5px;
-    padding: 4px 8px;
+    padding: 4px 10px;
   }
   body.mobile-mode .toolbar::-webkit-scrollbar { height: 0; width: 0; }
-  body.mobile-mode .toolbar .meta { display: none; }
-  body.mobile-mode .toolbar button,
-  body.mobile-mode #status { flex-shrink: 0; }
+  body.mobile-mode .toolbar .meta,
+  body.mobile-mode .toolbar .spacer { display: none; }
+  body.mobile-mode .toolbar button {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    white-space: nowrap;
+  }
+  body.mobile-mode #status { flex-shrink: 0; white-space: nowrap; }
   body.embed-mode #btnChatMode,
   body.embed-mode #remoteWebPill,
   body.embed-mode #btnRemoteLogout { display: none !important; }
@@ -2668,7 +2677,8 @@ const webIndexHTML = `<!DOCTYPE html>
   @media (max-width: 767px) {
     .mobile-tabbar select { min-height: 44px; height: 44px; }
     .mobile-tabbar button { min-width: 44px; min-height: 44px; width: 44px; height: 44px; }
-    .toolbar button { min-height: 44px; min-width: 44px; padding: 6px 10px; }
+    .toolbar { flex-wrap: nowrap; justify-content: flex-start; overflow-x: auto; }
+    .toolbar button { min-height: 44px; min-width: 44px; padding: 6px 10px; white-space: nowrap; }
     .toolbar button.remote-logout-btn { min-height: 44px; min-width: 44px; padding: 8px 12px; }
     .remote-dialog-actions button { min-height: 44px; min-width: 44px; padding: 8px 14px; }
     .retry-banner { flex-wrap: wrap; row-gap: 6px; padding: 8px 10px; }
@@ -4827,6 +4837,11 @@ function applyResize(forceSend = false, stickyMs = 1500, debouncePtyMs = 0) {
       // Fit xterm canvas immediately in the current layout frame so shrinking the viewport
       // never briefly clips to the top rows of the previous taller canvas.
       p.fitAddon.fit();
+      // Guard against fractional char-width rounding clipping the rightmost column on narrow viewports.
+      const screenEl = p.el.querySelector('.xterm-screen');
+      if (screenEl && p.el.clientWidth > 0 && screenEl.offsetWidth > p.el.clientWidth && p.term.cols > 20) {
+        p.term.resize(p.term.cols - 1, p.term.rows);
+      }
       if (debouncePtyMs > 0 && !forceSend) {
         if (p.ptyResizeTimer) clearTimeout(p.ptyResizeTimer);
         p.ptyResizeTimer = setTimeout(() => {
