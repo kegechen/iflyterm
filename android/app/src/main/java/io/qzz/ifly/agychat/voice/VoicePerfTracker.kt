@@ -75,6 +75,7 @@ class VoiceTurnPerfTracker(
     private var ttsSynthStartMono: Long = 0L
     private var ttsFirstSynthEndMono: Long = 0L
     private var ttsSynthEndMono: Long = 0L
+    private var ttsFirstFallback: Boolean = false
     private var ttsProviderEdge: Boolean = false
     private var ttsProviderSystem: Boolean = false
     private var ttsSentenceCount: Int = 0
@@ -170,10 +171,20 @@ class VoiceTurnPerfTracker(
         }
     }
 
-    fun markTtsSynthEnd(provider: String, audioBytes: Int) {
+    fun markTtsSynthEnd(
+        provider: String,
+        audioBytes: Int,
+        isFirstSentence: Boolean = true,
+        fallbackToSystem: Boolean = false
+    ) {
         val now = SystemClock.elapsedRealtime()
         synchronized(lock) {
-            if (ttsFirstSynthEndMono == 0L) ttsFirstSynthEndMono = now
+            if (isFirstSentence && ttsFirstSynthEndMono == 0L) {
+                ttsFirstSynthEndMono = now
+            }
+            if (isFirstSentence && (fallbackToSystem || provider == "system")) {
+                ttsFirstFallback = true
+            }
             ttsSynthEndMono = now
             if (provider == "edge") ttsProviderEdge = true
             if (provider == "system") ttsProviderSystem = true
@@ -260,6 +271,7 @@ class VoiceTurnPerfTracker(
         } else 0L
         val ttsFirstSynth = diffMs(ttsSynthStartMono, ttsFirstSynthEndMono)
         val ttsTotalSynth = diffMs(ttsSynthStartMono, ttsSynthEndMono)
+        val playPrepMs = diffMs(ttsFirstSynthEndMono, playStartMono)
         val playDur = diffMs(playStartMono, playEndMono)
         val ttfaFromCommit = diffMs(commitMono, playStartMono)
         val ttfaFromSpeechEnd = diffMs(capEnd, playStartMono)
@@ -314,6 +326,10 @@ class VoiceTurnPerfTracker(
             if (ttsSynthEndMono > 0L) put("tts_synth_end_ms", toWallMs(ttsSynthEndMono))
             put("tts_first_synth_ms", ttsFirstSynth)
             put("tts_total_synth_ms", ttsTotalSynth)
+            if (ttsFirstSynthEndMono > 0L && playStartMono > 0L) {
+                put("play_prep_ms", playPrepMs)
+            }
+            if (ttsFirstFallback) put("tts_first_fallback", true)
             if (ttsProv.isNotBlank()) put("tts_provider", ttsProv)
             put("tts_sentence_count", ttsSentenceCount)
             put("tts_audio_bytes", ttsAudioBytes)

@@ -21,6 +21,7 @@ import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaCodec
+import android.media.MediaDataSource
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadata
@@ -53,6 +54,7 @@ import io.qzz.ifly.agychat.data.VoiceFocusStateEvent
 import io.qzz.ifly.agychat.data.VoiceMainReplyEvent
 import io.qzz.ifly.agychat.data.VoicePendingDispatch
 import io.qzz.ifly.agychat.data.VoicePushEventListener
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -189,7 +191,8 @@ class VoiceSessionService : Service() {
         val voiceId: String,
         val audioDeferred: Deferred<ByteArray?>,
         val activeCall: AtomicReference<Call?>,
-        val perf: VoiceTurnPerfTracker? = null
+        val perf: VoiceTurnPerfTracker? = null,
+        val isFirstSentence: Boolean = false
     )
 
     private data class UtterancePerfSnapshot(
@@ -814,6 +817,10 @@ class VoiceSessionService : Service() {
     private val bargeInLock = Any()
     private val audioLifecycleLock = Any()
     private val ttsPrefetchSemaphore = Semaphore(2)
+    private val mp3EnvelopeDecodeSemaphore = Semaphore(1)
+    private val ttsFailureLockTracker = VoiceWave2Logic.VoiceTtsFailureLockTracker()
+    private var ttsEnqueuedGen: Long = -1L
+    private var ttsEnqueuedCountInGen: Int = 0
     private var ttsChannel = Channel<TtsQueueItem>(Channel.UNLIMITED)
     private val inFlightTtsItems = ConcurrentHashMap.newKeySet<TtsQueueItem>()
     private var activePlayer: MediaPlayer? = null
@@ -4433,7 +4440,12 @@ class VoiceSessionService : Service() {
                         false
                     }
                     if (!playedNeural && item.gen == ttsGeneration.get() && !stopping.get()) {
-                        item.perf?.markTtsSynthEnd("system", 0)
+                        item.perf?.markTtsSynthEnd(
+                            provider = "system",
+                            audioBytes = 0,
+                            isFirstSentence = item.isFirstSentence,
+                            fallbackToSystem = item.isFirstSentence
+                        )
                         item.perf?.markPlayStart("system")
                         playSystemTtsFallbackSuspending(item.text, item.gen)
                         item.perf?.markPlayEnd()
@@ -4482,14 +4494,18 @@ class VoiceSessionService : Service() {
     ): Boolean {
         val tmpFile = File(cacheDir, "voice_tts_${gen}_${ttsSeq.incrementAndGet()}.mp3")
         val done = CompletableDeferred<Boolean>()
+        val cleanedUp = AtomicBoolean(false)
+        val envelopeRef = AtomicReference<FloatArray?>(null)
+        val visualizerRef = AtomicReference<Visualizer?>(null)
         var localPlayer: MediaPlayer? = null
         var published = false
         var samplerJob: Job? = null
-        var fallbackVisualizer: Visualizer? = null
+        var envelopeJob: Job? = null
         return try {
-            val envelope = withContext(Dispatchers.IO) {
+            // Write short MP3 to tmpFile (~1-3ms) to preserve MediaPlayer compatibility across
+            // domestic ROM NuPlayer implementations, WITHOUT blocking playback on waveform decoding.
+            withContext(Dispatchers.IO) {
                 tmpFile.writeBytes(mp3Bytes)
-                extractMp3AmplitudeEnvelope(tmpFile)
             }
             if (gen != ttsGeneration.get() || stopping.get()) {
                 return true
@@ -4530,40 +4546,75 @@ class VoiceSessionService : Service() {
             if (!started) {
                 return true
             }
-            if (envelope != null && envelope.isNotEmpty()) {
-                samplerJob = serviceScope.launch {
-                    try {
-                        while (isActive && !done.isCompleted && gen == ttsGeneration.get() && !stopping.get()) {
-                            val posMs = synchronized(playerLock) {
-                                if (activePlayer === mp) {
-                                    runCatching { if (mp.isPlaying) mp.currentPosition else -1 }.getOrDefault(-1)
-                                } else {
-                                    -1
-                                }
+            // Decode MP3 amplitude envelope asynchronously from in-memory bytes under Semaphore(1)
+            // so playback starts immediately without waiting 150~350ms and never races with tmpFile deletion.
+            envelopeJob = serviceScope.launch(Dispatchers.Default) {
+                mp3EnvelopeDecodeSemaphore.withPermit {
+                    if (!isActive || cleanedUp.get() || done.isCompleted || gen != ttsGeneration.get() || stopping.get()) {
+                        return@withPermit
+                    }
+                    val decoded = extractMp3AmplitudeEnvelope(mp3Bytes) {
+                        !isActive || cleanedUp.get() || done.isCompleted || gen != ttsGeneration.get() || stopping.get()
+                    }
+                    if (cleanedUp.get() || done.isCompleted || gen != ttsGeneration.get() || stopping.get()) {
+                        return@withPermit
+                    }
+                    if (decoded != null && decoded.isNotEmpty()) {
+                        envelopeRef.set(decoded)
+                    } else if (audioSessionId > 0) {
+                        // Protect BargeInGate speaker echo threshold when envelope decoding fails/times out.
+                        val vis = attachVisualizerLevelSampler(audioSessionId)
+                        if (vis != null) {
+                            val prev = visualizerRef.getAndSet(vis)
+                            if (prev != null && prev !== vis) {
+                                releaseVisualizerSafely(prev)
                             }
-                            if (posMs < 0) {
-                                publishLivePlaybackLevel(0f)
-                                if (synchronized(playerLock) { activePlayer !== mp }) break
-                            } else {
-                                val idx = (posMs / PLAYBACK_ENVELOPE_BUCKET_MS).coerceIn(0, envelope.lastIndex)
-                                publishLivePlaybackLevel(envelope[idx])
+                            if (cleanedUp.get() || done.isCompleted || gen != ttsGeneration.get() || stopping.get()) {
+                                releaseVisualizerSafely(visualizerRef.getAndSet(null))
                             }
-                            delay(PLAYBACK_ENVELOPE_BUCKET_MS.toLong())
                         }
-                    } finally {
-                        publishLivePlaybackLevel(0f)
                     }
                 }
-            } else if (audioSessionId > 0) {
-                fallbackVisualizer = attachVisualizerLevelSampler(audioSessionId)
+            }
+            samplerJob = serviceScope.launch {
+                try {
+                    while (isActive && !done.isCompleted && gen == ttsGeneration.get() && !stopping.get()) {
+                        val posMs = synchronized(playerLock) {
+                            if (activePlayer === mp) {
+                                runCatching { if (mp.isPlaying) mp.currentPosition else -1 }.getOrDefault(-1)
+                            } else {
+                                -1
+                            }
+                        }
+                        if (posMs < 0) {
+                            publishLivePlaybackLevel(0f)
+                            if (synchronized(playerLock) { activePlayer !== mp }) break
+                        } else {
+                            val env = envelopeRef.get()
+                            if (env != null && env.isNotEmpty()) {
+                                val idx = (posMs / PLAYBACK_ENVELOPE_BUCKET_MS).coerceIn(0, env.lastIndex)
+                                publishLivePlaybackLevel(env[idx])
+                            } else if (visualizerRef.get() == null) {
+                                // Smooth transition floor while async envelope decode finishes (~150ms)
+                                // so BargeInGate never mistakes active playback for silence.
+                                publishLivePlaybackLevel(0.26f)
+                            }
+                        }
+                        delay(PLAYBACK_ENVELOPE_BUCKET_MS.toLong())
+                    }
+                } finally {
+                    publishLivePlaybackLevel(0f)
+                }
             }
             val result = withTimeoutOrNull(35_000L) { done.await() }
             result ?: false
         } catch (_: Throwable) {
             false
         } finally {
+            cleanedUp.set(true)
+            envelopeJob?.cancel()
             samplerJob?.cancel()
-            releaseVisualizerSafely(fallbackVisualizer)
+            releaseVisualizerSafely(visualizerRef.getAndSet(null))
             publishLivePlaybackLevel(0f)
             val toRelease = synchronized(playerLock) {
                 val lp = localPlayer
@@ -4628,19 +4679,40 @@ class VoiceSessionService : Service() {
     }
 
     /**
-     * Decodes a short TTS MP3 file into 33ms-bucket normalized PCM output amplitudes (0..1)
-     * so the speaking waveform accurately follows real TTS audio energy across all ROMs & audio routes.
+     * Decodes a short TTS MP3 byte array in memory via API 23+ [MediaDataSource] into 33ms-bucket
+     * normalized PCM output amplitudes (0..1) so playback starts without blocking and decoding
+     * never races with `tmpFile.delete()`. Checks [shouldAbort] every iteration to exit immediately
+     * on barge-in or completion.
      */
-    private fun extractMp3AmplitudeEnvelope(file: File): FloatArray? {
+    private fun extractMp3AmplitudeEnvelope(
+        mp3Bytes: ByteArray,
+        shouldAbort: () -> Boolean = { false }
+    ): FloatArray? {
+        if (mp3Bytes.isEmpty() || shouldAbort()) return null
         var extractor: MediaExtractor? = null
         var codec: MediaCodec? = null
         return runCatching {
             val ex = MediaExtractor()
             extractor = ex
-            ex.setDataSource(file.absolutePath)
+            ex.setDataSource(object : MediaDataSource() {
+                override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+                    if (position < 0L || position >= mp3Bytes.size) return -1
+                    if (size <= 0 || offset < 0 || offset >= buffer.size) return 0
+                    val avail = (mp3Bytes.size.toLong() - position).toInt()
+                    val toCopy = minOf(size, avail, buffer.size - offset)
+                    if (toCopy <= 0) return 0
+                    System.arraycopy(mp3Bytes, position.toInt(), buffer, offset, toCopy)
+                    return toCopy
+                }
+
+                override fun getSize(): Long = mp3Bytes.size.toLong()
+
+                override fun close() = Unit
+            })
             var trackIndex = -1
             var format: MediaFormat? = null
             for (i in 0 until ex.trackCount) {
+                if (shouldAbort()) return@runCatching null
                 val fmt = ex.getTrackFormat(i)
                 val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
                 if (mime.startsWith("audio/")) {
@@ -4649,7 +4721,7 @@ class VoiceSessionService : Service() {
                     break
                 }
             }
-            if (trackIndex < 0 || format == null) return@runCatching null
+            if (trackIndex < 0 || format == null || shouldAbort()) return@runCatching null
             ex.selectTrack(trackIndex)
             val mime = format.getString(MediaFormat.KEY_MIME) ?: return@runCatching null
             var sampleRate = runCatching { format.getInteger(MediaFormat.KEY_SAMPLE_RATE) }.getOrDefault(24000).coerceAtLeast(8000)
@@ -4670,7 +4742,7 @@ class VoiceSessionService : Service() {
             var count = 0
             val deadlineMs = System.currentTimeMillis() + 350L
 
-            while (!sawOutputEos && buckets.size < 1500 && System.currentTimeMillis() < deadlineMs) {
+            while (!sawOutputEos && buckets.size < 1500 && System.currentTimeMillis() < deadlineMs && !shouldAbort()) {
                 if (!sawInputEos) {
                     val inIdx = mc.dequeueInputBuffer(5_000L)
                     if (inIdx >= 0) {
@@ -4727,6 +4799,9 @@ class VoiceSessionService : Service() {
                         sawOutputEos = true
                     }
                 }
+            }
+            if (shouldAbort()) {
+                return@runCatching null
             }
             if (!sawOutputEos && buckets.size < 1500) {
                 // Timed out before full decode: return null to fall back cleanly to live Visualizer.
@@ -4880,45 +4955,37 @@ class VoiceSessionService : Service() {
         val traceIdForTts = perf?.traceId.orEmpty()
         synchronized(ttsLock) {
             if (expectedGen != ttsGeneration.get() || stopping.get()) return false
+            if (ttsEnqueuedGen != expectedGen) {
+                ttsEnqueuedGen = expectedGen
+                ttsEnqueuedCountInGen = 0
+                ttsFailureLockTracker.resetForGeneration(expectedGen)
+            }
+            val isFirstSentence = (ttsEnqueuedCountInGen == 0)
+            ttsEnqueuedCountInGen++
             perf?.markTtsSynthStart()
-            val deferred = serviceScope.async(Dispatchers.IO) {
-                ttsPrefetchSemaphore.withPermit {
-                    if (expectedGen != ttsGeneration.get() || stopping.get()) return@withPermit null
-                    if (edgeTimeoutMs > 0L) {
-                        // Fast farewell timeout: fall back to instant system TTS if Edge TTS exceeds 1.5s (P1-3).
-                        val bytes = withTimeoutOrNull(edgeTimeoutMs) {
-                            runCatching {
-                                AgyChatApp.instance.api.synthesizeVoiceTts(
-                                    text = clean,
-                                    voice = voiceId,
-                                    rate = "+5%",
-                                    traceId = traceIdForTts,
-                                    onCallCreated = { c ->
-                                        callRef.set(c)
-                                        if (expectedGen != ttsGeneration.get() || stopping.get()) {
-                                            runCatching { c.cancel() }
-                                        }
-                                    }
-                                )
-                            }.getOrNull()
-                        }
-                        if (bytes == null) {
-                            runCatching { callRef.get()?.cancel() }
-                        } else {
-                            perf?.markTtsSynthEnd("edge", bytes.size)
-                        }
-                        return@withPermit bytes
-                    }
-                    var lastErr: Throwable? = null
-                    for (attempt in 1..2) {
-                        if (expectedGen != ttsGeneration.get() || stopping.get()) return@withPermit null
-                        val t0 = System.currentTimeMillis()
-                        val res = runCatching {
-                            AgyChatApp.instance.api.synthesizeVoiceTts(
+
+            suspend fun synthesizeEdge(): ByteArray? {
+                if (expectedGen != ttsGeneration.get() || stopping.get()) return null
+                val budget = VoiceWave2Logic.resolveTtsBudget(
+                    isFirstSentence = isFirstSentence,
+                    explicitTimeoutMs = edgeTimeoutMs,
+                    lockedToSystem = ttsFailureLockTracker.isLockedToSystem(expectedGen)
+                )
+                if (budget.skipEdge) {
+                    DiagLogStore.log("Voice", "TTS skip Edge (locked to system TTS for gen=$expectedGen)")
+                    return null
+                }
+                if (budget.effectiveTimeoutMs > 0L) {
+                    val t0 = System.currentTimeMillis()
+                    val bytes = withTimeoutOrNull(budget.effectiveTimeoutMs) {
+                        try {
+                            AgyChatApp.instance.api.synthesizeVoiceTtsSuspending(
                                 text = clean,
                                 voice = voiceId,
                                 rate = "+5%",
                                 traceId = traceIdForTts,
+                                isFirstSentence = budget.sendFirstFlag,
+                                callTimeoutMs = budget.effectiveTimeoutMs,
                                 onCallCreated = { c ->
                                     callRef.set(c)
                                     if (expectedGen != ttsGeneration.get() || stopping.get()) {
@@ -4926,25 +4993,86 @@ class VoiceSessionService : Service() {
                                     }
                                 }
                             )
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                            null
                         }
-                        if (res.isSuccess) {
-                            val bytes = res.getOrNull()
-                            if (bytes != null && bytes.isNotEmpty()) {
-                                perf?.markTtsSynthEnd("edge", bytes.size)
-                            }
-                            DiagLogStore.log("Voice", "TTS ok try=$attempt ${bytes?.size ?: 0}B in ${System.currentTimeMillis() - t0}ms")
-                            return@withPermit bytes
-                        }
-                        lastErr = res.exceptionOrNull()
-                        DiagLogStore.log("Voice", "TTS err try=$attempt: ${lastErr?.message?.take(100)}")
-                        if (attempt < 2) delay(300L)
                     }
-                    // Recoverable fallback to system TTS: do not poison turn status with error_stage;
-                    // tts_provider="system"/"mixed" captures the fallback cleanly.
-                    null
+                    if (expectedGen != ttsGeneration.get() || stopping.get()) {
+                        runCatching { callRef.get()?.cancel() }
+                        return null
+                    }
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        ttsFailureLockTracker.recordEdgeSuccess(expectedGen)
+                        perf?.markTtsSynthEnd("edge", bytes.size, isFirstSentence = isFirstSentence)
+                        DiagLogStore.log("Voice", "TTS ok first=$isFirstSentence ${bytes.size}B in ${System.currentTimeMillis() - t0}ms")
+                        return bytes
+                    }
+                    runCatching { callRef.get()?.cancel() }
+                    val userCanceled = (expectedGen != ttsGeneration.get() || stopping.get())
+                    val locked = ttsFailureLockTracker.recordEdgeFailure(expectedGen, isUserCancellation = userCanceled)
+                    DiagLogStore.log("Voice", "TTS timeout/empty first=$isFirstSentence cap=${budget.effectiveTimeoutMs}ms locked=$locked")
+                    return null
+                }
+                var lastErr: Throwable? = null
+                for (attempt in 1..budget.maxAttempts) {
+                    if (expectedGen != ttsGeneration.get() || stopping.get()) return null
+                    if (ttsFailureLockTracker.isLockedToSystem(expectedGen)) return null
+                    val t0 = System.currentTimeMillis()
+                    val bytes = try {
+                        AgyChatApp.instance.api.synthesizeVoiceTtsSuspending(
+                            text = clean,
+                            voice = voiceId,
+                            rate = "+5%",
+                            traceId = traceIdForTts,
+                            isFirstSentence = budget.sendFirstFlag,
+                            callTimeoutMs = 0L,
+                            onCallCreated = { c ->
+                                callRef.set(c)
+                                if (expectedGen != ttsGeneration.get() || stopping.get()) {
+                                    runCatching { c.cancel() }
+                                }
+                            }
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        lastErr = t
+                        DiagLogStore.log("Voice", "TTS err try=$attempt: ${lastErr?.message?.take(100)}")
+                        null
+                    }
+                    if (expectedGen != ttsGeneration.get() || stopping.get()) {
+                        runCatching { callRef.get()?.cancel() }
+                        return null
+                    }
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        ttsFailureLockTracker.recordEdgeSuccess(expectedGen)
+                        perf?.markTtsSynthEnd("edge", bytes.size, isFirstSentence = isFirstSentence)
+                        DiagLogStore.log("Voice", "TTS ok try=$attempt ${bytes.size}B in ${System.currentTimeMillis() - t0}ms")
+                        return bytes
+                    }
+                    if (attempt < budget.maxAttempts) delay(300L)
+                }
+                val userCanceled = (expectedGen != ttsGeneration.get() || stopping.get())
+                ttsFailureLockTracker.recordEdgeFailure(expectedGen, isUserCancellation = userCanceled)
+                // Recoverable fallback to system TTS: do not poison turn status with error_stage;
+                // tts_provider="system"/"mixed" captures the fallback cleanly.
+                return null
+            }
+
+            // First sentence bypasses ttsPrefetchSemaphore so it never queues behind subsequent chunks,
+            // while remaining strictly async on Dispatchers.IO (never UNDISPATCHED inside ttsLock).
+            val deferred = serviceScope.async(Dispatchers.IO) {
+                if (isFirstSentence) {
+                    synthesizeEdge()
+                } else {
+                    ttsPrefetchSemaphore.withPermit {
+                        synthesizeEdge()
+                    }
                 }
             }
-            val item = TtsQueueItem(expectedGen, clean, voiceId, deferred, callRef, perf)
+            val item = TtsQueueItem(expectedGen, clean, voiceId, deferred, callRef, perf, isFirstSentence = isFirstSentence)
             inFlightTtsItems.add(item)
             ttsPendingUtterances.incrementAndGet()
             ttsChannel.trySend(item)

@@ -390,6 +390,8 @@ object ChatSessionStore {
     private const val OPTIMISTIC_RUNNING_GRACE_MS = 22_000L
     private const val MAX_OPTIMISTIC_RECONCILE_RETRIES = 2
     private const val MAX_PENDING_WS_SENDS = 32
+    /** Wait budget (10s) after WS send before falling back to HTTP with the SAME client_msg_id. */
+    const val WS_SEND_HTTP_FALLBACK_TIMEOUT_MS = 10_000L
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val sendExecutor = Executors.newSingleThreadExecutor { r ->
@@ -2194,7 +2196,7 @@ object ChatSessionStore {
             }
             val queued = runCatching { ws.send(wsFrame.toString()) }.getOrDefault(false)
             if (queued) {
-                mainHandler.postDelayed(fallbackRunnable, 6_000L)
+                mainHandler.postDelayed(fallbackRunnable, WS_SEND_HTTP_FALLBACK_TIMEOUT_MS)
                 return
             }
             session.pendingWsSends.remove(clientMsgId)

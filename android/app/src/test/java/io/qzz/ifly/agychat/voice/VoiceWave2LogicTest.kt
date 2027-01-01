@@ -14,22 +14,144 @@ import org.junit.Test
 class VoiceWave2LogicTest {
 
     @Test
-    fun freeThinkingMode_periodDoesNotShortCircuitExtensionWindow() {
-        val utterance = "我想先把语音模块重构一下。"
+    fun freeThinkingMode_completeSentenceCommitsWithoutPenaltyWhileShortOrTailExtends() {
+        val completeUtterance = "我想先把语音模块重构一下。"
         assertFalse(
             "Standard mode treats trailing period as complete",
-            VoiceTurnController.looksIncomplete(utterance, freeThinkingMode = false)
+            VoiceTurnController.looksIncomplete(completeUtterance, freeThinkingMode = false)
+        )
+        assertFalse(
+            "Free-thinking mode must commit complete declarative sentence (>=6 chars, no incomplete tail) without +850ms penalty",
+            VoiceTurnController.looksIncomplete(completeUtterance, freeThinkingMode = true)
+        )
+
+        // Short fragment (<6 effective chars) with period still stays conservative in free-thinking mode
+        val shortFragment = "先看一下。"
+        assertTrue(
+            "Short fragment (<6 chars) with period remains incomplete in free-thinking mode",
+            VoiceTurnController.looksIncomplete(shortFragment, freeThinkingMode = true)
+        )
+        assertFalse(
+            "Short fragment with period commits in standard mode",
+            VoiceTurnController.looksIncomplete(shortFragment, freeThinkingMode = false)
+        )
+
+        // Utterance ending with conjunction/comma (even with whitespace before period) stays incomplete
+        val conjunctionTail = "我想把语音模块改一下，因为。"
+        assertTrue(
+            "Conjunction tail before period remains incomplete in free-thinking mode",
+            VoiceTurnController.looksIncomplete(conjunctionTail, freeThinkingMode = true)
         )
         assertTrue(
-            "Free-thinking mode must NOT short-circuit extension on trailing period",
-            VoiceTurnController.looksIncomplete(utterance, freeThinkingMode = true)
+            "Comma + space + period remains incomplete in free-thinking mode",
+            VoiceTurnController.looksIncomplete("我想把语音模块改一下， 。", freeThinkingMode = true)
         )
-        val stdWait = VoiceTurnController.requiredSilenceBeforeBufferMs(1000L, utterance, freeThinkingMode = false)
-        val freeWait = VoiceTurnController.requiredSilenceBeforeBufferMs(1500L, utterance, freeThinkingMode = true)
-        assertTrue("Free-thinking silence ($freeWait) should exceed standard ($stdWait)", freeWait > stdWait)
+        assertTrue(
+            "5 effective chars with period still stays conservative in free-thinking mode",
+            VoiceTurnController.looksIncomplete("先重构语音。", freeThinkingMode = true)
+        )
+        assertFalse(
+            "Exactly 6 effective chars complete sentence commits in free-thinking mode",
+            VoiceTurnController.looksIncomplete("先重构语音吧。", freeThinkingMode = true)
+        )
+
+        // Optimized latency constants match agreed spec
+        assertEquals(1200L, VoiceWave2Logic.FREE_THINKING_DEFAULT_MS)
+        assertEquals(250L, VoiceTurnController.COMMIT_BUFFER_MS)
+        assertEquals(200L, VoiceTurnController.FAST_COMMAND_BUFFER_MS)
+        assertEquals(850L, VoiceTurnController.INCOMPLETE_EXTENSION_MS)
+
+        // Complete sentence waits base free-thinking silence (1200ms); short fragment adds +850ms
+        val completeWait = VoiceTurnController.requiredSilenceBeforeBufferMs(
+            VoiceWave2Logic.FREE_THINKING_DEFAULT_MS,
+            completeUtterance,
+            freeThinkingMode = true
+        )
+        val shortWait = VoiceTurnController.requiredSilenceBeforeBufferMs(
+            VoiceWave2Logic.FREE_THINKING_DEFAULT_MS,
+            shortFragment,
+            freeThinkingMode = true
+        )
+        assertEquals(1200L, completeWait)
+        assertEquals(1200L + 850L, shortWait)
+
         // Fast commands remain snappy even in free-thinking mode
-        val fastWait = VoiceTurnController.requiredSilenceBeforeBufferMs(1500L, "确认发送", hasPendingDispatch = true, freeThinkingMode = true)
+        val fastWait = VoiceTurnController.requiredSilenceBeforeBufferMs(1200L, "确认发送", hasPendingDispatch = true, freeThinkingMode = true)
         assertEquals(VoiceTurnController.FAST_COMMAND_SILENCE_MS, fastWait)
+    }
+
+    @Test
+    fun ttsBudgetPolicy_prioritizesFirstSentenceAndRespectsSystemLock() {
+        // First sentence: 2.8s single attempt + first_sentence flag
+        val first = VoiceWave2Logic.resolveTtsBudget(isFirstSentence = true)
+        assertFalse(first.skipEdge)
+        assertEquals(2800L, first.effectiveTimeoutMs)
+        assertEquals(1, first.maxAttempts)
+        assertTrue(first.sendFirstFlag)
+
+        // Subsequent sentence: standard 2-attempt Edge without first flag
+        val next = VoiceWave2Logic.resolveTtsBudget(isFirstSentence = false)
+        assertFalse(next.skipEdge)
+        assertEquals(0L, next.effectiveTimeoutMs)
+        assertEquals(2, next.maxAttempts)
+        assertFalse(next.sendFirstFlag)
+
+        // Explicit farewell timeout overrides 2.8s cap while preserving first flag
+        val farewell = VoiceWave2Logic.resolveTtsBudget(isFirstSentence = true, explicitTimeoutMs = 1500L)
+        assertFalse(farewell.skipEdge)
+        assertEquals(1500L, farewell.effectiveTimeoutMs)
+        assertEquals(1, farewell.maxAttempts)
+        assertTrue(farewell.sendFirstFlag)
+
+        // Locked to system TTS skips Edge immediately
+        val locked = VoiceWave2Logic.resolveTtsBudget(isFirstSentence = false, lockedToSystem = true)
+        assertTrue(locked.skipEdge)
+        assertEquals(0, locked.maxAttempts)
+    }
+
+    @Test
+    fun ttsFailureLockTracker_locksAfterTwoConsecutiveRealFailuresAndIgnoresUserCancel() {
+        val tracker = VoiceWave2Logic.VoiceTtsFailureLockTracker()
+        tracker.resetForGeneration(10L)
+        assertFalse(tracker.isLockedToSystem(10L))
+
+        // Deliberate barge-in / user cancellation must NEVER count toward lockout
+        assertFalse(tracker.recordEdgeFailure(10L, isUserCancellation = true))
+        assertFalse(tracker.recordEdgeFailure(10L, isUserCancellation = true))
+        assertEquals(0, tracker.consecutiveFailureCount(10L))
+        assertFalse(tracker.isLockedToSystem(10L))
+
+        // 1st real failure -> not locked yet; success resets consecutive count
+        assertFalse(tracker.recordEdgeFailure(10L, isUserCancellation = false))
+        assertEquals(1, tracker.consecutiveFailureCount(10L))
+        tracker.recordEdgeSuccess(10L)
+        assertEquals(0, tracker.consecutiveFailureCount(10L))
+
+        // 2 consecutive real failures within same gen -> locks remainder of turn to system TTS
+        assertFalse(tracker.recordEdgeFailure(10L, isUserCancellation = false))
+        assertTrue(tracker.recordEdgeFailure(10L, isUserCancellation = false))
+        assertTrue(tracker.isLockedToSystem(10L))
+
+        // New turn generation is completely isolated and starts unlocked
+        assertFalse(tracker.isLockedToSystem(11L))
+        tracker.resetForGeneration(11L)
+        assertFalse(tracker.isLockedToSystem(11L))
+        assertEquals(0, tracker.consecutiveFailureCount(11L))
+
+        // Out-of-order late callback from stale generation (10L) must NEVER regress/clear newer generation (11L)
+        assertFalse(tracker.recordEdgeFailure(11L, isUserCancellation = false))
+        assertTrue(tracker.recordEdgeFailure(11L, isUserCancellation = false))
+        assertTrue(tracker.isLockedToSystem(11L))
+        tracker.recordEdgeSuccess(10L)
+        tracker.resetForGeneration(10L)
+        tracker.recordEdgeFailure(10L, isUserCancellation = false)
+        assertTrue("Stale gen=10 callbacks must not overwrite gen=11 lockout", tracker.isLockedToSystem(11L))
+        assertEquals(2, tracker.consecutiveFailureCount(11L))
+    }
+
+    @Test
+    fun wsSendHttpFallbackTimeout_isRaisedToTenSeconds() {
+        assertEquals(10_000L, io.qzz.ifly.agychat.data.ChatSessionStore.WS_SEND_HTTP_FALLBACK_TIMEOUT_MS)
     }
 
     @Test

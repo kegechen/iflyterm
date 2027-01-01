@@ -177,12 +177,22 @@ class FedUiLogicTest {
             FedHostStatusView(handle = "h2", reachable = "online", transport = "p2p_lan", rttMs = 4L)
         )
         assertEquals("在线 · 局域网直连", l1Lan.label)
+        assertEquals("局域网", l1Lan.transportBadge)
         assertEquals(FedUiHelper.HostStatusTone.L1, l1Lan.tone)
         assertTrue(l1Lan.detail.contains("4ms"))
+
+        val l1Wan = FedUiHelper.describeFedHostStatus(
+            FedHostStatusView(handle = "h2w", reachable = "online", transport = "p2p_wan", rttMs = 18L)
+        )
+        assertEquals("在线 · 点对点直连", l1Wan.label)
+        assertEquals("直连", l1Wan.transportBadge)
+        assertFalse(l1Wan.detail.contains("L1"))
 
         val l3Relay = FedUiHelper.describeFedHostStatus(
             FedHostStatusView(handle = "h3", reachable = "online", transport = "relay")
         )
+        assertEquals("中转", l3Relay.transportBadge)
+        assertFalse(l3Relay.detail.contains("L3"))
         assertEquals(FedUiHelper.HostStatusTone.BLUE, l3Relay.tone)
 
         val circuit = FedUiHelper.describeFedHostStatus(

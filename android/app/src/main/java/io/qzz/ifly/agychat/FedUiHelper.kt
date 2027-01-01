@@ -391,19 +391,19 @@ object FedUiHelper {
                     label = "在线 · 局域网直连",
                     detail = "局域网点对点直连活跃$rttSuffix",
                     tone = HostStatusTone.L1,
-                    transportBadge = "L1 LAN"
+                    transportBadge = "局域网"
                 )
                 "p2p_wan" -> HostStatusDesc(
-                    label = "在线 · P2P 直连",
-                    detail = "L1 跨网 P2P 端到端直连活跃$rttSuffix",
+                    label = "在线 · 点对点直连",
+                    detail = "跨网点对点直连活跃$rttSuffix",
                     tone = HostStatusTone.L1,
-                    transportBadge = "L1 P2P"
+                    transportBadge = "直连"
                 )
                 "relay" -> HostStatusDesc(
                     label = "在线 · 中转加密",
-                    detail = "L3 端到端加密中转通道活跃$rttSuffix",
+                    detail = "端到端加密中转通道活跃$rttSuffix",
                     tone = HostStatusTone.BLUE,
-                    transportBadge = "L3 中转"
+                    transportBadge = "中转"
                 )
                 else -> HostStatusDesc(
                     label = "在线 · 待命",

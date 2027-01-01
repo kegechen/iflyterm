@@ -474,7 +474,7 @@ object MonitorSheetHelper {
                 items = listOf(
                     SlidingSegmentedTabBar.TabItem("会话"),
                     SlidingSegmentedTabBar.TabItem("任务"),
-                    SlidingSegmentedTabBar.TabItem("Context")
+                    SlidingSegmentedTabBar.TabItem("上下文")
                 ),
                 initialIndex = activeTab
             )
@@ -538,7 +538,7 @@ object MonitorSheetHelper {
 
             bar.updateTabTitle(TAB_SESSIONS, if (sessCount > 1) "会话 ($sessCount)" else "会话")
             bar.updateTabTitle(TAB_TASKS, if (runningTasks > 0) "任务 ($runningTasks)" else "任务")
-            bar.updateTabTitle(TAB_CONTEXT, "Context$ctxPct")
+            bar.updateTabTitle(TAB_CONTEXT, "上下文$ctxPct")
         }
 
         lateinit var loadData: (Boolean, String?, Int?) -> Unit
@@ -1298,14 +1298,14 @@ object MonitorSheetHelper {
         )
         val headerText = if (runningCnt > 0) {
             if (historyHint.isNotBlank()) {
-                "后台 Shell / 工作流 Task（${runningCnt} 运行中）"
+                "后台命令与工作流任务（${runningCnt} 运行中）"
             } else {
-                "后台 Shell / 工作流 Task（${runningCnt} 运行中 / 共 ${tasks.size}）"
+                "后台命令与工作流任务（${runningCnt} 运行中 / 共 ${tasks.size}）"
             }
         } else if (historyHint.isNotBlank()) {
-            "后台 Shell / 工作流 Task"
+            "后台命令与工作流任务"
         } else {
-            "后台 Shell / 工作流 Task（最近 ${tasks.size} 条）"
+            "后台命令与工作流任务（最近 ${tasks.size} 条）"
         }
         card.addView(makeSectionTitle(context, headerText).apply {
             if (historyHint.isNotBlank()) {

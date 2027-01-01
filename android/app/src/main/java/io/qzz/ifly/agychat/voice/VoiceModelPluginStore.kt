@@ -1277,9 +1277,9 @@ object VoiceModelPluginStore {
                 artifact = pack.vadArtifact,
                 destFile = vadCacheFile,
                 orderedMirrorUrls = orderedMirrors,
-                stageLabel = "下载 Silero VAD (0.6 MB)",
+                stageLabel = "下载语音检测组件 (0.6 MB)",
                 isCancelled = isCancelled
-            ) { done, total -> onProgress(DownloadProgress("下载 Silero VAD$winnerTag", done, total)) }
+            ) { done, total -> onProgress(DownloadProgress("下载语音检测组件$winnerTag", done, total)) }
             if (isCancelled()) throw CancellationException("下载已取消")
             vadCacheFile.copyTo(File(tmpDir, "silero_vad.onnx"), overwrite = true)
 

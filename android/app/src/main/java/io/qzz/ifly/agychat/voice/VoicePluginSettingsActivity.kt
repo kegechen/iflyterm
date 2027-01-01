@@ -516,7 +516,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         group.addView(insetDivider())
 
         // Row 6: End-to-end voice performance trace toggle (zero overhead when off)
-        val (perfRow, perfVal) = buildSettingRow("性能耗时埋点", "已关闭（零开销）") { showPerfTraceSheet() }
+        val (perfRow, perfVal) = buildSettingRow("性能耗时记录", "已关闭（零开销）") { showPerfTraceSheet() }
         valPerfTrace = perfVal
         group.addView(perfRow)
 
@@ -2108,7 +2108,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
             ThemeHelper.showActionSheet(
                 context = this,
                 title = "静音时开口提醒",
-                subtitle = "关闭麦克风后仍会播报主会话新消息；开启后检测到你尝试说话会提醒「你没开麦克风，请打开麦克风交流」（绝不自动开麦）",
+                subtitle = "闭麦时检测到开口会轻提醒开麦，绝不自动开麦",
                 options = choices.map { (on, pair) ->
                     val selected = enabled == on
                     ThemeHelper.SheetAction(
@@ -2157,7 +2157,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                             VoiceTurnPerfTracker.syncConfigAsync(applicationContext, on)
                             Toast.makeText(
                                 this,
-                                if (on) "已开启语音性能埋点" else "已关闭语音性能埋点（零开销）",
+                                if (on) "已开启性能耗时记录" else "已关闭性能耗时记录（零开销）",
                                 Toast.LENGTH_SHORT
                             ).show()
                         }

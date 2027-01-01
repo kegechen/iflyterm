@@ -2770,14 +2770,77 @@ class AgyApiClient(
 
     /**
      * Synthesizes natural neural speech (MP3 audio bytes) via PC server's POST /api/voice/tts.
+     * Supports optional per-call hard timeout ([callTimeoutMs]) sharing the primary connection pool.
      */
     fun synthesizeVoiceTts(
         text: String,
         voice: String = "zh-CN-XiaoxiaoNeural",
         rate: String = "+5%",
         traceId: String = "",
+        isFirstSentence: Boolean = false,
+        callTimeoutMs: Long = 0L,
         onCallCreated: ((Call) -> Unit)? = null
     ): ByteArray {
+        val call = createVoiceTtsCall(text, voice, rate, traceId, isFirstSentence, callTimeoutMs)
+        onCallCreated?.invoke(call)
+        call.execute().use { resp ->
+            return parseVoiceTtsResponse(resp)
+        }
+    }
+
+    /**
+     * Truly cancellable suspend variant of [synthesizeVoiceTts]: combines OkHttp `callTimeout`
+     * with `suspendCancellableCoroutine` + `call.enqueue` + `invokeOnCancellation { call.cancel() }`
+     * so `withTimeoutOrNull(2800L)` and barge-in cancellation abort underlying socket I/O immediately.
+     */
+    suspend fun synthesizeVoiceTtsSuspending(
+        text: String,
+        voice: String = "zh-CN-XiaoxiaoNeural",
+        rate: String = "+5%",
+        traceId: String = "",
+        isFirstSentence: Boolean = false,
+        callTimeoutMs: Long = 0L,
+        onCallCreated: ((Call) -> Unit)? = null
+    ): ByteArray {
+        val call = createVoiceTtsCall(text, voice, rate, traceId, isFirstSentence, callTimeoutMs)
+        onCallCreated?.invoke(call)
+        return suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation {
+                runCatching { call.cancel() }
+            }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) {
+                        cont.resumeWithException(e)
+                    }
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { resp ->
+                        try {
+                            val bytes = parseVoiceTtsResponse(resp)
+                            if (cont.isActive) {
+                                cont.resume(bytes)
+                            }
+                        } catch (t: Throwable) {
+                            if (cont.isActive) {
+                                cont.resumeWithException(t)
+                            }
+                        }
+                    }
+                }
+            })
+        }
+    }
+
+    private fun createVoiceTtsCall(
+        text: String,
+        voice: String,
+        rate: String,
+        traceId: String,
+        isFirstSentence: Boolean,
+        callTimeoutMs: Long
+    ): Call {
         val tag = hostTagProvider()
         val base = requireBaseUrl()
         val body = JSONObject().apply {
@@ -2785,26 +2848,37 @@ class AgyApiClient(
             put("voice", voice)
             put("rate", rate)
             if (traceId.isNotBlank()) put("trace_id", traceId)
+            if (isFirstSentence) put("first_sentence", true)
         }
         val reqBuilder = newReq("$base/api/voice/tts", tag)
             .header("Accept", "audio/mpeg")
         if (traceId.isNotBlank()) {
             reqBuilder.header("X-Voice-Trace-Id", traceId)
         }
+        if (isFirstSentence) {
+            reqBuilder.header("X-Voice-TTS-First", "1")
+        }
         val req = reqBuilder
             .post(body.toString().toRequestBody(jsonMedia))
             .build()
-        val call = client.newCall(req)
-        onCallCreated?.invoke(call)
-        call.execute().use { resp ->
-            if (!resp.isSuccessful) {
-                val err = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
-                throw IOException("TTS HTTP ${resp.code}: ${err.take(120)}")
-            }
-            val bytes = resp.body?.bytes() ?: throw IOException("空音频响应")
-            if (bytes.isEmpty()) throw IOException("空音频响应")
-            return bytes
+        val effectiveClient = if (callTimeoutMs > 0L) {
+            client.newBuilder()
+                .callTimeout(callTimeoutMs, TimeUnit.MILLISECONDS)
+                .build()
+        } else {
+            client
         }
+        return effectiveClient.newCall(req)
+    }
+
+    private fun parseVoiceTtsResponse(resp: Response): ByteArray {
+        if (!resp.isSuccessful) {
+            val err = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
+            throw IOException("TTS HTTP ${resp.code}: ${err.take(120)}")
+        }
+        val bytes = resp.body?.bytes() ?: throw IOException("空音频响应")
+        if (bytes.isEmpty()) throw IOException("空音频响应")
+        return bytes
     }
 
     fun setVoicePerfConfig(enabled: Boolean, hostTag: HostTag = hostTagProvider()) {

@@ -11,8 +11,14 @@ import java.util.Locale
 object VoiceWave2Logic {
 
     const val FREE_THINKING_MIN_MS = 1200L
-    const val FREE_THINKING_DEFAULT_MS = 1500L
+    const val FREE_THINKING_DEFAULT_MS = 1200L
     const val FREE_THINKING_MAX_MS = 2000L
+
+    /** First-sentence Edge TTS total client budget (2.8s); balances Xiaoxiao voice retention vs tail latency. */
+    const val FIRST_SENTENCE_EDGE_TIMEOUT_MS = 2800L
+
+    /** Consecutive real Edge TTS failures within the same turn generation before locking remainder of turn to system TTS. */
+    const val EDGE_FALLBACK_LOCK_CONSECUTIVE_FAILURES = 2
 
     const val POLISH_MIN_CHARS = 15
     const val POLISH_POST_DICTATION_MIN_CHARS = 10
@@ -83,6 +89,120 @@ object VoiceWave2Logic {
         val text: String,
         val score: Float = 1.5f
     )
+
+    data class TtsBudgetDecision(
+        val skipEdge: Boolean,
+        val effectiveTimeoutMs: Long,
+        val maxAttempts: Int,
+        val sendFirstFlag: Boolean
+    )
+
+    /**
+     * Resolves per-sentence Edge TTS budget and retry policy:
+     * - If the current turn generation is already locked to system TTS (after consecutive real failures), skip Edge immediately.
+     * - Explicit short timeouts (e.g. hangup farewell 1500ms) run single-attempt with that timeout.
+     * - First sentence of a turn runs single-attempt with 2.8s budget + `first_sentence=true` / `X-Voice-TTS-First: 1`.
+     * - Subsequent sentences keep standard 2-attempt Edge synthesis without first-sentence flag.
+     */
+    fun resolveTtsBudget(
+        isFirstSentence: Boolean,
+        explicitTimeoutMs: Long = 0L,
+        lockedToSystem: Boolean = false
+    ): TtsBudgetDecision {
+        if (lockedToSystem) {
+            return TtsBudgetDecision(
+                skipEdge = true,
+                effectiveTimeoutMs = 0L,
+                maxAttempts = 0,
+                sendFirstFlag = isFirstSentence
+            )
+        }
+        if (explicitTimeoutMs > 0L) {
+            return TtsBudgetDecision(
+                skipEdge = false,
+                effectiveTimeoutMs = explicitTimeoutMs,
+                maxAttempts = 1,
+                sendFirstFlag = isFirstSentence
+            )
+        }
+        if (isFirstSentence) {
+            return TtsBudgetDecision(
+                skipEdge = false,
+                effectiveTimeoutMs = FIRST_SENTENCE_EDGE_TIMEOUT_MS,
+                maxAttempts = 1,
+                sendFirstFlag = true
+            )
+        }
+        return TtsBudgetDecision(
+            skipEdge = false,
+            effectiveTimeoutMs = 0L,
+            maxAttempts = 2,
+            sendFirstFlag = false
+        )
+    }
+
+    /**
+     * Per-turn-generation consecutive Edge TTS failure tracker.
+     * Isolates failure counts by `turnGen`, resets on any Edge success, ignores deliberate user
+     * cancellations (barge-in / stopPlaybackOnly), and locks the remainder of the turn to system TTS
+     * once [EDGE_FALLBACK_LOCK_CONSECUTIVE_FAILURES] consecutive real failures occur.
+     */
+    class VoiceTtsFailureLockTracker {
+        private val lock = Any()
+        private var currentGen: Long = -1L
+        private var consecutiveFailures: Int = 0
+        private var lockedToSystem: Boolean = false
+
+        fun isLockedToSystem(gen: Long): Boolean = synchronized(lock) {
+            currentGen == gen && lockedToSystem
+        }
+
+        fun consecutiveFailureCount(gen: Long): Int = synchronized(lock) {
+            if (currentGen == gen) consecutiveFailures else 0
+        }
+
+        fun resetForGeneration(gen: Long) = synchronized(lock) {
+            if (gen < currentGen) return@synchronized
+            if (currentGen != gen) {
+                currentGen = gen
+                consecutiveFailures = 0
+                lockedToSystem = false
+            }
+        }
+
+        fun recordEdgeSuccess(gen: Long) = synchronized(lock) {
+            if (gen < currentGen) return@synchronized
+            if (currentGen != gen) {
+                currentGen = gen
+                consecutiveFailures = 0
+                lockedToSystem = false
+            } else if (!lockedToSystem) {
+                consecutiveFailures = 0
+            }
+        }
+
+        /**
+         * Records an Edge TTS failure/timeout for [gen]. Deliberate cancellations ([isUserCancellation])
+         * and stale generations (`gen < currentGen`) are ignored so barge-in or late in-flight
+         * callbacks never corrupt the active generation's lockout state.
+         * Returns true if [gen] is now locked to system TTS.
+         */
+        fun recordEdgeFailure(gen: Long, isUserCancellation: Boolean): Boolean = synchronized(lock) {
+            if (isUserCancellation || gen < currentGen) {
+                return@synchronized (currentGen == gen && lockedToSystem)
+            }
+            if (currentGen != gen) {
+                currentGen = gen
+                consecutiveFailures = 0
+                lockedToSystem = false
+            }
+            consecutiveFailures += 1
+            if (consecutiveFailures >= EDGE_FALLBACK_LOCK_CONSECUTIVE_FAILURES) {
+                lockedToSystem = true
+            }
+            lockedToSystem
+        }
+    }
 
     fun clampFreeThinkingSilenceMs(ms: Long): Long =
         ms.coerceIn(FREE_THINKING_MIN_MS, FREE_THINKING_MAX_MS)

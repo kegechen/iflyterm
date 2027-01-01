@@ -390,9 +390,9 @@ object AuthPromptSheetHelper {
 
         if (needsUpfrontEchoConfirm) {
             val warnMsg = if (prompt.echoState == "enabled") {
-                "⚠ 检测到终端当前处于回显状态，提交密码可能明文显示在终端中，请务必确认终端正处于密码输入状态。"
+                "⚠\uFE0E 检测到终端当前处于回显状态，提交密码可能明文显示在终端中，请务必确认终端正处于密码输入状态。"
             } else {
-                "⚠ 当前无法确认终端是否已关闭密码回显（如 Windows 终端环境或手动输入），提交前需二次确认。"
+                "⚠\uFE0E 当前无法确认终端是否已关闭密码回显（如 Windows 终端环境或手动输入），提交前需二次确认。"
             }
             root.addView(TextView(activity).apply {
                 text = warnMsg
