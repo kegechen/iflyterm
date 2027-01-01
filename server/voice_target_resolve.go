@@ -34,6 +34,23 @@ func voiceTurnMetaFromContext(ctx context.Context) voiceTurnContextMeta {
 	return m
 }
 
+type voiceClientEnvContextKey struct{}
+
+func withVoiceClientEnv(ctx context.Context, env voiceClientEnv) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, voiceClientEnvContextKey{}, env)
+}
+
+func voiceClientEnvFromContext(ctx context.Context) (voiceClientEnv, bool) {
+	if ctx == nil {
+		return voiceClientEnv{}, false
+	}
+	env, ok := ctx.Value(voiceClientEnvContextKey{}).(voiceClientEnv)
+	return env, ok
+}
+
 func voiceTabDisplayName(tab AgyTabSummary) string {
 	if a := strings.TrimSpace(tab.Alias); a != "" {
 		return "@" + strings.TrimPrefix(a, "@")

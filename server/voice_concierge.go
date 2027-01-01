@@ -1128,6 +1128,7 @@ type voiceSession struct {
 	asyncPushQueue           []voiceMainReplyEvent
 	asyncPushWakeCh          chan struct{}
 	subagentBridge           *voiceSubagentBridge
+	LastClientEnv            voiceClientEnv
 	UpdatedAt                time.Time
 }
 
@@ -2210,6 +2211,9 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 		TTSVoice              string `json:"tts_voice"`
 		TTSVoiceLabel         string `json:"tts_voice_label"`
 		EngineMode            string `json:"engine_mode"`              // "light_http" | "agy_subagent"
+		ClientPlatform        string `json:"client_platform"`          // optional: "android" | "ios" | "web_desktop" | "web_mobile" | "cli"
+		ClientVersion         string `json:"client_version"`           // optional: e.g. "1.2.1-beta"
+		ClientFlavor          string `json:"client_flavor"`            // optional: "standard" | "voiceBeta"
 		InterruptedPrevSpoken string `json:"interrupted_prev_spoken"`  // optional actual spoken prefix when user barged in
 		InterruptedPrevTurnID string `json:"interrupted_prev_turn_id"` // optional turn_id of the interrupted assistant turn
 	}
@@ -2355,6 +2359,9 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 		turnCtx = context.WithValue(turnCtx, voiceTraceIDContextKey{}, traceID)
 	}
 	turnCtx = withVoiceTurnMeta(turnCtx, req.FocusWTPID, req.Text)
+	clientEnv := resolveVoiceClientEnv(r, req.ClientPlatform, req.ClientVersion, req.ClientFlavor)
+	vc.setSessionClientEnv(req.VoiceSessionID, clientEnv)
+	turnCtx = withVoiceClientEnv(turnCtx, clientEnv)
 	if ra, ok := RelayAuthFromContext(r.Context()); ok && (ra.IsWebGateway() || ra.Transport == RelayTransportWeb) {
 		turnCtx = withVoicePublicWebGateway(turnCtx, true)
 	}
@@ -4316,6 +4323,18 @@ func (vc *voiceConciergeManager) executeToolWithTurnState(
 	switch name {
 	case "list_active_sessions":
 		return vc.toolListActiveSessions(), nil, nil, nil, nil, nil
+	case "lookup_iflyterm_help":
+		var args voiceKBQueryArgs
+		if strings.TrimSpace(rawArgs) != "" && strings.TrimSpace(rawArgs) != "{}" {
+			if err := json.Unmarshal([]byte(rawArgs), &args); err != nil {
+				return marshalToolJSON(map[string]any{"matched": false, "error": "invalid lookup_iflyterm_help arguments"}), nil, nil, nil, nil, nil
+			}
+		}
+		env, ok := voiceClientEnvFromContext(ctx)
+		if !ok {
+			env = defaultVoiceClientEnv()
+		}
+		return lookupIFlyTermHelp(args, env), nil, nil, nil, nil, nil
 	case "inspect_session_state":
 		var args voiceInspectSessionStateArgs
 		if strings.TrimSpace(rawArgs) != "" && strings.TrimSpace(rawArgs) != "{}" {
@@ -5989,6 +6008,33 @@ func voiceConciergeToolDefs() []map[string]any {
 		{
 			"type": "function",
 			"function": map[string]any{
+				"name":        "lookup_iflyterm_help",
+				"description": "查询 iFlyTerm 产品功能使用方法、按钮菜单路径、电脑 CLI 命令、平台/版本兼容性与常见故障排查（如发起圆桌讨论、设置角色、跨机接入、语音声纹/防打断、会话文件、Beta 升级、iOS 支持等）。内置毫秒级只读知识库，自动结合当前平台与版本返回精确步骤；遇到产品使用问题务必优先调用本工具直接口语回答，严禁查代码或派单给主会话。",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"query": map[string]any{
+							"type":        "string",
+							"description": "用户关于 iFlyTerm 使用或排查的问题关键词（如「怎么发起远程会议」「设置角色」「跨机接入」「蓝牙没声音」「iOS 怎么用」）",
+						},
+						"category": map[string]any{
+							"type":        "string",
+							"enum":        []string{"getting_started", "pairing_remote", "federation", "sessions_collab", "voice_call", "composer_input", "session_files", "upgrade_doctor", "troubleshooting", "platform_faq"},
+							"description": "可选，限定功能大类提高命中精度",
+						},
+						"target_platform": map[string]any{
+							"type":        "string",
+							"enum":        []string{"auto", "android", "ios", "web_desktop", "web_mobile", "cli"},
+							"description": "可选，默认 auto 按当前通话客户端平台回答；仅当用户明确询问其他平台（如网页端/iOS/命令行）时指定",
+						},
+					},
+					"required": []string{"query"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
 				"name":        "end_voice_call",
 				"description": "用户表达挂断/结束通话（如挂了吧、先聊到这、拜拜）时调用，播完告别语后自动断开。",
 				"parameters": map[string]any{
@@ -6182,6 +6228,7 @@ func buildVoiceSystemPrompt(mode string, focusWTPID uint32, id voiceRuntimeIdent
 	b.WriteString("   - 【零延迟事实纠偏】：仅当用户输入与已注入快照或刚查出的硬事实直接矛盾时（如目标会话指错、其实主会话空闲只是子Agent在跑、或卡在权限/认证弹窗）主动纠偏；严格遵守「1 句事实 + 1 句问询（≤40 字）」模板，严禁长篇说教。\n")
 	b.WriteString("   - 【明确落盘 vs 派单 vs 受控直答/审批】：用户只想先沉淀/追改/撤销思路或需求到输入框不立刻执行时，调用 save_to_input_draft（append/revise/undo/replace），存完直接回「已经帮你存进输入框草稿了，随时可以接着改或让我发」，绝不反问「要发吗」；用户口头回答挂起的 ask_question 多选题时先核对 question_hash 再调 answer_session_question；用户处理低中危 tui_confirm 权限弹窗时调用 approve_session_auth（批准必须按服务端 need_voice_confirm 朗读真实摘要待用户二次确认，绝不私自跳过，密码/高危/跨机/公网一律引导手机操作）；单轮内这四类写/确认动作严格互斥至多执行 1 个；仅当用户确认要改代码执行或本地工具无法完成的远端只读查询时才调用 propose_dispatch_to_agent。\n")
 	b.WriteString("6. 本地只读优先自查 + 派单分级确认规则：\n")
+	b.WriteString("   - 凡用户询问 iFlyTerm 自身功能怎么用、按钮在哪里、命令行用法、版本/平台支持或连接语音排查，务必先静默调用 lookup_iflyterm_help 按返回步骤直接自然口语回答（若有版本/体验版升级提示须顺口提醒），严禁为此查项目源码、启动深度分析或派单给主会话。\n")
 	b.WriteString("   - 查本地 git 历史/分支/改动、读代码或 grep/找文件、查草稿/队列/子Agent/构建/协作小队，一律由你直接调用 read_project_git、read_project_context、inspect_session_state、read_session_conversation 本地只读回答，绝不派单打扰主会话。\n")
 	b.WriteString("   - 仅本地无法直接完成的简单无副作用只读查询（如查远端待审 PR/MR）设 read_only_query=true 免确认直发；若返回 auto_dispatched 简短复述结果，若降级为待确认简短说明原因。\n")
 	b.WriteString("   - 写代码/改文件/提交/推送/部署/删文件/安装依赖或需求不确定时，一律设 read_only_query=false：先说「收到」，再用一句自然口语整理复述核心需求并调用 propose_dispatch_to_agent 落盘，不要机械连环催问；若用户本轮已明确确认发送（如「发/发吧/发送/确认发送/直接发」），调完简短回执即可，绝不再反问确认。\n")
@@ -6208,6 +6255,8 @@ func describeToolStatusCN(toolName string) string {
 	switch toolName {
 	case "list_active_sessions":
 		return "正在查看电脑上的活跃会话"
+	case "lookup_iflyterm_help":
+		return "正在查阅 iFlyTerm 使用帮助"
 	case "inspect_session_state":
 		return "正在核对会话实时状态、草稿与后台任务"
 	case "read_session_conversation":
@@ -7074,6 +7123,35 @@ func (vc *voiceConciergeManager) setSessionEngineMode(sid, engineMode string) {
 	}
 	s.EngineMode = engineMode
 	s.UpdatedAt = vc.now()
+}
+
+func (vc *voiceConciergeManager) setSessionClientEnv(sid string, env voiceClientEnv) {
+	vc.mu.Lock()
+	defer vc.mu.Unlock()
+	vc.pruneIdleSessionsLocked()
+	s, ok := vc.sessions[sid]
+	if !ok {
+		if len(vc.sessions) >= voiceMaxSessions {
+			vc.evictOldestSessionLocked()
+		}
+		s = &voiceSession{ID: sid}
+		vc.sessions[sid] = s
+	}
+	s.LastClientEnv = env
+	s.UpdatedAt = vc.now()
+}
+
+func (vc *voiceConciergeManager) getSessionClientEnv(sid string) (voiceClientEnv, bool) {
+	vc.mu.Lock()
+	defer vc.mu.Unlock()
+	s, ok := vc.sessions[sid]
+	if !ok || s == nil {
+		return voiceClientEnv{}, false
+	}
+	if s.LastClientEnv.ServerVersion == "" && s.LastClientEnv.ClientPlatform == "" {
+		return voiceClientEnv{}, false
+	}
+	return s.LastClientEnv, true
 }
 
 type voiceFocusSnapEntry struct {

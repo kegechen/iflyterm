@@ -1,0 +1,1230 @@
+{
+  "schema_version": 1,
+  "kb_version": "1.2.1",
+  "asr_normalizations": {
+    "绘画": "会话",
+    "回话": "会话",
+    "会化": "会话",
+    "中断": "终端",
+    "中端": "终端",
+    "中专": "中转",
+    "代发": "待发",
+    "带发": "待发",
+    "发单": "派单",
+    "排单": "派单",
+    "长库": "仓库",
+    "厂库": "仓库",
+    "分之": "分支",
+    "拉曲": "拉取",
+    "皮爱": "pi",
+    "水果机": "ios",
+    "远桌": "圆桌",
+    "元桌": "圆桌",
+    "声文": "声纹",
+    "生纹": "声纹",
+    "跨级": "跨机",
+    "跨鸡": "跨机"
+  },
+  "synonyms": {
+    "远程会议": ["圆桌讨论", "多模型圆桌", "开会", "圆桌", "多人讨论"],
+    "跨机": ["跨主机", "联邦", "联邦互信", "连另一台电脑", "多机协同", "远程电脑"],
+    "防误打断": ["打断", "老被打断", "误触发", "车里播报被打断", "打断灵敏度"],
+    "苹果": ["ios", "iphone", "ipad", "苹果手机"],
+    "体检": ["诊断", "自检", "doctor", "导出日志", "健康检查"],
+    "体验版": ["beta", "测试版", "内测版", "语音版", "voicebeta"],
+    "角色": ["预设", "身份", "人设", "角色筛选栏", "写代码硬拦截"],
+    "配对": ["扫码", "绑定电脑", "连接电脑", "添加主机"],
+    "排队": ["引导", "插话", "待发队列", "s1-b"],
+    "声纹": ["本人声音", "录声纹", "声纹保护"],
+    "听写": ["语音转文字", "按住说话", "长按说话", "离线语音"],
+    "需求整理": ["润色", "整理需求", "alt+p", "结构化"],
+    "蓝牙": ["车载", "发闷", "音频路由", "耳机"],
+    "升级": ["更新", "回退", "版本", "通道"],
+    "连不上": ["离线", "打不开", "503", "401", "403"],
+    "文件": ["会话文件", "历史文件", "图片宫格", "定位消息"],
+    "斜杠": ["斜杠命令", "skill", "全角", "补全"],
+    "急停": ["熔断", "lockdown", "高危审批", "m3.5"]
+  },
+  "entries": [
+    {
+      "id": "ios_platform_support",
+      "category": "platform_faq",
+      "title": "iOS 苹果手机支持现状与 Safari 网页替代方案",
+      "aliases": ["iOS怎么用", "苹果手机怎么用", "有没有iOS客户端", "iPhone能用吗", "iPad能用吗", "苹果版下载"],
+      "keywords": ["ios", "iphone", "ipad", "safari", "苹果手机", "原生app", "网页替代"],
+      "min_server_version": "v0.3.2",
+      "min_client_version": "",
+      "requires_flavor": "",
+      "summary_spoken": "目前还没有原生 iOS 客户端，可用 iPhone 或 iPad 的 Safari 浏览器直接访问电脑端网页使用核心功能。",
+      "platforms": {
+        "ios": {
+          "supported": false,
+          "steps_spoken": "当前暂无原生 iOS App。请用 iPhone 或 iPad 的 Safari 浏览器访问电脑端网页（局域网直连、Tailscale 或公网中转网页 /_web/login），即可使用多会话聊天、圆桌讨论、角色设置、会话文件和 HTTPS 语音听写。注意公网网页扫码授权端目前仍需已配对的安卓手机 App，全双工语音通话暂不支持 iOS。"
+        },
+        "android": {
+          "supported": true,
+          "steps_spoken": "目前没有原生 iOS 客户端。如果你手里还有 iPhone 或 iPad，可以用 Safari 打开电脑端网页（局域网、Tailscale 或公网中转网页）；用公网网页时，可以用当前已配对的安卓手机点首页右上角加号选「扫一扫」给 iPad 或 iPhone 的 Safari 扫码授权登录。"
+        },
+        "web_desktop": {
+          "supported": true,
+          "steps_spoken": "目前暂无原生 iOS App，iPhone 或 iPad 可通过 Safari 打开电脑端网页版。桌面网页完整支持聊天、圆桌、角色、跨机与会话文件，但全双工语音通话和端侧声纹仅安卓体验版支持。"
+        },
+        "web_mobile": {
+          "supported": true,
+          "steps_spoken": "手机浏览器（含 iOS Safari）可直接使用移动适配网页，支持多会话聊天、圆桌讨论、角色设置、会话文件，以及 HTTPS 下的输入框语音听写；但不支持全双工语音通话与端侧声纹。"
+        },
+        "cli": {
+          "supported": false,
+          "steps_spoken": "目前无原生 iOS App。电脑端可用 iflyterm url --open 查看网页地址，或开启 --allow-lan 供同局域网 iPhone Safari 访问。"
+        }
+      },
+      "cli_by_os": {},
+      "troubleshoot": [],
+      "anti_hallucination": "当前全仓库没有原生 iOS App，切勿编造 App Store 下载或 TestFlight 链接；公网网页扫码授权仍需已配对的安卓手机。"
+    },
+    {
+      "id": "platform_capability_matrix",
+      "category": "platform_faq",
+      "title": "各端能力差异与正式版、体验版对比",
+      "aliases": ["正式版和体验版有什么区别", "安卓网页区别", "哪些端支持语音通话", "网页端能用什么功能", "standard和voiceBeta区别"],
+      "keywords": ["standard", "voicebeta", "beta", "平台矩阵", "能力对比", "正式版", "体验版", "web端"],
+      "min_server_version": "v1.1.1",
+      "min_client_version": "",
+      "requires_flavor": "",
+      "summary_spoken": "安卓体验版支持全功能含全双工语音通话与离线听写；安卓正式版不含语音通话；桌面和手机网页支持聊天、圆桌、会话文件与 HTTPS 听写，不支持全双工通话与声纹。",
+      "platforms": {
+        "android": {
+          "supported": true,
+          "steps_spoken": "安卓分正式版和体验版（Beta），共用包名可原地升级不丢配置：两者都支持多会话、角色、别名、圆桌、跨机互配、会话文件与扫码授权网页；全双工语音通话、空框长按纯离线语音、端侧声纹和防误打断 3 档仅体验版支持。"
+        },
+        "web_desktop": {
+          "supported": true,
+          "steps_spoken": "桌面网页完整支持多会话、宽屏右侧工作台、角色、圆桌、会话文件和快捷键；本机或局域网直连可配跨机权限，公网中转网页则对跨机策略、升级与守护操作只读；网页不支持全双工语音通话与声纹。"
+        },
+        "web_mobile": {
+          "supported": true,
+          "steps_spoken": "移动网页适配单屏与全宽抽屉，支持多会话、圆桌、角色、会话文件和 HTTPS 下按住说话听写；公网中转网页仅只读查看跨机与高危配置，不支持全双工语音通话与声纹。"
+        },
+        "ios": {
+          "supported": false,
+          "steps_spoken": "iOS 暂无原生 App，通过 Safari 移动网页可使用聊天、圆桌、角色、会话文件与 HTTPS 输入框听写，不支持全双工语音通话和手机扫码授权。"
+        },
+        "cli": {
+          "supported": true,
+          "steps_spoken": "电脑 CLI 支持 Windows、macOS、Linux，覆盖受控终端、配对、跨机联邦、角色、别名、升级回退、系统体检和语音模型配置；多模型圆桌目前仅在手机 App 或网页 UI 发起。"
+        }
+      },
+      "cli_by_os": {},
+      "troubleshoot": [],
+      "anti_hallucination": "Web 端不支持全双工语音通话与端侧声纹；圆桌讨论无单独 CLI 子命令。"
+    },
+    {
+      "id": "install_and_first_start",
+      "category": "getting_started",
+      "title": "电脑端一键安装与首次启动",
+      "aliases": ["怎么安装电脑端", "首次怎么启动", "怎么装iFlyTerm", "脚本安装", "怎么打开本地网页"],
+      "keywords": ["安装", "get.ps1", "install.sh", "iflyterm run", "url --open", "首次启动", "powershell", "bash"],
+      "min_server_version": "v0.3.2",
+      "min_client_version": "",
+      "requires_flavor": "",
+      "summary_spoken": "电脑端提供一行脚本一键安装，自动注册后台守护服务，安装后运行 iflyterm run 开启受控终端或 iflyterm url --open 打开本地网页。",
+      "platforms": {
+        "android": {
+          "supported": true,
+          "steps_spoken": "先在电脑端运行一键安装脚本装好服务端并启动后台守护，再在电脑终端执行 iflyterm pair --relay 生成二维码，手机首页点右上角加号选「扫一扫」即可完成配对。"
+        },
+        "web_desktop": {
+          "supported": true,
+          "steps_spoken": "电脑装好 iFlyTerm 后，在终端执行 iflyterm url --open 会自动带一次性受信任票据在默认浏览器打开本地网页；运行 iflyterm run 即可启动受控对话终端。"
+        },
+        "web_mobile": {
+          "supported": true,
+          "steps_spoken": "先在电脑端完成一键安装并启动守护，再通过局域网地址、Tailscale 或公网中转网页 /_web/login 访问。"
+        },
+        "ios": {
+          "supported": false,
+          "steps_spoken": "先在电脑端完成一键安装，开启局域网访问或 Tailscale 后，用 iPhone Safari 打开电脑端网页即可使用。"
+        },
+        "cli": {
+          "supported": true,
+          "steps_spoken": "按当前操作系统执行一键安装脚本后，用 iflyterm run 启动受控终端，用 iflyterm url --open 打开本地网页，用 iflyterm pair --relay 绑定手机。"
+        }
+      },
+      "cli_by_os": {
+        "windows": "irm https://gh.ifly.qzz.io/iflyterm/main/server/scripts/get.ps1 | iex ; iflyterm url --open",
+        "darwin": "curl -fsSL https://gh.ifly.qzz.io/iflyterm/main/server/scripts/install.sh | bash && iflyterm url --open",
+        "linux": "curl -fsSL https://gh.ifly.qzz.io/iflyterm/main/server/scripts/install.sh | bash && iflyterm url --open",
+        "common": "iflyterm run ; iflyterm url --open"
+      },
+      "troubleshoot": [],
+      "anti_hallucination": "Windows 默认装在用户本地应用目录并创建 iFlyTerm-Web 计划任务；macOS 用 LaunchAgent；Linux 用 systemd 用户服务。"
+    },
+    {
+      "id": "daemon_service_manage",
+      "category": "getting_started",
+      "title": "后台守护服务查看、启动与重启",
+      "aliases": ["怎么重启电脑守护", "怎么看后台服务状态", "web-daemon怎么用", "后台服务挂了怎么办", "怎么启动守护进程"],
+      "keywords": ["web-daemon", "守护", "重启服务", "计划任务", "launchctl", "systemctl", "iflyterm-web"],
+      "min_server_version": "v0.3.2",
+      "min_client_version": "",
+      "requires_flavor": "",
+      "summary_spoken": "后台守护使用 iflyterm web-daemon status、start 或 stop 管理，生产重启推荐走系统服务或计划任务，避免直接强杀终端进程。",
+      "platforms": {
+        "android": {
+          "supported": true,
+          "steps_spoken": "在手机首页点右上角三个点进「系统与关于」里的「当前主机服务端状态」可查看守护是否在线；需要重启电脑后台守护时，在电脑端执行对应系统的守护重启命令即可，不影响已打开的终端页签。"
+        },
+        "web_desktop": {
+          "supported": true,
+          "steps_spoken": "在桌面网页点左上角主机名打开状态面板可查看连接与实时负载；若守护离线，请在电脑端通过 web-daemon 或系统计划任务/服务重启。注意公网中转网页禁止远程重启守护。"
+        },
+        "web_mobile": {
+          "supported": true,
+          "steps_spoken": "手机网页顶部可查看连接状态，若电脑守护停止需回到电脑端重启系统守护服务，公网网页不支持远程重启守护。"
+        },
+        "ios": {
+          "supported": false,
+          "steps_spoken": "iOS 暂无原生 App，守护服务需在电脑端用系统服务命令或 iflyterm web-daemon 管理。"
+        },
+        "cli": {
+          "supported": true,
+          "steps_spoken": "用 iflyterm web-daemon status 查看状态，iflyterm web-daemon start 或 stop 启停；推荐用当前操作系统的计划任务或服务管理器重启以保持常驻。"
+        }
+      },
+      "cli_by_os": {
+        "windows": "iflyterm web-daemon status ; Start-ScheduledTask -TaskName 'iFlyTerm-Web'",
+        "darwin": "iflyterm web-daemon status && launchctl kickstart -k gui/$(id -u)/io.qzz.ifly.term",
+        "linux": "iflyterm web-daemon status && systemctl --user restart iflyterm.service",
+        "common": "iflyterm web-daemon status"
+      },
+      "troubleshoot": [],
+      "anti_hallucination": "没有 iflyterm start、iflyterm stop 或 iflyterm status 命令，守护管理必须使用 iflyterm web-daemon start|stop|status 或对应系统服务命令。"
+    },
+    {
+      "id": "pair_modes_and_relay",
+      "category": "pairing_remote",
+      "title": "手机与电脑扫码配对及三种连接模式",
+      "aliases": ["怎么配对电脑", "怎么扫码绑定", "公网中转怎么配", "局域网直连怎么连", "Tailscale怎么连", "添加主机"],
+      "keywords": ["pair", "relay", "direct", "tailscale", "扫码配对", "公网加密中转", "直连模式", "host_limit_reached", "devices"],
+      "min_server_version": "v0.7.1",
+      "min_client_version": "v0.7.0",
+      "requires_flavor": "",
+      "summary_spoken": "支持公网加密中转（推荐免 VPN）、内置 Tailscale 和局域网直连三种方式，电脑执行 iflyterm pair 生成二维码，手机扫码即可绑定。",
+      "platforms": {
+        "android": {
+          "supported": true,
+          "steps_spoken": "在手机首页点右上角加号选「扫一扫（配对 / 网页登录）」，或点左上角主机名选「扫码添加主机」扫描电脑端生成的二维码；如需手动添加或切连接模式，点左上角主机名选「＋ 手动添加」，在顶部切换「公网加密中转」、「内置 Tailscale」或「直连模式」后点「添加并连接」。"
+        },
+        "web_desktop": {
+          "supported": true,
+          "steps_spoken": "配对手机需在电脑终端执行 iflyterm pair --relay（公网中转）或 iflyterm pair --direct（局域网直连），再用手机 App 扫码；网页左上角主机块可随时查看当前走的是直连还是中转。"
+        },
+        "web_mobile": {
+          "supported": true,
+          "steps_spoken": "手机网页作为被授权访问端，绑定电脑主机请用电脑 CLI 生成二维码并用安卓 App 扫码配对。"
+        },
+        "ios": {
+          "supported": false,
+          "steps_spoken": "目前无原生 iOS App 扫码配对；iPhone Safari 可直接打开局域网或 Tailscale 上的电脑端网页地址，或由已配对的安卓手机帮忙扫码授权公网网页。"
+        },
+        "cli": {
+          "supported": true,
+          "steps_spoken": "推荐在电脑运行 iflyterm pair --relay 生成公网 E2EE 中转二维码（5 分钟有效）；局域网直连用 iflyterm pair --direct（需守护开 --bind 0.0.0.0 --allow-lan）；Tailscale 用 iflyterm pair。"
+        }
+      },
+      "cli_by_os": {
+        "windows": "iflyterm pair --relay ; iflyterm relay status",
+        "darwin": "iflyterm pair --relay && iflyterm relay status",
+        "linux": "iflyterm pair --relay && iflyterm relay status",
+        "common": "iflyterm pair --relay"
+      },
+      "troubleshoot": [
+        {
+          "code": "host_limit_reached",
+          "symptom": "公网中转配对提示主机名额已满",
+          "fix_spoken": "在电脑运行 iflyterm relay hosts 查看旧节点，再运行 iflyterm relay unbind 加旧节点 ID 释放名额，也可以在手机首页右上角加号进「官方中转名额管理」清理。"
+        },
+        {
+          "code": "lan_403",
+          "symptom": "局域网直连报 403 或超时",
+          "fix_spoken": "确认守护启用了 --bind 0.0.0.0 --allow-lan，系统防火墙已放行私网 7681 端口，多网卡时用 iflyterm pair --direct --ip 指定真实局域网地址。"
+        }
+      ],
+      "anti_hallucination": "官方公网中转采用端到端加密且无需 VPN；不要编造不存在的配对端口，默认端口为 7681。"
+    },
+    {
+      "id": "p2p_direct_accel",
+      "category": "pairing_remote",
+      "title": "P2P 直连加速策略切换",
+      "aliases": ["直连加速怎么设", "P2P怎么关", "企业网直连异常怎么办", "仅局域网直连在哪设"],
+      "keywords": ["p2p", "直连加速策略", "自动直连", "仅局域网直连", "关闭直连", "信号图标"],
+      "min_server_version": "v0.9.0",
+      "min_client_version": "v0.9.0",
+      "requires_flavor": "",
+      "summary_spoken": "P2P 直连加速提供自动直连、仅局域网直连和关闭直连三档策略，可在手机端一键切换以适配公司网络或降低延迟。",
+      "platforms": {
+        "android": {
+          "supported": true,
+          "steps_spoken": "在手机首页点顶栏右侧信号图标，或点右上角三个点进「系统与关于」里的「直连加速策略」，按网络环境选择「自动直连（推荐）」、「仅局域网直连」或「关闭直连」即可。"
+        },
+        "web_desktop": {
+          "supported": false,
+          "steps_spoken": "P2P 直连加速策略是手机 App 端网络设置，桌面网页点左上角主机块可查看当前连接类型。"
+        },
+        "web_mobile": {
+          "supported": false,
+          "steps_spoken": "P2P 直连加速策略仅在安卓手机 App 内设置，手机网页遵循当前访问地址。"
+        },
+        "ios": {
+          "supported": false,
+          "steps_spoken": "iOS 暂无原生 App，Safari 网页不涉及 P2P 直连加速档位设置。"
+        },
+        "cli": {
+          "supported": false,
+          "steps_spoken": "直连加速三档策略在安卓手机 App 的「直连加速策略」中切换，电脑端可用 iflyterm relay status 查看中转状态。"
+        }
+      },
+      "cli_by_os": {},
+      "troubleshoot": [],
+      "anti_hallucination": "企业内网若直连穿透异常，在手机「直连加速策略」切为「仅局域网直连」或「关闭直连」即可稳定走加密中转。"
+    },
+    {
+      "id": "remote_web_qr_login",
+      "category": "pairing_remote",
+      "title": "公网远程网页扫码登录与撤销下线",
+      "aliases": ["怎么扫码登网页", "公网网页怎么登", "远程网页怎么下线", "临时网页和信任电脑区别", "核对码怎么用"],
+      "keywords": ["_web/login", "扫码登录", "核对码", "临时网页", "信任的个人电脑", "已授权网页会话", "web-sessions", "下线"],
+      "min_server_version": "v1.2.0-rc.1",
+      "min_client_version": "v1.2.0-rc.1",
+      "requires_flavor": "",
+      "summary_spoken": "打开公网中转网页登录页展示二维码与 2 位核对码，用已配对安卓手机扫码选模式并点一致的核对码即可放行，随时可一键下线。",
+      "platforms": {
+        "android": {
+          "supported": true,
+          "steps_spoken": "在手机首页点右上角加号选「扫一扫（配对 / 网页登录）」扫描电脑网页二维码，选择目标电脑和模式（「临时 / 公用电脑」2 小时有效闲置 30 分钟登出，或「信任的个人电脑」最长 7 天有效闲置 2 小时登出），点选与网页一致的 2 位核对码即放行。事后可在首页右上角三个点进「已授权网页会话」单条下线或「一键全部下线」。"
+        },
+        "web_desktop": {
+          "supported": true,
+          "steps_spoken": "在浏览器打开公网中转网页 /_web/login 会展示二维码和 2 位核对码，用已配对的安卓手机扫码并点选一致的核对码登录；登录后顶栏会显示「临时网页」或「中转网页」徽标，点击可看剩余时长或点「退出登录」。"
+        },
+        "web_mobile": {
+          "supported": true,
+          "steps_spoken": "在手机浏览器打开公网中转网页 /_web/login，用已配对的安卓 App 扫码确认 2 位核对码即可登录，点击顶栏「临时网页」或「中转网页」徽标可退出。"
+        },
+        "ios": {
+          "supported": false,
+          "steps_spoken": "iPhone 或 iPad 的 Safari 可作为被授权端打开 /_web/login 展示二维码，但扫码确认放行仍需已配对的安卓手机 App 完成。"
+        },
+        "cli": {
+          "supported": true,
+          "steps_spoken": "电脑终端可用 iflyterm web-sessions list 查看当前已授权远程网页会话，用 iflyterm web-sessions revoke 加会话 ID 或 --all 立即下线。"
+        }
+      },
+      "cli_by_os": {
+        "common": "iflyterm web-sessions list ; iflyterm web-sessions revoke --all"
+      },
+      "troubleshoot": [
+        {
+          "code": "web_403_readonly",
+          "symptom": "公网远程网页点击跨机策略、升级或重启报 403 受限",
+          "fix_spoken": "为防公网提权，公网中转网页强制只读，禁止改跨机策略、审批、语音配置、升级、改通道和重启守护，请回本机浏览器或已配对安卓手机操作。"
+        }
+      ],
+      "anti_hallucination": "公网中转网页扫码授权端目前仅支持已配对的安卓手机 App；撤销或吊销手机配对会级联立即下线所有远程网页会话。"
+    },
+    {
+      "id": "fed_host_pairing",
+      "category": "federation",
+      "title": "跨主机联邦互信配对（连接两台电脑）",
+      "aliases": ["如何跨机接入", "怎么跨机配对", "怎么连另一台电脑", "两台电脑怎么互配", "跨主机互信怎么做", "联邦配对"],
+      "keywords": ["跨机", "跨主机", "联邦", "互信", "一键互配", "host pair", "host accept", "指纹", "fed-pair"],
+      "min_server_version": "v1.2.0-rc.1",
+      "min_client_version": "v1.2.0-rc.1",
+      "requires_flavor": "",
+      "summary_spoken": "跨机互信支持手机端免抄配对码一键互配两台已连中转的电脑，也支持两台电脑用 host pair 与 host accept 两步命令行配对。",
+      "platforms": {
+        "android": {
+          "supported": true,
+          "steps_spoken": "在手机首页点右上角三个点，进「主机与连接」里的「跨主机协同与互信」，在「已配对主机」页如果你已绑定两台以上公网中转电脑，直接点蓝色「用本机一键互配两台电脑（免抄配对码）」，选主机 A、主机 B 并填短名，点「下一步：核对双指纹」，核对 8 位公钥指纹后点「核对指纹并建立互信」即可；也可以在页面底部复制两步终端命令到两台电脑执行。"
+        },
+        "web_desktop": {
+          "supported": true,
+          "steps_spoken": "在本机或局域网桌面网页点左上角「跨机」胶囊，或点左侧栏右上角三个点进「跨主机协同与互信」，展开「配对新主机（纯本机 CLI 双向互信）」一键复制两步终端命令到两台电脑执行。注意公网中转网页仅支持只读查看，不能修改互信。"
+        },
+        "web_mobile": {
+          "supported": true,
+          "steps_spoken": "本机或局域网手机网页可在左侧栏三个点进「跨主机协同与互信」查看已配对主机并复制配对命令；公网中转网页仅只读查看。"
+        },
+        "ios": {
+          "supported": false,
+          "steps_spoken": "iOS 暂无原生 App，可在局域网 Safari 网页的「跨主机协同与互信」里查看主机与复制命令，但一键互配和跨机管理需在安卓 App 或电脑终端完成。"
+        },
+        "cli": {
+          "supported": true,
+          "steps_spoken": "在目标电脑运行 iflyterm host pair --wait 生成 5 分钟有效配对串，在本机电脑运行 iflyterm host accept --stdin 粘贴 iflyterm://fed-pair?... 即可双向建信；可用 iflyterm host list、status、alias、revoke 管理。"
+        }
+      },
+      "cli_by_os": {
+        "common": "iflyterm host pair --wait ; iflyterm host accept --stdin ; iflyterm host list"
+      },
+      "troubleshoot": [],
+      "anti_hallucination": "没有 iflyterm fed 命令！跨主机配对与管理命令是 iflyterm host pair、host accept --stdin、host list、host revoke 与 host lockdown。"
+    },
+    {
+      "id": "fed_session_expose_tiers",
+      "category": "federation",
+      "title": "跨机接入权限档位设置（零暴露、只读与受控任务）",
+      "aliases": ["怎么开启跨机暴露", "跨机权限怎么设", "只读查询和受控任务区别", "expose命令怎么用", "为什么不能开受控任务"],
+      "keywords": ["expose", "跨机接入设置", "只读查询", "受控任务执行", "read_only", "controlled_task", "零暴露", "24h", "hook"],
+      "min_server_version": "v1.2.0-rc.1",
+      "min_client_version": "v1.2.0-rc.1",
+      "requires_flavor": "",
+      "summary_spoken": "所有会话默认零暴露，必须手动开启「跨机接入设置」并选择只读查询或受控任务档位与有效期，上限 24 小时。",
+      "platforms": {
+        "android": {
+          "supported": true,
+          "steps_spoken": "在手机首页长按目标活跃会话卡片点「跨机接入设置」，或在聊天页点右上角三个点选「跨机接入设置」；选择「只读查询（推荐）」或「受控任务执行」，选有效期（30 分钟到 24 小时）和允许访问的主机，最后点「开启跨机接入」即可。"
+        },
+        "web_desktop": {
+          "supported": true,
+          "steps_spoken": "在本机或局域网桌面网页点活跃会话卡片右下角三个点（或聊天页右上角三个点）选「跨机接入设置」，勾选「允许远端主机接入此会话」，选「只读协作」或「受控任务」、有效期（上限 24 小时）和允许主机，点「开启跨机接入」。公网中转网页禁止修改。"
+        },
+        "web_mobile": {
+          "supported": true,
+          "steps_spoken": "本机或局域网手机网页点会话菜单里的「跨机接入设置」即可选择只读协作或受控任务并开启；公网中转网页仅只读不可修改。"
+        },
+        "ios": {
+          "supported": false,
+          "steps_spoken": "iOS 暂无原生 App，本机局域网 Safari 可配置，公网网页只读。"
+        },
+        "cli": {
+          "supported": true,
+          "steps_spoken": "使用 iflyterm expose set 指定会话和 --tier read_only 或 controlled_task、--ttl 和 --hosts；用 iflyterm expose list 查看，iflyterm expose off 收回。"
+        }
+      },
+      "cli_by_os": {
+        "common": "iflyterm expose set <id> --tier read_only --ttl 2h ; iflyterm expose list ; iflyterm expose off --all"
+      },
+      "troubleshoot": [
+        {
+          "code": "hook_not_installed",
+          "symptom": "开启受控任务或跨机执行报未安装安全 Hook",
+          "fix_spoken": "受控任务仅支持带硬 Hook 的 agy 和 claude，请在目标电脑运行 iflyterm hook install 安装拦截钩子；codex、pi、astudio 无硬 Hook，禁止选受控任务，开只读时需勾选软护栏确认。"
+        }
+      ],
+      "anti_hallucination": "没有 iflyterm fed 命令，会话暴露权限使用 iflyterm expose set|list|off；codex/pi/astudio 不可开 controlled_task。"
+    },
+    {
+      "id": "fed_cross_mention_and_approval",
+      "category": "federation",
+      "title": "跨机 @ 提及发任务、M3.5 高危审批与全局急停",
+      "aliases": ["跨机怎么@另一台电脑", "跨机高危命令怎么审批", "跨机急停在哪", "exposure_closed怎么修", "tier_denied怎么修", "M3.5审批"],
+      "keywords": ["m3.5", "@主机/会话", "高危命令审批", "批准此单次执行", "一键全局急停", "lockdown", "exposure_closed", "tier_denied", "privacy_blocked", "circuit_open", "403"],
+      "min_server_version": "v1.2.0-rc.1",
+      "min_client_version": "v1.2.0-rc.1",
+      "requires_flavor": "",
+      "summary_spoken": "互信并开启暴露后，在输入框键入 @ 选择跨机主机与目标会话即可发任务；高危命令走 M3.5 单次人工审批，紧急情况可一键全局急停。",
+      "platforms": {
+        "android": {
+          "supported": true,
+          "steps_spoken": "在聊天框键入 @ 或点工具栏 @ 图标，在「跨机主机 · 已配对」分组点选 @主机短名，再选对端已暴露会话输入任务发送。触发高危命令审批时，进首页三个点→「跨主机协同与互信」→「查看跨机待审批票据」（或点聊天页顶部受控横幅），核对后点「批准此单次执行」（120 秒一次有效）或「拒绝」；紧急熔断可在跨主机中心点红色「一键全局急停」。"
+        },
+        "web_desktop": {
+          "supported": true,
+          "steps_spoken": "在本机或局域网网页输入框键入 @（或点左下 @），先在「跨机主机（已配对）」点主机别名再选目标暴露会话发送。高危命令审批卡会直接弹在输入框上方，点「批准此单次执行」或「拒绝」；公网中转网页自动隐藏写按钮且禁止审批。"
+        },
+        "web_mobile": {
+          "supported": true,
+          "steps_spoken": "本机或局域网手机网页同样支持在输入框键入 @ 选择跨机主机与会话并在输入框上方审批高危命令；公网中转网页禁止跨机发送与审批。"
+        },
+        "ios": {
+          "supported": false,
+          "steps_spoken": "iOS 暂无原生 App，公网 Safari 仅只读查看，跨机发任务和审批请用安卓 App 或本机桌面浏览器。"
+        },
+        "cli": {
+          "supported": true,
+          "steps_spoken": "用 iflyterm peer list --remote 查对端暴露会话，用 iflyterm peer send @主机/会话 --tier read_only 发跨机消息，iflyterm peer audit --tail 50 查审计，iflyterm host lockdown on|off 开关全局急停。"
+        }
+      },
+      "cli_by_os": {
+        "common": "iflyterm peer send @<主机>/<会话> --tier read_only \"<内容>\" ; iflyterm host lockdown status"
+      },
+      "troubleshoot": [
+        {
+          "code": "exposure_closed",
+          "symptom": "报 403 exposure_closed 跨机被拒",
+          "fix_spoken": "目标会话未开跨机暴露或已过有效期，在目标端重开「跨机接入设置」或运行 iflyterm expose set 即可。"
+        },
+        {
+          "code": "tier_denied",
+          "symptom": "报 403 tier_denied 权限不足",
+          "fix_spoken": "请求档位高于对端暴露档位，例如对只读会话发了受控任务，请改用只读或调高对端档位。"
+        },
+        {
+          "code": "lockdown_active",
+          "symptom": "报 403 或 503 lockdown_active",
+          "fix_spoken": "目标电脑开启了全局急停，请在「跨主机协同与互信」解除急停，或电脑执行 iflyterm host lockdown off。"
+        },
+        {
+          "code": "privacy_blocked",
+          "symptom": "报 403 privacy_blocked 出站拦截",
+          "fix_spoken": "内容命中了不可关闭的出站隐私脱敏拦截，用 iflyterm peer audit --decision DENY 查看原因并移除敏感信息后重发。"
+        }
+      ],
+      "anti_hallucination": "没有 iflyterm fed 命令；跨机消息用 iflyterm peer send @主机/会话，急停用 iflyterm host lockdown on|off。"
+    },
+    {
+      "id": "roundtable_start",
+      "category": "sessions_collab",
+      "title": "发起多模型圆桌讨论（远程会议）",
+      "aliases": ["如何发起远程会议", "怎么开圆桌", "怎么发起多模型圆桌讨论", "多模型会议怎么开", "拉多个模型讨论", "圆桌讨论"],
+      "keywords": ["圆桌", "远程会议", "多模型圆桌讨论", "2~5席", "只读评审", "头脑风暴", "下一轮", "总结共识", "暂停全员", "cross_host_seat_not_ready"],
+      "min_server_version": "v1.2.0-rc.1",
+      "min_client_version": "v1.2.0-rc.1",
+      "requires_flavor": "",
+      "summary_spoken": "圆桌讨论可同时拉当前电脑上 2 到 5 个活跃会话开会，支持只读评审或头脑风暴、最多 3 轮交叉互评并一键总结共识。",
+      "platforms": {
+        "android": {
+          "supported": true,
+          "steps_spoken": "在手机首页点右上角三个点，进「主机与连接」里的「多模型圆桌讨论」，点顶部蓝色「发起新圆桌讨论」；也可以点首页右上角加号选「新建对话」，再切到顶部的「圆桌讨论（2~5 席）」。填写议题、选「只读评审」或「头脑风暴」与 1 到 3 轮、勾选 2 到 5 个活跃会话，点「启动圆桌讨论」即可。会中可点「下一轮」、「总结共识」或红色「暂停全员」，收敛后可采纳或复制共识结论。"
+        },
+        "web_desktop": {
+          "supported": true,
+          "steps_spoken": "在网页左侧栏右上角点加号「新建对话」，切到顶部「圆桌讨论」标签，勾选 2 到 5 个在线会话、填写议题、选只读评审或头脑风暴和轮次，点「开启圆桌讨论」；也可以在任意聊天框里一次 @ 多个本机在线会话，点输入框上方自动弹出的「发起圆桌」按钮。注意公网中转网页限 2 席 1 轮。"
+        },
+        "web_mobile": {
+          "supported": true,
+          "steps_spoken": "在手机网页会话列表页点右上角加号「新建对话」，切到「圆桌讨论」标签，勾选 2 到 5 个在线会话并填好议题，点「开启圆桌讨论」即可。公网中转网页限 2 席 1 轮。"
+        },
+        "ios": {
+          "supported": false,
+          "steps_spoken": "目前还没有原生 iOS 客户端，可用 iPhone 或 iPad 的 Safari 打开电脑端网页，在列表页点加号「新建对话」切到「圆桌讨论」发起。公网网页扫码授权仍需已配对的安卓手机，且公网网页限 2 席 1 轮。"
+        },
+        "cli": {
+          "supported": false,
+          "steps_spoken": "圆桌讨论目前仅支持在手机 App 或网页端发起，暂未提供单独的 CLI 命令行子命令。"
+        }
+      },
+      "cli_by_os": {},
+      "troubleshoot": [
+        {
+          "code": "cross_host_seat_not_ready",
+          "symptom": "勾选跨机会话开圆桌报错",
+          "fix_spoken": "当前圆桌 v1 仅支持勾选同一台电脑上的 2 到 5 个本机活跃会话，暂不支持跨机席位。"
+        }
+      ],
+      "anti_hallucination": "圆桌讨论 v1 仅支持同电脑 2~5 席，无单独 CLI 子命令，公网中转网页限 2 席 1 轮且不支持自动推进或停桌发 Ctrl+C。"
+    },
+    {
+      "id": "role_setup_and_guard",
+      "category": "sessions_collab",
+      "title": "设置会话角色预设与写代码硬拦截",
+      "aliases": ["如何设置角色", "怎么给会话设角色", "怎么切换角色预设", "写代码硬拦截怎么开", "角色怎么清除", "role_limit_exceeded"],
+      "keywords": ["角色", "设置会话角色", "话事人", "架构师", "独立评审官", "研发工程师", "guard_write", "写代码硬拦截", "role set", "role_limit_exceeded"],
+      "min_server_version": "v1.0.0",
+      "min_client_version": "v1.0.0",
+      "requires_flavor": "",
+      "summary_spoken": "支持话事人、架构师、独立评审官、研发工程师和自定义 5 种角色预设，可改徽标颜色、职责约束并开启写代码硬拦截。",
+      "platforms": {
+        "android": {
+          "supported": true,
+          "steps_spoken": "有 3 处入口：在首页长按任意活跃会话卡片点「设置会话角色」；或进聊天页点右上角三个点选「设置会话角色」；已设角色时直接点聊天顶栏第 3 行左侧的彩色角色徽标。弹窗里可选 5 种预设、改徽标名（12 字内）和 12 种颜色、填角色职责和附加约束、开关「写代码硬拦截」，最后点「保存生效」或「清除角色」。"
+        },
+        "web_desktop": {
+          "supported": true,
+          "steps_spoken": "新建对话时可在单 Agent 页底部选初始角色；已有会话可点卡片右下角三个点（或右键）选「设置角色」，或直接点卡片/顶栏的角色徽标，或在聊天页右上角三个点选「设置会话角色」。选预设并可勾选「开启写代码硬拦截（Guard Write）」，按 Ctrl+Enter 或点「保存生效」。"
+        },
+        "web_mobile": {
+          "supported": true,
+          "steps_spoken": "在手机网页点会话卡片右下角三个点选「设置角色」，或在聊天页右上角三个点选「设置会话角色」，选好预设与写代码硬拦截开关后点「保存生效」即可。"
+        },
+        "ios": {
+          "supported": false,
+          "steps_spoken": "iOS 暂无原生 App，可在 Safari 网页中点会话卡片或聊天页右上角三个点进「设置会话角色」。"
+        },
+        "cli": {
+          "supported": true,
+          "steps_spoken": "使用 iflyterm role list 查预设，iflyterm role set 加预设名和 --guard 或 --no-guard 设置，iflyterm role append 追加约束，iflyterm role clear 清除。"
+        }
+      },
+      "cli_by_os": {
+        "common": "iflyterm role list ; iflyterm role set architect --guard ; iflyterm role get"
+      },
+      "troubleshoot": [
+        {
+          "code": "role_limit_exceeded",
+          "symptom": "保存角色时提示字数超限",
+          "fix_spoken": "角色职责提示词上限 1200 字，临时附加约束上限 800 字，精简合并后再点保存。"
+        },
+        {
+          "code": "role_not_set",
+          "symptom": "执行 role append 报 409 role_not_set",
+          "fix_spoken": "追加约束前需先用 iflyterm role set 设定一个基础角色。"
+        }
+      ],
+      "anti_hallucination": "角色提示词硬上限 1200 字、附加约束上限 800 字，徽标上限 12 字。"
+    },
+    {
+      "id": "role_filter_bar_toggle",
+      "category": "sessions_collab",
+      "title": "开启默认隐藏的顶部角色筛选栏",
+      "aliases": ["顶部角色筛选栏怎么打开", "角色筛选栏不见了", "怎么按角色筛选会话", "显示顶部角色筛选栏在哪"],
+      "keywords": ["顶部角色筛选栏", "显示顶部角色筛选栏", "角色筛选", "默认隐藏", "偏好设置", "界面与体验"],
+      "min_server_version": "v1.2.1-beta",
+      "min_client_version": "v1.2.1-beta",
+      "requires_flavor": "",
+      "summary_spoken": "顶部角色筛选栏默认关闭隐藏，需在设置里手动开启「显示顶部角色筛选栏」，且当前主机至少有 1 个已设角色的会话才会出现。",
+      "platforms": {
+        "android": {
+          "supported": true,
+          "steps_spoken": "在手机首页点右上角三个点（或在聊天页点三个点进「全局设置」），在「界面与体验」分组里点击「显示顶部角色筛选栏」将其切换为已开启；确认至少有 1 个会话已设置角色，首页顶部就会显示角色筛选栏。"
+        },
+        "web_desktop": {
+          "supported": true,
+          "steps_spoken": "在桌面网页左侧栏右上角点三个点进「偏好设置（主题 / 排序 / 快捷键）」（或聊天页三个点进「外观与偏好设置」），在「本机浏览器偏好」第 2 项勾选「显示顶部角色筛选栏」再点「完成」即可。"
+        },
+        "web_mobile": {
+          "supported": true,
+          "steps_spoken": "在手机网页会话列表右上角点三个点进「偏好设置」，勾选「显示顶部角色筛选栏」后点「完成」，有已设角色的会话时就会展示。"
+        },
+        "ios": {
+          "supported": false,
+          "steps_spoken": "在 iOS Safari 网页的左侧栏三个点进「偏好设置」，勾选「显示顶部角色筛选栏」即可。"
+        },
+        "cli": {
+          "supported": false,
+          "steps_spoken": "顶部角色筛选栏是手机 App 与浏览器的本地界面偏好开关，需在界面设置里手动打开。"
+        }
+      },
+      "cli_by_os": {},
+      "troubleshoot": [],
+      "anti_hallucination": "顶部角色筛选栏默认关闭隐藏，且需至少有 1 个会话已设置角色才会展示，不要误导用户说打开就默认可见。"
+    },
+    {
+      "id": "alias_and_mention_five_states",
+      "category": "sessions_collab",
+      "title": "会话全局唯一别名与 @ 提及五态空闲优先",
+      "aliases": ["怎么给会话起别名", "怎么改会话名字", "@提及怎么排序", "别名冲突怎么办", "怎么重命名会话"],
+      "keywords": ["别名", "alias", "名称与别名", "/rename", "@提及", "五态", "空闲优先", "迁移到当前会话", "--force"],
+      "min_server_version": "v1.0.1",
+      "min_client_version": "v1.2.1-beta",
+      "requires_flavor": "",
+      "summary_spoken": "每个会话可设置 1 到 16 字全局唯一 @别名，输入 @ 提及会话时按空闲优先排序并显示实时五态胶囊。",
+      "platforms": {
+        "android": {
+          "supported": true,
+          "steps_spoken": "在手机首页长按会话卡片点「名称与别名」，或聊天页点右上角三个点选「名称与别名」（也可直接点顶栏别名胶囊或发 /rename），支持设置 1 到 16 字全局唯一别名和 AI 总结标题。聊天框输入 @ 或点工具栏 @ 图标时，会按空闲优先展示「空闲、等待中、运行中、待处理、异常」五态胶囊。"
+        },
+        "web_desktop": {
+          "supported": true,
+          "steps_spoken": "在网页点对话顶栏标题或别名胶囊，或点卡片菜单里的「名称与别名」，或直接发 /rename 即可修改别名。在输入框键入 @（或点左下 @）会弹出「活跃会话」（空闲优先带五态胶囊）与「电脑路径」两栏补全。"
+        },
+        "web_mobile": {
+          "supported": true,
+          "steps_spoken": "手机网页点顶栏标题、会话菜单「名称与别名」或发 /rename 设置别名；输入框键入 @ 按空闲优先展示活跃会话五态。"
+        },
+        "ios": {
+          "supported": false,
+          "steps_spoken": "在 iOS Safari 网页中点顶栏标题或会话菜单「名称与别名」即可设置别名，输入框键入 @ 同样按空闲优先展示五态。"
+        },
+        "cli": {
+          "supported": true,
+          "steps_spoken": "用 iflyterm alias set <别名> 设置别名（重名可加 --force 迁移），iflyterm alias list 查看全部别名，iflyterm alias clear 清除。"
+        }
+      },
+      "cli_by_os": {
+        "common": "iflyterm alias set <别名> ; iflyterm alias list"
+      },
+      "troubleshoot": [
+        {
+          "code": "alias_conflict_409",
+          "symptom": "设置别名提示 409 冲突或格式非法",
+          "fix_spoken": "别名全局唯一，冲突时弹窗点「迁移到当前会话」或命令行加 --force；注意不能以减号开头、不能纯数字或 4 位十六进制短码。"
+        }
+      ],
+      "anti_hallucination": "别名长度限制 1~16 字且全局唯一，不可纯数字或 4 位十六进制短码。"
+    },
+    {
+      "id": "queue_and_peer_collab",
+      "category": "sessions_collab",
+      "title": "待发送队列与本机多会话 peer 协同",
+      "aliases": ["待发送队列怎么看", "排队消息怎么编辑或清空", "本机多个会话怎么互相发消息", "peer命令怎么用"],
+      "keywords": ["待发送队列", "排队消息", "离线可续发", "peer list", "peer send", "peer status", "peer req"],
+      "min_server_version": "v1.0.0",
+      "min_client_version": "v1.0.0",
+      "requires_flavor": "",
+      "summary_spoken": "AI 忙碌时发出的消息进入电脑托管的待发送队列，离线也能续发；本机多会话可通过 peer 命令互查状态和协同传话。",
+      "platforms": {
+        "android": {
+          "supported": true,
+          "steps_spoken": "当 AI 忙碌时你发送的排队消息会显示在聊天输入框上方的「待发送队列（电脑托管 · 离线可续发）」条中，点击可展开查看排队内容或一键清空。"
+        },
+        "web_desktop": {
+          "supported": true,
+          "steps_spoken": "在桌面网页输入框上方点击展开「待发送队列」抽屉，单条支持点「引导」（立即插话，快捷键 Alt+M）、「编辑」或「删除」，顶部可一键「清空」或折叠。"
+        },
+        "web_mobile": {
+          "supported": true,
+          "steps_spoken": "手机网页输入框上方同样展示「待发送队列」抽屉，展开后可引导、编辑、删除单条或清空队列。"
+        },
+        "ios": {
+          "supported": false,
+          "steps_spoken": "在 iOS Safari 网页输入框上方展开「待发送队列」即可查看、编辑、引导或清空。"
+        },
+        "cli": {
+          "supported": true,
+          "steps_spoken": "本机多会话协同使用 iflyterm peer list --same-repo 查并发会话，iflyterm peer send 发消息，iflyterm peer status 与 peer req status 查状态。"
+        }
+      },
+      "cli_by_os": {
+        "common": "iflyterm peer list --same-repo ; iflyterm peer status <目标>"
+      },
+      "troubleshoot": [],
+      "anti_hallucination": "待发送队列由电脑端托管，手机切后台或断网后电脑仍会自动续发。"
+    },
+    {
+      "id": "voice_call_setup_and_start",
+      "category": "voice_call",
+      "title": "开启全双工语音通话与下载离线语音模型",
+      "aliases": ["怎么打语音电话", "语音通话怎么开", "离线语音模型怎么下载", "为什么看不到电话图标", "语音插件怎么设置"],
+      "keywords": ["语音通话", "电话图标", "语音插件设置", "sherpa-onnx", "离线模型", "128mb", "60mb", "车载大按钮", "镜像源"],
+      "min_server_version": "v1.1.0",
+      "min_client_version": "v1.1.1",
+      "requires_flavor": "voiceBeta",
+      "summary_spoken": "全双工语音通话是安卓体验版专属功能，先在语音插件设置下载离线识别模型，进入会话空输入框时点右下角电话图标即可开聊。",
+      "platforms": {
+        "android": {
+          "supported": true,
+          "steps_spoken": "先在手机首页点右上角三个点，进「语音插件 (Beta)」里的「语音插件设置 (Beta)」，下载「中英双语带标点流式（推荐）」（约 128 MB）或「轻量中文流式」（约 60 MB），支持多镜像源测速和断点续传。下载完成后进入已绑定活跃终端的会话，保持输入框为空，点右下角电话图标即可启动通话；切出聊天页可点顶部悬浮通话条回全屏页，右上角可开「车载大按钮模式」。"
+        },
+        "web_desktop": {
+          "supported": false,
+          "steps_spoken": "桌面网页不支持全双工语音通话，仅在 HTTPS 或 localhost 下支持输入框麦克风听写和 AI 需求整理；全双工语音通话请使用安卓体验版（iFlyTerm Beta）。"
+        },
+        "web_mobile": {
+          "supported": false,
+          "steps_spoken": "手机网页不支持全双工语音通话，仅支持 HTTPS 下的输入框听写；全双工语音通话请使用安卓体验版。"
+        },
+        "ios": {
+          "supported": false,
+          "steps_spoken": "iOS 暂无原生 App，Safari 网页不支持全双工语音通话，仅支持 HTTPS 下的输入框语音听写。"
+        },
+        "cli": {
+          "supported": true,
+          "steps_spoken": "电脑端用 iflyterm voice status 检查语音模型源是否就绪，或用 iflyterm voice setup 配置独立快速 LLM；发起通话需在安卓体验版 App 操作。"
+        }
+      },
+      "cli_by_os": {
+        "common": "iflyterm voice status ; iflyterm voice setup"
+      },
+      "troubleshoot": [],
+      "anti_hallucination": "全双工语音通话仅安卓 voiceBeta（iFlyTerm Beta）支持，Web 端和安卓正式版均不支持。"
+    },
+    {
+      "id": "voice_bargein_and_voiceprint",
+      "category": "voice_call",
+      "title": "播报防误打断 3 档与端侧本人声纹保护",
+      "aliases": ["怎么防误打断", "开车播报老被打断怎么办", "端侧声纹怎么录", "怎么只让本人打断", "打断灵敏度在哪调"],
+      "keywords": ["防误打断", "防误触", "均衡", "灵敏", "声纹", "本人声纹保护", "28mb", "cam++", "试测匹配", "重新录入"],
+      "min_server_version": "v1.1.0",
+      "min_client_version": "v1.2.0-rc.5",
+      "requires_flavor": "voiceBeta",
+      "summary_spoken": "可在语音插件设置中调节防误触、均衡、灵敏三档打断灵敏度，并可下载 28 MB 端侧声纹模型录入本人声音，100% 本地校验不上传。",
+      "platforms": {
+        "android": {
+          "supported": true,
+          "steps_spoken": "进首页右上角三个点→「语音插件设置 (Beta)」→「播报防打断与声纹」：打开「允许语音打断播报」后可选三档灵敏度，车载或嘈杂环境选「防误触」，日常办公选「均衡」，安静室内选「灵敏」。要开启声纹保护，点「本人声纹保护」先下载 28 MB 声纹模型，挂断通话后点「开始录入声纹」按住朗读 3 到 5 句，再打开「仅本人声音可打断播报」即可，随时可「试测匹配」或「重新录入」。"
+        },
+        "web_desktop": {
+          "supported": false,
+          "steps_spoken": "网页端不支持全双工通话、打断灵敏度与端侧声纹保护，这些能力仅安卓体验版（iFlyTerm Beta）提供。"
+        },
+        "web_mobile": {
+          "supported": false,
+          "steps_spoken": "手机网页不支持全双工通话与端侧声纹，请使用安卓体验版 App。"
+        },
+        "ios": {
+          "supported": false,
+          "steps_spoken": "iOS 暂无原生 App，不支持端侧声纹与防误打断功能。"
+        },
+        "cli": {
+          "supported": false,
+          "steps_spoken": "端侧声纹和防误打断三档完全运行在安卓体验版手机本地，无需电脑端命令行配置。"
+        }
+      },
+      "cli_by_os": {},
+      "troubleshoot": [],
+      "anti_hallucination": "声纹模型仅在安卓 voiceBeta 本地运行（约 28 MB），绝不上传云端，Web 端无此能力。"
+    },
+    {
+      "id": "voice_bluetooth_route_and_eou",
+      "category": "voice_call",
+      "title": "蓝牙车载音频路由与自由思考长停顿断句",
+      "aliases": ["蓝牙没声音或发闷怎么调", "车载蓝牙怎么选手机麦", "说话停顿总被抢断怎么办", "长停顿和快响应怎么切"],
+      "keywords": ["蓝牙高音质听播", "手机麦", "音频胶囊", "扬声器免提", "自由思考", "长停顿", "快响应", "断句", "eou", "hfp"],
+      "min_server_version": "v1.1.0",
+      "min_client_version": "v1.2.0-rc.5",
+      "requires_flavor": "voiceBeta",
+      "summary_spoken": "通话中点顶部音频胶囊可切「蓝牙高音质听播 · 手机麦」避免蓝牙发闷；长按顶部拾音胶囊可在长停顿与快响应断句间实时切换。",
+      "platforms": {
+        "android": {
+          "supported": true,
+          "steps_spoken": "调蓝牙音频时，在通话中点击顶部音频胶囊（如「蓝牙」或「扬声器」），或长按底栏麦克风/扬声器按钮，在「通话音频输入 / 输出」里选「蓝牙高音质听播 · 手机麦（推荐）」即可避免蓝牙窄带发闷，也可切扬声器免提或听筒。要切换断句等待时长，在全屏通话页顶部直接长按「拾音中 · 长停顿」或「拾音中」胶囊，就能在长停顿（1.2 到 2 秒防早断）和快响应之间切换。"
+        },
+        "web_desktop": {
+          "supported": false,
+          "steps_spoken": "蓝牙通话路由和自由思考长停顿断句仅安卓体验版全双工通话支持，桌面网页走浏览器默认麦克风和扬声器。"
+        },
+        "web_mobile": {
+          "supported": false,
+          "steps_spoken": "手机网页不支持全双工蓝牙音频路由切换，请使用安卓体验版 App。"
+        },
+        "ios": {
+          "supported": false,
+          "steps_spoken": "iOS 暂无原生 App，不支持该语音通话路由功能。"
+        },
+        "cli": {
+          "supported": false,
+          "steps_spoken": "蓝牙路由和断句切换属于安卓体验版端侧通话控制，直接在通话界面操作。"
+        }
+      },
+      "cli_by_os": {},
+      "troubleshoot": [],
+      "anti_hallucination": "推荐使用「蓝牙高音质听播 · 手机麦」规避车载蓝牙 HFP 窄带发闷和回声。"
+    },
+    {
+      "id": "voice_cli_setup_and_perf",
+      "category": "voice_call",
+      "title": "电脑端语音模型路由配置、记忆迁移与耗时埋点",
+      "aliases": ["怎么配置语音助手模型", "语音延迟高怎么排查耗时", "voice perf怎么用", "语音记忆怎么备份迁移", "怎么导入pi或claude模型"],
+      "keywords": ["voice setup", "voice import", "voice status", "voice perf", "voice memory", "性能耗时记录", "全链路耗时", "trace_id"],
+      "min_server_version": "v1.1.0",
+      "min_client_version": "v1.1.1",
+      "requires_flavor": "",
+      "summary_spoken": "电脑端可用 iflyterm voice setup 或 voice import 配置轻量语音模型，用 voice perf 分析全链路延迟，用 voice memory 导出迁移语音记忆。",
+      "platforms": {
+        "android": {
+          "supported": true,
+          "steps_spoken": "在手机端打开「语音插件设置 (Beta)」→「语音与交互」→「性能耗时记录」，可开启全链路耗时记录（不含对话原文和音频，每轮自动同步至电脑端）；之后在电脑终端运行 iflyterm voice perf report 即可查看各阶段耗时瓶颈。"
+        },
+        "web_desktop": {
+          "supported": true,
+          "steps_spoken": "电脑端语音模型和性能埋点主要在终端用 iflyterm voice setup、status、perf report 管理；配置好后桌面网页的 AI 需求整理也会自动复用该模型。"
+        },
+        "web_mobile": {
+          "supported": true,
+          "steps_spoken": "语音模型和耗时分析需在电脑终端执行 iflyterm voice 系列命令查看。"
+        },
+        "ios": {
+          "supported": false,
+          "steps_spoken": "语音模型与耗时分析均在电脑终端执行 iflyterm voice 系列命令。"
+        },
+        "cli": {
+          "supported": true,
+          "steps_spoken": "运行 iflyterm voice sources 扫描本机可用源，iflyterm voice import 一键导入，或 iflyterm voice setup 交互配置（隐藏输入密钥，禁止命令行明文传参）；用 iflyterm voice perf on 和 report 查耗时，iflyterm voice memory export 和 import 迁移长期记忆。"
+        }
+      },
+      "cli_by_os": {
+        "common": "iflyterm voice status ; iflyterm voice setup ; iflyterm voice perf report --since 24h"
+      },
+      "troubleshoot": [],
+      "anti_hallucination": "禁止通过命令行明文参数传递 API 密钥，必须通过交互式 iflyterm voice setup、环境变量或受保护配置文件配置。"
+    },
+    {
+      "id": "composer_offline_longpress_stt",
+      "category": "composer_input",
+      "title": "聊天输入框空框长按纯离线语音听写",
+      "aliases": ["怎么长按说话转文字", "空框长按语音怎么用", "输入框离线听写怎么开", "怎么上滑取消语音输入"],
+      "keywords": ["空框长按", "220ms", "纯离线", "语音听写", "上滑取消", "48dp", "追加语音", "麦克风"],
+      "min_server_version": "v1.2.1-beta",
+      "min_client_version": "v1.2.1-beta",
+      "requires_flavor": "voiceBeta",
+      "summary_spoken": "安卓体验版装好离线模型后，输入框为空时任意处长按 220 毫秒即可纯离线听写，上滑取消；有字时长按归还粘贴，可点右侧小麦克风追加语音。",
+      "platforms": {
+        "android": {
+          "supported": true,
+          "steps_spoken": "装好离线语音模型后，聊天输入框为空时，在输入框任意位置长按超过 220 毫秒即可直接开始纯离线识别（不走云端），松手自动落字，手指上滑超过 48dp 取消；如果框里已有文字，长按会自动归还系统粘贴功能，想继续语音追加点右侧紧凑麦克风图标按住说话就行。"
+        },
+        "web_desktop": {
+          "supported": true,
+          "steps_spoken": "桌面网页在 HTTPS 或 localhost 下输入框工具栏显示麦克风按钮，支持浏览器实时听写或服务端云端转写（单次上限 60 秒 5 MiB），不是纯离线 Sherpa 识别。"
+        },
+        "web_mobile": {
+          "supported": true,
+          "steps_spoken": "手机网页在 HTTPS 下支持轻点或长按超过 220 毫秒听写、上滑取消；注意局域网明文 HTTP 浏览器会禁用麦克风。"
+        },
+        "ios": {
+          "supported": false,
+          "steps_spoken": "iOS Safari 在 HTTPS 网页下支持麦克风听写，但不支持安卓体验版的纯离线 Sherpa 长按识别。"
+        },
+        "cli": {
+          "supported": false,
+          "steps_spoken": "输入框语音听写属于手机 App 与网页前端交互能力，CLI 终端不提供。"
+        }
+      },
+      "cli_by_os": {},
+      "troubleshoot": [],
+      "anti_hallucination": "空框长按纯离线识别仅安卓 voiceBeta 且已下载离线模型时生效，不会悄悄降级云端。"
+    },
+    {
+      "id": "composer_ai_polish_and_undo",
+      "category": "composer_input",
+      "title": "聊天输入框 AI 需求整理与单步撤销",
+      "aliases": ["整理需求怎么用", "AI润色怎么用", "需求整理快捷键是什么", "整理完不满意怎么撤销", "为什么看不到整理需求按钮"],
+      "keywords": ["整理需求", "alt+p", "结构化", "精简", "查看原文", "撤销", "2000字", "polish", "429"],
+      "min_server_version": "v1.2.0-rc.1",
+      "min_client_version": "v1.2.0-rc.1",
+      "requires_flavor": "",
+      "summary_spoken": "输入文字后点「整理需求」（网页快捷键 Alt+P）可预览结构化或精简版，点确定后只替换草稿绝不直发，并带单步撤销还原原文。",
+      "platforms": {
+        "android": {
+          "supported": true,
+          "steps_spoken": "在聊天框输入文字（2000 字内）后点左下工具栏「整理需求」（窄屏显示「整理」），预览卡里可切「结构化」或「精简」并点「查看原文」对比；底部只有「取消」和「确定」，点确定只替回草稿绝不直接发送，输入框上方会出现「撤销」条一键还原原文。"
+        },
+        "web_desktop": {
+          "supported": true,
+          "steps_spoken": "桌面网页打字满 15 字（语音听写满 10 字）且在 2000 字内时会出现「整理需求」按钮，也可直接按 Alt+P；预览卡可切「结构化」或「精简」与「查看原文」，点「确定」替换草稿后顶部出现「撤销」条可一键还原。"
+        },
+        "web_mobile": {
+          "supported": true,
+          "steps_spoken": "手机网页输入满 15 字（听写满 10 字）后点工具栏「整理需求」，预览确认后替换草稿并可点顶部「撤销」还原。"
+        },
+        "ios": {
+          "supported": false,
+          "steps_spoken": "在 iOS Safari 网页中输入满 15 字后点「整理需求」即可使用结构化或精简整理并支持撤销。"
+        },
+        "cli": {
+          "supported": false,
+          "steps_spoken": "AI 需求整理在手机和网页输入框使用，依赖电脑端语音模型配置，可用 iflyterm voice status 检查是否可用。"
+        }
+      },
+      "cli_by_os": {},
+      "troubleshoot": [
+        {
+          "code": "polish_hidden_or_429",
+          "symptom": "看不到整理需求按钮或提示 429 限流",
+          "fix_spoken": "先在电脑运行 iflyterm voice status 确认已配置可用模型；网页端需达到字数门槛（打字 15 字、听写 10 字、上限 2000 字）；接口限流每分钟 15 次，触发 429 稍等片刻重试。"
+        }
+      ],
+      "anti_hallucination": "v1.2.1-beta 已移除「直接发送」按钮，需求整理预览卡仅有「取消」和「确定」，绝不会替用户直接发送。"
+    },
+    {
+      "id": "composer_steer_queue_and_slash",
+      "category": "composer_input",
+      "title": "S1-b 排队与引导插话切换、斜杠命令与全角斜杠",
+      "aliases": ["AI运行中怎么插话引导", "S1-b切换条怎么用", "斜杠按钮去哪了", "怎么打斜杠命令", "网页端快捷键有哪些"],
+      "keywords": ["s1-b", "排队", "引导", "alt+m", "斜杠", "全角", "／", "skill", "停止", "ctrl+k", "快捷键"],
+      "min_server_version": "v1.2.1-beta",
+      "min_client_version": "v1.2.1-beta",
+      "requires_flavor": "",
+      "summary_spoken": "AI 运行中且输入区有内容时，顶部自动弹出 S1-b 排队/引导切换条；独立斜杠按钮已移除，行首直接输入半角 / 或中文全角 ／ 即可拉起补全。",
+      "platforms": {
+        "android": {
+          "supported": true,
+          "steps_spoken": "AI 运行中且输入框有文字或图片时，输入卡顶部自动展开「AI 运行中 · 发送方式」切换条，可选「排队」（等本轮完再发）或「引导」（立即插话）；空框且 AI 运行中右下按钮会变红色方块「停止」发 Ctrl+C。斜杠命令已取消独立 [/] 按钮，直接在行首输入半角 / 或中文全角 ／ 即可弹出斜杠指令与 Skill 补全。"
+        },
+        "web_desktop": {
+          "supported": true,
+          "steps_spoken": "AI 运行中且输入区有内容时，输入框上方展开「排队 | 引导」切换条，发出引导后自动复位回排队；按 Alt+M 可直接引导发送。已移除独立 [/] 按钮，行首手输 / 或全角 ／ 拉起补全。常用快捷键还有 Ctrl+K 命令面板、Ctrl+J 分屏终端、Ctrl+B 折叠侧边栏、Ctrl+F 会话内搜索、Alt+P 整理需求。"
+        },
+        "web_mobile": {
+          "supported": true,
+          "steps_spoken": "手机网页在 AI 运行中有输入内容时同样展开「排队 | 引导」切换条，空框时右下为红色「停止」按钮；行首手输 / 或全角 ／ 唤起斜杠命令补全。"
+        },
+        "ios": {
+          "supported": false,
+          "steps_spoken": "iOS Safari 网页同样支持 S1-b 排队/引导切换条以及行首输入 / 或全角 ／ 唤起斜杠补全。"
+        },
+        "cli": {
+          "supported": false,
+          "steps_spoken": "S1-b 排队引导条和斜杠补全是手机与网页聊天输入框的交互能力。"
+        }
+      },
+      "cli_by_os": {},
+      "troubleshoot": [],
+      "anti_hallucination": "聊天输入区已移除独立 [/] 按钮，切勿再让用户点击 [/] 按钮，改为提示行首手输半角 / 或中文全角 ／。"
+    },
+    {
+      "id": "session_files_hub",
+      "category": "session_files",
+      "title": "会话文件中心（全历史文件搜索、图片宫格与定位原消息）",
+      "aliases": ["怎么看会话里的历史文件", "会话文件在哪找", "怎么看聊天发过的图片", "怎么从文件跳回原消息"],
+      "keywords": ["会话文件", "文件夹图标", "5分类", "图片宫格", "around_seq", "定位消息", "回到最新", "原文件已移除"],
+      "min_server_version": "v1.2.0-rc.5",
+      "min_client_version": "v1.2.0-rc.5",
+      "requires_flavor": "",
+      "summary_spoken": "会话文件中心汇集整条对话历史的图片、文档与代码文件，支持 5 分类、全历史搜索、3 列图片宫格和一键跳回原消息。",
+      "platforms": {
+        "android": {
+          "supported": true,
+          "steps_spoken": "在聊天页顶栏第 3 行最右侧点固定文件夹图标，或点右上角三个点进「当前会话」里的「会话文件」。顶部可搜全历史文件名，下方分「全部、图片、文档、代码、其他」5 档，图片支持 3 列宫格放大预览；点任意条目右侧定位图标即可直跳原消息，聊天区会浮出深蓝「回到最新」浮条一键返回底部。"
+        },
+        "web_desktop": {
+          "supported": true,
+          "steps_spoken": "在桌面网页可点聊天顶栏「会话文件」图标，或聊天页右上角三个点第一项「会话文件」，或直接在右侧工作台切到「会话文件」标签。支持 5 分类、全历史高亮搜索与图片宫格灯箱，宽屏点「定位消息」左侧实时跳转不关右侧栏，跳深历史后底部浮出「回到最新」浮条。"
+        },
+        "web_mobile": {
+          "supported": true,
+          "steps_spoken": "手机网页点聊天顶栏或右上角三个点里的「会话文件」，支持全历史搜索、5 分类和图片宫格，点「定位消息」自动收起面板跳回原消息并显示「回到最新」浮条。"
+        },
+        "ios": {
+          "supported": false,
+          "steps_spoken": "在 iOS Safari 网页点聊天顶栏或三个点菜单中的「会话文件」即可使用全部搜索、分类和定位原消息功能。"
+        },
+        "cli": {
+          "supported": false,
+          "steps_spoken": "会话文件中心是手机与网页界面功能，由服务端接口实时校验本机文件路径安全策略。"
+        }
+      },
+      "cli_by_os": {},
+      "troubleshoot": [
+        {
+          "code": "file_removed_or_sandbox",
+          "symptom": "提示原文件已移除或公网网页看不到工作区外文件",
+          "fix_spoken": "电脑上已移动或删除的文件标为「原文件已移除」，不能下载但仍可点「定位消息」回看上下文；公网中转网页启用严格沙箱，仅放行工作区和上传目录内现存文件。"
+        }
+      ],
+      "anti_hallucination": "会话文件需服务端与手机端均在 v1.2.0-rc.5 及以上版本。"
+    },
+    {
+      "id": "upgrade_rollback_and_beta_sync",
+      "category": "upgrade_doctor",
+      "title": "版本升级、回退与双端 Beta 体验版通道联动",
+      "aliases": ["怎么升级电脑端", "怎么开启Beta体验版通道", "怎么双端联动切Beta", "升级坏了怎么回退", "通道被环境变量锁定怎么办", "如何切回正式版"],
+      "keywords": ["upgrade", "rollback", "version", "beta", "体验版", "实验功能", "自动同步至当前电脑端", "立即远程升级服务端", "channel_locked_by_env", "unfreeze"],
+      "min_server_version": "v1.2.1",
+      "min_client_version": "v1.2.1",
+      "requires_flavor": "",
+      "summary_spoken": "支持电脑 CLI 升级回退、手机一键远程升级电脑，以及在手机「实验功能」开启 Beta 通道并自动同步至当前电脑端。",
+      "platforms": {
+        "android": {
+          "supported": true,
+          "steps_spoken": "在手机首页点右上角三个点进「系统与关于」→「实验功能」，打开「体验版（Beta）更新通道」并保持「自动同步至当前电脑端」开启，下方联动卡可查看状态或手动同步/切回正式版，点底部「立即检查并升级体验版」即可原地升级不丢配置。远程升级电脑端则在「关于 iFlyTerm」点「立即远程升级服务端」。"
+        },
+        "web_desktop": {
+          "supported": true,
+          "steps_spoken": "在本机桌面浏览器点左侧栏右上角三个点进「偏好设置」→「电脑端配置」→「电脑端更新通道」，可直接在「正式版」与「体验版 (Beta)」之间切换并后台查更新；处于 Beta 通道时左上角主机名旁会显示 Beta 徽标。公网网页仅只读展示。"
+        },
+        "web_mobile": {
+          "supported": true,
+          "steps_spoken": "手机网页可在偏好设置查看电脑端更新通道状态；远程切换通道或升级请使用本机桌面浏览器或已配对的安卓手机 App。"
+        },
+        "ios": {
+          "supported": false,
+          "steps_spoken": "iOS 暂无原生 App，远程切换电脑更新通道与升级请在电脑终端或已配对安卓手机操作。"
+        },
+        "cli": {
+          "supported": true,
+          "steps_spoken": "直接运行 iflyterm upgrade 升级（无需 --yes），加 --channel beta 或 --set-channel beta 切体验版通道；异常时运行 iflyterm rollback 回退，iflyterm version 查当前与暂存版本，iflyterm upgrade --unfreeze all 解除崩溃冻结。"
+        }
+      },
+      "cli_by_os": {
+        "common": "iflyterm upgrade ; iflyterm upgrade --set-channel beta ; iflyterm rollback ; iflyterm version"
+      },
+      "troubleshoot": [
+        {
+          "code": "channel_locked_by_env",
+          "symptom": "手机或网页提示更新通道已锁定报 409",
+          "fix_spoken": "电脑端设置了 IFLYTERM_UPDATE_CHANNEL 环境变量，其优先级高于配置，修改或移除该环境变量并重启守护即可解锁。"
+        },
+        {
+          "code": "beta_downgrade_keep",
+          "symptom": "切回正式版通道后版本号仍带 -beta",
+          "fix_spoken": "为防降级破坏数据，切回正式版不会强制降级，待更高正式版发布时会自动平滑切回，也可手动运行 iflyterm rollback。"
+        }
+      ],
+      "anti_hallucination": "没有 iflyterm channel 命令，也没有 iflyterm upgrade --yes 参数；切通道用 iflyterm upgrade --set-channel <stable|beta> 或 --channel。"
+    },
+    {
+      "id": "doctor_health_and_diag_bundle",
+      "category": "upgrade_doctor",
+      "title": "系统健康自检自愈（Doctor）与导出脱敏诊断日志",
+      "aliases": ["怎么跑系统体检", "怎么导出诊断日志", "doctor怎么用", "怎么一键自愈修复", "日志在哪里看"],
+      "keywords": ["doctor", "自检", "自愈", "体检", "诊断日志", "脱敏诊断包", "bundle", "web.log", "64kb"],
+      "min_server_version": "v1.2.0-rc.1",
+      "min_client_version": "v1.2.0-rc.1",
+      "requires_flavor": "",
+      "summary_spoken": "系统健康自检一次检查守护、中转、安全钩子、语音链路与缓存 5 大项，支持安全自愈和导出不超过 64 KB 的全脱敏诊断包。",
+      "platforms": {
+        "android": {
+          "supported": true,
+          "steps_spoken": "在手机首页点右上角三个点进「系统健康自检与自愈」可运行体检并点「复制脱敏诊断包」；需要查手机端连接日志时，进三个点→「系统与关于」→「连接诊断日志」，支持复制、分享或上传到电脑。"
+        },
+        "web_desktop": {
+          "supported": true,
+          "steps_spoken": "在桌面网页点左上角主机名弹出状态卡点「运行全面自检」或「诊断日志」，也可点左侧栏右上角三个点进「系统健康自检与自愈」并点「复制脱敏诊断包」。"
+        },
+        "web_mobile": {
+          "supported": true,
+          "steps_spoken": "手机网页点左侧栏右上角三个点进「系统健康自检与自愈」，可运行体检并复制脱敏诊断包。"
+        },
+        "ios": {
+          "supported": false,
+          "steps_spoken": "在 iOS Safari 网页点左侧栏三个点进「系统健康自检与自愈」即可查看体检结果并复制脱敏诊断包。"
+        },
+        "cli": {
+          "supported": true,
+          "steps_spoken": "在电脑终端运行 iflyterm doctor 查看 5 项体检结果，加 --fix 执行安全自愈（不碰手动备份），加 --bundle ./diag.txt 导出不超过 64 KB 的全脱敏诊断报告。"
+        }
+      },
+      "cli_by_os": {
+        "windows": "iflyterm doctor --fix ; iflyterm doctor --bundle ./diag.txt",
+        "darwin": "iflyterm doctor --fix && iflyterm doctor --bundle ./diag.txt",
+        "linux": "iflyterm doctor --fix && iflyterm doctor --bundle ./diag.txt && journalctl --user -u iflyterm.service -n 50",
+        "common": "iflyterm doctor --fix ; iflyterm doctor --bundle ./diag.txt"
+      },
+      "troubleshoot": [],
+      "anti_hallucination": "doctor --bundle 导出的诊断包不超过 64 KB 且自动抹除密钥与私网敏感信息，可安全发给排查人员。"
+    },
+    {
+      "id": "troubleshoot_connect_and_relay",
+      "category": "troubleshooting",
+      "title": "排查连不上电脑、网页打不开及 503/401/403 故障",
+      "aliases": ["连不上电脑怎么办", "网页打不开怎么排查", "中转离线503怎么办", "网页报401怎么办", "局域网连不上报403"],
+      "keywords": ["连不上", "离线", "503", "401", "403", "token_expired", "revoked", "7681", "allow-lan", "relay status"],
+      "min_server_version": "v0.7.0",
+      "min_client_version": "v0.7.0",
+      "requires_flavor": "",
+      "summary_spoken": "先查电脑守护和中转是否在线，区分 503 电脑暂离线、401 网页凭证过期、403 局域网未放行或企业网直连异常，按对应步骤修复。",
+      "platforms": {
+        "android": {
+          "supported": true,
+          "steps_spoken": "先点手机首页顶栏右侧信号图标看状态卡和「技术详情」：若提示电脑离线，检查电脑端守护与中转状态；若用内置 Tailscale 未登录，点首页顶部「浏览器一键登录」横幅；若企业网直连异常，进「直连加速策略」切「仅局域网直连」或「关闭直连」；若设备被吊销，重新扫码配对。"
+        },
+        "web_desktop": {
+          "supported": true,
+          "steps_spoken": "点左上角主机块查看连接状态：公网网页顶部出现 503 横幅表示电脑暂时离线（登录态已保留），点「立即重试 / 诊断修复」或去电脑跑 doctor --fix；弹出 401 全屏卡表示登录过期或被手机下线，点「返回扫码登录」重新扫码即可。"
+        },
+        "web_mobile": {
+          "supported": true,
+          "steps_spoken": "手机网页遇 503 横幅说明电脑暂离线，等待电脑恢复后点重试；遇 401 提示点「返回扫码登录」用安卓 App 重新扫码授权。"
+        },
+        "ios": {
+          "supported": false,
+          "steps_spoken": "iOS Safari 网页遇 503 请检查电脑守护和中转状态，遇 401 请返回登录页让已配对安卓手机重新扫码授权。"
+        },
+        "cli": {
+          "supported": true,
+          "steps_spoken": "在电脑依次执行 iflyterm web-daemon status、iflyterm relay status 和 iflyterm doctor --fix；中转凭证过期跑 iflyterm relay refresh 或 relay login；局域网 403 确认开启 --bind 0.0.0.0 --allow-lan 并放行私网 7681 端口。"
+        }
+      },
+      "cli_by_os": {
+        "windows": "iflyterm web-daemon status ; iflyterm relay status ; iflyterm doctor --fix",
+        "darwin": "iflyterm web-daemon status && iflyterm relay status && iflyterm doctor --fix",
+        "linux": "iflyterm web-daemon status && iflyterm relay status && iflyterm doctor --fix",
+        "common": "iflyterm relay status ; iflyterm doctor --fix"
+      },
+      "troubleshoot": [
+        {
+          "code": "503",
+          "symptom": "公网网页显示 503 电脑离线",
+          "fix_spoken": "登录态已保留，检查电脑是否休眠、守护是否运行，或在电脑执行 iflyterm doctor --fix 重连中转。"
+        },
+        {
+          "code": "401",
+          "symptom": "公网网页报 401 登录失效",
+          "fix_spoken": "网页会话过期或已被手机端下线，点「返回扫码登录」重新扫码。"
+        },
+        {
+          "code": "token_expired",
+          "symptom": "中转报凭证过期或撤销",
+          "fix_spoken": "电脑端执行 iflyterm relay refresh 或 iflyterm relay login，若设备已被吊销需重新扫码配对。"
+        }
+      ],
+      "anti_hallucination": "重启电脑守护优先用系统计划任务/服务，不要按进程名强杀全部终端。"
+    },
+    {
+      "id": "troubleshoot_send_and_queue",
+      "category": "troubleshooting",
+      "title": "排查消息发不出去、409 认证阻塞与队列滞留",
+      "aliases": ["消息发不出去怎么办", "409 pending_auth_prompt怎么解决", "待发队列一直不发怎么办", "弱网重试会重复发送吗"],
+      "keywords": ["409", "pending_auth_prompt", "消息未发", "重复发送", "队列滞留", "安全认证卡片", "残留锁", "doctor --fix"],
+      "min_server_version": "v1.0.0",
+      "min_client_version": "v1.0.0",
+      "requires_flavor": "",
+      "summary_spoken": "发送报 409 多因终端挂起了密码认证卡，先处理认证弹窗；队列滞留超 30 分钟可跑 doctor --fix 清残留锁；弱网重试自动 5 分钟去重不会双发。",
+      "platforms": {
+        "android": {
+          "supported": true,
+          "steps_spoken": "先看聊天页是否弹出了 SSH/Git/sudo 安全认证卡片（报 409 pending_auth_prompt 时需先输入或取消）；如果 AI 正在运行消息进了排队，想立即插话把输入框顶部 S1-b 切到「引导」；若队列滞留很久，在电脑运行 iflyterm doctor --fix 清理残留锁。弱网自动回落 HTTP 带 5 分钟去重，不用担心双发。"
+        },
+        "web_desktop": {
+          "supported": true,
+          "steps_spoken": "检查是否挂起了安全认证卡片导致 409 阻塞；AI 忙碌时要插话可切输入框上方 S1-b 为「引导」或按 Alt+M；队列滞留超时在电脑执行 iflyterm doctor --fix 清理残留安全锁。WebSocket 与 HTTP 共用去重 ID 不会重复发送。"
+        },
+        "web_mobile": {
+          "supported": true,
+          "steps_spoken": "检查是否有挂起的密码认证卡片需先处理，或把顶部 S1-b 切为「引导」插话；队列长期滞留可在电脑运行 iflyterm doctor --fix。"
+        },
+        "ios": {
+          "supported": false,
+          "steps_spoken": "在 iOS Safari 网页先检查是否挂起安全认证卡片或消息已进入待发送队列，长期滞留时在电脑执行 iflyterm doctor --fix。"
+        },
+        "cli": {
+          "supported": true,
+          "steps_spoken": "运行 iflyterm doctor --fix 自动清理超过 30 分钟的残留安全锁与失效会话，检查目标终端是否卡在密码输入提示。"
+        }
+      },
+      "cli_by_os": {
+        "common": "iflyterm doctor --fix"
+      },
+      "troubleshoot": [
+        {
+          "code": "pending_auth_prompt",
+          "symptom": "发送消息返回 409 pending_auth_prompt",
+          "fix_spoken": "目标终端正挂起 SSH、Git 或 sudo 密码认证卡片，需先在弹出的安全认证卡片完成输入或取消。"
+        }
+      ],
+      "anti_hallucination": "WS 与 HTTP 共用 client_msg_id 5 分钟去重且 10 秒无回执安全回落，不会因弱网重试造成双发。"
+    },
+    {
+      "id": "troubleshoot_voice_and_audio",
+      "category": "troubleshooting",
+      "title": "排查语音没声音、找不到电话图标、蓝牙发闷与网页无麦克风",
+      "aliases": ["语音没声音怎么办", "找不到语音通话按钮怎么办", "蓝牙声音发闷怎么修", "离线模型下载失败怎么办", "网页端没有麦克风按钮"],
+      "keywords": ["没声音", "找不到电话图标", "蓝牙发闷", "模型下载失败", "重新校验并修复模型", "无麦克风", "https", "localhost", "语音回复慢"],
+      "min_server_version": "v1.1.0",
+      "min_client_version": "v1.1.1",
+      "requires_flavor": "",
+      "summary_spoken": "找不到电话图标先核对是否安装体验版、已下模型且空框；蓝牙发闷切高音质手机麦；网页无麦克风需用 HTTPS 或 localhost 访问。",
+      "platforms": {
+        "android": {
+          "supported": true,
+          "steps_spoken": "找不到电话图标请依次确认三点：在「关于 iFlyTerm」核对版本号带 -beta（体验版）、已在「语音插件设置」下载离线模型、且清空输入框文字与待发图片。蓝牙无声或发闷点通话顶部音频胶囊切「蓝牙高音质听播 · 手机麦」；模型下载失败点「切换镜像源」测速续传，损坏点「重新校验并修复模型」；频繁误打断切「防误触」档。"
+        },
+        "web_desktop": {
+          "supported": true,
+          "steps_spoken": "桌面网页看不到麦克风按钮是因为浏览器安全策略要求必须通过 HTTPS 或 localhost 访问（局域网明文 HTTP 会禁麦）；另外网页端本身不支持全双工语音通话，仅支持输入框听写。"
+        },
+        "web_mobile": {
+          "supported": true,
+          "steps_spoken": "手机网页看不到麦克风按钮请改用 HTTPS 访问；手机网页不支持全双工语音通话，需要全双工通话请用安卓体验版 App。"
+        },
+        "ios": {
+          "supported": false,
+          "steps_spoken": "iOS Safari 仅在 HTTPS 网页下显示输入框麦克风按钮，不支持全双工语音通话。"
+        },
+        "cli": {
+          "supported": true,
+          "steps_spoken": "若手机提示本地网关未启动或回复慢，在电脑运行 iflyterm voice status 检查模型配置，必要时用 iflyterm voice setup 换快速模型，并用 iflyterm voice perf report 定位耗时。"
+        }
+      },
+      "cli_by_os": {
+        "common": "iflyterm voice status ; iflyterm voice perf report"
+      },
+      "troubleshoot": [
+        {
+          "code": "no_phone_icon",
+          "symptom": "安卓聊天页看不到电话图标",
+          "fix_spoken": "确认装的是 iFlyTerm Beta（版本号带 -beta）、已下载离线模型、且输入框没有草稿文字或待发图片。"
+        },
+        {
+          "code": "web_no_mic",
+          "symptom": "网页端看不到麦克风听写按钮",
+          "fix_spoken": "浏览器语音听写必须在 HTTPS 或 localhost 安全上下文下才显示，局域网明文 HTTP IP 访问会被浏览器禁麦。"
+        }
+      ],
+      "anti_hallucination": "网页端仅支持 HTTPS/localhost 下的输入框听写，没有全双工语音通话按钮。"
+    }
+  ]
+}

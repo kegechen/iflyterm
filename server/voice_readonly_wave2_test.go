@@ -1075,10 +1075,10 @@ func TestVoiceWave2_14_FocusStateSummariesAndMutualExclusion(t *testing.T) {
 		t.Fatalf("expected voice_approvable=false and updated sig for askpass, got ev=%+v sig1=%q sig2=%q", ev2, sig1, sig2)
 	}
 
-	// Verify tool count = 12 and single-turn mutual exclusion between approve_session_auth and save_to_input_draft.
+	// Verify tool count = 13 and single-turn mutual exclusion between approve_session_auth and save_to_input_draft.
 	defs := voiceConciergeToolDefs()
-	if len(defs) != 12 {
-		t.Fatalf("expected 12 orthogonal tools, got %d", len(defs))
+	if len(defs) != 13 {
+		t.Fatalf("expected 13 orthogonal tools, got %d", len(defs))
 	}
 	st := &voiceTurnActionState{authsUsed: 1}
 	outMutex, _, _, _, _, _ := vc.executeToolWithTurnState(context.Background(), "vs_m", "save_to_input_draft", `{"wt_pid":36860,"text":"hi"}`, st)
