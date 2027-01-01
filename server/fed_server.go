@@ -1282,7 +1282,7 @@ func prepareLocalPeerFedCausalTurn(sourceWTPID, targetWTPID uint32, selfNodeID, 
 		return nil, &FedProtoError{
 			HTTPStatus: http.StatusForbidden,
 			Code:       FedErrTierDenied,
-			Message:    "当前会话处于跨机 read_only 受控轮次，禁止通过本地 peer send 或队列转发指令",
+			Message:    "当前会话处于跨机只读受控轮次，禁止通过本地协作或队列转发指令",
 		}
 	}
 	// Note (P0-5): Do NOT exempt sourceWTPID == targetWTPID! A controlled_task session queuing
@@ -1911,7 +1911,7 @@ func registerFedControlRoutes(
 					writeFedJSON(w, http.StatusForbidden, map[string]any{
 						"ok":      false,
 						"code":    FedErrTierDenied,
-						"message": "read_only 跨机轮次仅允许向原发起主机回传当前 req_id 的 ack/done，禁止发起新跨机请求或外发给其他主机",
+						"message": "只读跨机轮次仅允许向原发起主机回传当前请求的确认或结单，禁止发起新跨机请求或外发给其他主机",
 					})
 					return
 				}

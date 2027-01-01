@@ -512,7 +512,7 @@ func ValidateFedEnvelope(env *FedEnvelope, selfNodeID, targetSessionKey string, 
 		return &FedProtoError{HTTPStatus: 400, Code: FedErrBadRequest, Message: "无效的 principal_kind"}
 	}
 	if env.RequestedTier != "" && env.RequestedTier != FedTierReadOnly && env.RequestedTier != FedTierControlledTask {
-		return &FedProtoError{HTTPStatus: 403, Code: FedErrTierDenied, Message: fmt.Sprintf("一期不支持权限档位: %s", env.RequestedTier)}
+		return &FedProtoError{HTTPStatus: 403, Code: FedErrTierDenied, Message: fmt.Sprintf("不支持该权限档位: %s", env.RequestedTier)}
 	}
 	if env.MaxHops <= 0 {
 		env.MaxHops = fedDefaultMaxHops

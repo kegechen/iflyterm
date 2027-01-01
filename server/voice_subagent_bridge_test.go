@@ -842,7 +842,7 @@ func TestVoiceMainSessionActivePushAndSpokenSummary(t *testing.T) {
 		t.Fatalf("fallback sanitizer mistakenly stripped markdown bullet points: %q", cleanFb)
 	}
 	fbText := buildFallbackMainReplySummary(cleanFb, "是否立刻发版？", stateNeedsReview, "", true, true, true)
-	if !strings.Contains(fbText, "需要你拍板") || !strings.Contains(fbText, "展开讲细节") {
+	if !strings.Contains(fbText, "需要你确认") || !strings.Contains(fbText, "展开讲细节") {
 		t.Fatalf("fallback summary missing decision/detail prompt: %q", fbText)
 	}
 

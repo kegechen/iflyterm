@@ -278,7 +278,7 @@ func ValidateAndNormalizeExposureGrant(g *FedExposureGrant, now time.Time) error
 	switch g.Tier {
 	case FedTierReadOnly, FedTierControlledTask:
 	default:
-		return &FedStoreError{Code: FedErrTierDenied, Message: fmt.Sprintf("一期仅支持 read_only 与 controlled_task，不支持档位 %q", g.Tier)}
+		return &FedStoreError{Code: FedErrTierDenied, Message: fmt.Sprintf("仅支持「只读协查」与「受控任务」权限档位，不支持档位 %q", g.Tier)}
 	}
 	// Phase 1 invariant: guests are strictly disabled.
 	g.AllowGuests = false
@@ -289,7 +289,7 @@ func ValidateAndNormalizeExposureGrant(g *FedExposureGrant, now time.Time) error
 		if g.Tier == FedTierControlledTask {
 			return &FedStoreError{
 				Code:    FedErrSoftCLIControlledForbidden,
-				Message: fmt.Sprintf("当前 CLI (%q) 不支持 PreToolUse 硬护栏，严禁开放 controlled_task 档位", provider),
+				Message: fmt.Sprintf("当前 CLI (%q) 不支持工具执行前硬护栏，严禁开放「受控任务」档位", provider),
 			}
 		}
 		if !g.UnsafeSoftCLI {

@@ -231,7 +231,7 @@ func (vc *voiceConciergeManager) handleVoicePolish(w http.ResponseWriter, r *htt
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
-			writeVoiceJSONError(w, http.StatusBadRequest, "input_too_long", "请求体超过 16KB 上限", nil)
+			writeVoiceJSONError(w, http.StatusBadRequest, "input_too_long", "请求体超过 16 KB 上限", nil)
 			return
 		}
 		writeVoiceJSONError(w, http.StatusBadRequest, "invalid_json", "无效的 JSON 请求体", nil)

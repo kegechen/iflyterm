@@ -1221,7 +1221,7 @@ func verifyHardHookInstalledDefault(provider string) error {
 			return &FedProtoError{HTTPStatus: 400, Code: "hook_not_installed", Message: "Antigravity hooks.json 中 iflyterm Hook 已禁用，请启用或重新执行 `iflyterm hook install`"}
 		}
 		if preList, ok := entry["PreToolUse"].([]any); !ok || len(preList) == 0 {
-			return &FedProtoError{HTTPStatus: 400, Code: "hook_not_installed", Message: "Antigravity hooks.json 缺少 PreToolUse 硬护栏钩子，请先执行 `iflyterm hook install`"}
+			return &FedProtoError{HTTPStatus: 400, Code: "hook_not_installed", Message: "Antigravity hooks.json 缺少工具执行前硬护栏钩子，请先执行 `iflyterm hook install`"}
 		}
 		return nil
 	case "claude":
@@ -1253,7 +1253,7 @@ func verifyHardHookInstalledDefault(provider string) error {
 				}
 			}
 		}
-		return &FedProtoError{HTTPStatus: 400, Code: "hook_not_installed", Message: "Claude settings.json 缺少 iFlyTerm PreToolUse 硬护栏钩子，请先执行 `iflyterm hook install`"}
+		return &FedProtoError{HTTPStatus: 400, Code: "hook_not_installed", Message: "Claude settings.json 缺少 iFlyTerm 工具执行前硬护栏钩子，请先执行 `iflyterm hook install`"}
 	default:
 		return nil
 	}

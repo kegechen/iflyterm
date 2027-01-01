@@ -4515,7 +4515,7 @@ function getOrCreatePane(pid) {
     if (title && title.trim()) {
       liveTitles[pid] = title.trim();
       if (String(currentPid) === pid) {
-        document.title = title.trim() + ' - wt-mirror';
+        document.title = title.trim() + ' - iFlyTerm';
       }
       renderTabs();
     }
@@ -4975,7 +4975,7 @@ function switchTab(pid) {
   updateRetryBanner();
   const s = sessions.find(x => String(x.pid) === pid);
   if (s) {
-    document.title = displayTitle(s) + ' - wt-mirror';
+    document.title = displayTitle(s) + ' - iFlyTerm';
   }
   if (!pane.ws || pane.ws.readyState === WebSocket.CLOSED) {
     connectPane(pane, pane.hasLoaded);
@@ -5114,7 +5114,7 @@ function connectPane(pane, keepScrollback = false) {
           if (msg.data.title && msg.data.title.toLowerCase() !== (msg.data.shell || '').toLowerCase()) {
             liveTitles[msg.data.pid] = msg.data.title;
             if (String(currentPid) === pane.pid) {
-              document.title = msg.data.title + ' - wt-mirror';
+              document.title = msg.data.title + ' - iFlyTerm';
             }
             renderTabs();
           }
@@ -5165,7 +5165,7 @@ function connectPane(pane, keepScrollback = false) {
         } else if (msg.type === 'title' && msg.title) {
           liveTitles[msg.pid] = msg.title;
           if (String(msg.pid) === String(currentPid)) {
-            document.title = msg.title + ' - wt-mirror';
+            document.title = msg.title + ' - iFlyTerm';
           }
           renderTabs();
         } else if (msg.type === 'retry_state') {

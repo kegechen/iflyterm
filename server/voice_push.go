@@ -768,7 +768,7 @@ func buildFallbackMainReplySummary(
 	case runState == stateError:
 		lead = "主会话执行遇到报错："
 	case runState == stateNeedsReview || hasDecision:
-		lead = "主会话完成了当前步骤，有事项需要你拍板："
+		lead = "主会话完成了当前步骤，有事项需要你确认："
 	case fromDispatch:
 		lead = "刚才发给主会话的任务已经回复了："
 	}
