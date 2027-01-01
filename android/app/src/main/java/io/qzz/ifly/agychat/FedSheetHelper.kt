@@ -680,7 +680,7 @@ object FedSheetHelper {
                             if (isNotEmpty()) append(" · ")
                             append("节点 ${latestPayload.selfNodeId.take(8)}")
                         }
-                    }.ifEmpty { "默认零暴露 · strict 出站脱敏已启用" }
+                    }.ifEmpty { "默认零暴露 · 严格出站脱敏已启用" }
                     "$localInfo；异常时可一键紧急熔断全部跨主机通信。"
                 }
                 textSize = 12f
@@ -901,7 +901,7 @@ object FedSheetHelper {
                     }
                 )
                 m35Card.addView(TextView(activity).apply {
-                    text = "手机通过 mTLS 交叉校验双方指纹，安全完成两台已绑电脑一键互信"
+                    text = "手机通过双向加密通道交叉校验双方指纹，安全完成两台已绑电脑一键互信"
                     textSize = 11.5f
                     setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
                     setPadding((2 * dp).toInt(), (6 * dp).toInt(), (2 * dp).toInt(), 0)
@@ -928,7 +928,7 @@ object FedSheetHelper {
                 setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
             })
             pairCard.addView(TextView(activity).apply {
-                text = "一期出于私钥安全边界，主机间互信配对须在两台电脑的本地终端直接完成："
+                text = "出于私钥安全边界，主机间互信配对须在两台电脑的本地终端直接完成："
                 textSize = 11.5f
                 setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
                 setPadding(0, (4 * dp).toInt(), 0, (4 * dp).toInt())
@@ -941,7 +941,7 @@ object FedSheetHelper {
                 )
             )
             pairCard.addView(TextView(activity).apply {
-                text = "安全提示：请务必通过 --stdin 交互粘贴配对口令，切勿直接将配对链接作为命令行参数（argv）传入，防止被进程列表或命令历史记录。"
+                text = "安全提示：请务必通过 --stdin 交互粘贴配对口令，切勿直接将配对链接作为命令行参数传入，防止被进程列表或命令历史记录。"
                 textSize = 11f
                 setLineSpacing(0f, 1.25f)
                 setTextColor(ContextCompat.getColor(activity, R.color.fed_amber_text))
@@ -1062,7 +1062,7 @@ object FedSheetHelper {
             }
             val etReq = EditText(activity).apply {
                 setText(auditReqIdFilter)
-                hint = "按 req_id 精确筛选..."
+                hint = "按请求单号精确筛选..."
                 textSize = 13f
                 maxLines = 1
                 minHeight = (44 * dp).toInt()
@@ -1652,7 +1652,7 @@ object FedSheetHelper {
             }
             wt.addView(makeIconView(activity, R.drawable.ic_fed_warn, ContextCompat.getColor(activity, R.color.fed_red_text), 17f))
             wt.addView(TextView(activity).apply {
-                text = "无硬 Hook 护栏 CLI 风险提示（$provider）"
+                text = "无操作前安全拦截 CLI 风险提示（$provider）"
                 textSize = 13f
                 setTypeface(typeface, Typeface.BOLD)
                 setTextColor(ContextCompat.getColor(activity, R.color.fed_red_text))
@@ -1660,7 +1660,7 @@ object FedSheetHelper {
             })
             warnCard.addView(wt)
             warnCard.addView(TextView(activity).apply {
-                text = "该 CLI 不支持 PreToolUse 硬护栏：已禁止开启「受控任务执行」，仅可开启「只读查询（软约束）」，请务必确认风险后再开启。"
+                text = "该 CLI 暂不支持操作前安全拦截：已禁止开启「受控任务执行」，仅可开启「只读查询（软约束）」，请务必确认风险后再开启。"
                 textSize = 12f
                 setLineSpacing(0f, 1.25f)
                 setTextColor(ContextCompat.getColor(activity, R.color.fed_red_text))
@@ -1714,11 +1714,11 @@ object FedSheetHelper {
         }
 
         val tierSpecs = listOf(
-            Triple("read_only", "只读查询（read_only · 推荐）", "仅允许读工作区文件与搜索分析；严禁 Shell、写文件与本地 peer 转发。"),
+            Triple("read_only", "只读查询（推荐）", "仅允许读工作区文件与搜索分析；严禁 Shell、写文件与本地 peer 转发。"),
             Triple(
                 "controlled_task",
-                "受控任务执行（controlled_task）",
-                if (isSoftCli) "当前 CLI 无 PreToolUse 硬护栏，一期不可开启此档位。" else "允许在授权工作区内执行命令与代码修改，仍受硬护栏防越权、防篡改与严脱敏保护。"
+                "受控任务执行",
+                if (isSoftCli) "当前 CLI 暂不支持操作前安全拦截，暂不可开启此档位。" else "允许在授权工作区内执行命令与代码修改，仍受操作前安全拦截、防篡改与严格脱敏保护。"
             )
         )
         for ((key, title, desc) in tierSpecs) {
@@ -1839,10 +1839,10 @@ object FedSheetHelper {
         body.addView(lifeRow)
 
         // AllowedRoots display (ellipsize=middle, tap for full path)
-        body.addView(ThemeHelper.createFieldLabel(activity, "允许访问的工作区边界（AllowedRoots）"))
+        body.addView(ThemeHelper.createFieldLabel(activity, "允许访问的工作区目录"))
         if (allowedRoots.isEmpty()) {
             body.addView(TextView(activity).apply {
-                text = "未检测到有效工作目录，服务端将按 Fail-Closed 拒绝开启暴露。"
+                text = "未检测到有效工作目录，服务端将按隐私安全保护策略拒绝开启暴露。"
                 textSize = 12f
                 setTextColor(ContextCompat.getColor(activity, R.color.fed_red_text))
                 setPadding(0, (2 * dp).toInt(), 0, (10 * dp).toInt())
@@ -1986,14 +1986,14 @@ object FedSheetHelper {
             setOnClickListener {
                 Toast.makeText(
                     activity,
-                    "出站脱敏网关固定为 strict 档位（不可降级），四层 Fail-Closed 自动阻断私钥/凭据并脱敏本机路径与内网地址。",
+                    "出站脱敏网关固定为严格模式（不可降级），四层隐私安全保护自动阻断私钥/凭据并脱敏本机路径与内网地址。",
                     Toast.LENGTH_LONG
                 ).show()
             }
         }
         lockBar.addView(makeIconView(activity, R.drawable.ic_fed_lock, ContextCompat.getColor(activity, R.color.fed_green_text), 16f))
         lockBar.addView(TextView(activity).apply {
-            text = "出站脱敏策略：strict（固定启用 · 不可降级）"
+            text = "出站脱敏策略：严格模式（固定启用 · 不可降级）"
             textSize = 12f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(ContextCompat.getColor(activity, R.color.fed_green_text))
@@ -2076,7 +2076,7 @@ object FedSheetHelper {
                 }
                 if (isSoftCli) {
                     if (!softCliAcked) {
-                        Toast.makeText(activity, "请先勾选确认无硬 Hook 软护栏风险提示", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(activity, "请先勾选确认无操作前安全拦截风险提示", Toast.LENGTH_SHORT).show()
                         return@setOnClickListener
                     }
                     val (sSheet, sRoot) = ThemeHelper.createStyledSheet(activity)
@@ -2084,7 +2084,7 @@ object FedSheetHelper {
                         ThemeHelper.createSheetHeader(
                             activity,
                             "二次确认：以软护栏暴露 $provider 会话？",
-                            "该 CLI 缺乏 PreToolUse 硬拦截，仅靠系统提示词约束与出站脱敏保护。建议仅在可信自有主机与短期只读排障时开启。"
+                            "该 CLI 缺乏操作前安全拦截，仅靠系统提示词约束与出站脱敏保护。建议仅在可信自有主机与短期只读排障时开启。"
                         )
                     )
                     val btnSoftConfirm = makeActionButton(activity, "确认开启（软护栏）", danger = true).apply {
@@ -2304,7 +2304,7 @@ object FedSheetHelper {
             ThemeHelper.createSheetHeader(
                 activity,
                 "跨机命令审批票据",
-                "controlled_task 非白名单命令须经机主逐次签发 120s 一次性票据"
+                "受控任务非白名单命令须经确认后签发 120 秒一次性安全凭证"
             )
         )
 
@@ -2356,7 +2356,7 @@ object FedSheetHelper {
                         btnDeny.alpha = 1f
                         btnApprove.alpha = 1f
                         val friendly = if (res.httpCode == 403 && res.code == "forbidden_loopback_token") {
-                            "安全策略禁止普通本地令牌自审批，请通过手机 mTLS 通道批复"
+                            "安全策略禁止普通本地令牌自审批，请通过手机双向加密通道批复"
                         } else {
                             "操作失败：${res.message.ifBlank { res.code }}"
                         }
@@ -2454,7 +2454,7 @@ object FedSheetHelper {
                             bottomMargin = (6 * dp).toInt()
                         })
                         card.addView(TextView(activity).apply {
-                            text = "action_hash: ${Wave3AndroidLogic.formatShortFingerprint(item.actionHash)} · PID ${item.wtPid}"
+                            text = "操作指纹：${Wave3AndroidLogic.formatShortFingerprint(item.actionHash)} · PID ${item.wtPid}"
                             textSize = 11f
                             typeface = Typeface.MONOSPACE
                             setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
@@ -2575,7 +2575,7 @@ object FedSheetHelper {
             ThemeHelper.createSheetHeader(
                 activity,
                 "手机一键互配两台电脑",
-                "手机作为 mTLS 离线见证人，交叉钉扎双方真实指纹并完成互信"
+                "手机作为双向加密离线见证人，交叉核验双方真实指纹并完成互信"
             )
         )
 
@@ -2828,7 +2828,7 @@ object FedSheetHelper {
             })
 
             stageHost.addView(TextView(activity).apply {
-                text = "请核对以上两台电脑的名称与 8 位公钥指纹。点击确认后，主机 A 将以 ALPNFedPair 密码学通道直连主机 B 完成互信落盘（邀请 180 秒有效）。"
+                text = "请核对以上两台电脑的名称与 8 位公钥指纹。点击确认后，主机 A 将通过加密通道直连主机 B 完成互信配置（邀请 180 秒有效）。"
                 textSize = 12f
                 setLineSpacing(0f, 1.3f)
                 setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))

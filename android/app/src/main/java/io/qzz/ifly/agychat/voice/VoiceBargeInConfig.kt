@@ -26,17 +26,17 @@ object VoiceBargeInConfig {
     ) {
         CONSERVATIVE(
             prefValue = "conservative",
-            displayLabel = "保守",
+            displayLabel = "防误触",
             descriptionText = "车载 / 高噪推荐 · 强过滤车噪、电视与旁人交谈，需靠近麦克风清晰开口才打断"
         ),
         DEFAULT(
             prefValue = "balanced",
-            displayLabel = "默认",
+            displayLabel = "均衡",
             descriptionText = "均衡推荐 · 兼顾响应速度与抗误触，适合日常办公与居家环境"
         ),
         FLEXIBLE(
             prefValue = "sensitive",
-            displayLabel = "灵活",
+            displayLabel = "灵敏",
             descriptionText = "安静室内推荐 · 轻声开口即可快速打断播报，外放或嘈杂环境易误触"
         );
 

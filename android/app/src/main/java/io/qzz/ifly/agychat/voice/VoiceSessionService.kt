@@ -297,9 +297,9 @@ class VoiceSessionService : Service() {
             val spoken = when (event) {
                 "completed" -> "当前会话刚刚完成了这一轮任务，随时可以问我结果。"
                 "needs_review" -> if (cleanReason.isNotBlank()) {
-                    "当前会话需要你拍板确认，原因是：${cleanReason.take(36)}。"
+                    "当前会话需要你确认，原因是：${cleanReason.take(36)}。"
                 } else {
-                    "当前会话正在等你确认拍板，需要我帮你看看吗？"
+                    "当前会话正在等你确认，需要我帮你看看吗？"
                 }
                 "error" -> "当前会话执行遇到了一点异常，需要我帮你查一下吗？"
                 else -> return
@@ -1419,7 +1419,7 @@ class VoiceSessionService : Service() {
                         runCatching {
                             val st = app.api.fetchVoiceStatus()
                             if (!st.enabled) {
-                                "PC 端未检测到轻量模型源，可切换为「主会话直通」或配置轻量模型"
+                                "电脑端未检测到轻量模型源，可切换为「主会话直通」或配置轻量模型"
                             } else {
                                 "$assistantName 已就绪 (${st.model})，请直接说话"
                             }
@@ -2161,7 +2161,7 @@ class VoiceSessionService : Service() {
         updateState {
             it.copy(
                 freeThinkingMode = enabled,
-                statusHint = if (enabled) "已开启自由思考长停顿防早切" else "已切回标准停顿切分"
+                statusHint = if (enabled) "已开启长停顿思考模式（不易提前截断）" else "已切回标准停顿切分"
             )
         }
     }
@@ -2437,7 +2437,7 @@ class VoiceSessionService : Service() {
         val assistantName = _state.value.assistantName.ifBlank { VoiceModelPluginStore.getAssistantName(this) }
         val speakHint = when {
             micMutedFlag -> "$assistantName 汇报主会话（麦已静音）"
-            event.hasDecision -> "$assistantName 汇报待拍板事项（开口可打断）"
+            event.hasDecision -> "$assistantName 汇报待决策事项（开口可打断）"
             else -> "$assistantName 汇报主会话进展（开口可打断）"
         }
         updateState {
@@ -4016,7 +4016,7 @@ class VoiceSessionService : Service() {
                     val tag = when (engineMode) {
                         VoiceModelPluginStore.ENGINE_DIRECT_MAIN -> "主会话直通"
                         VoiceModelPluginStore.ENGINE_AGY_SUBAGENT -> "agy 子代理"
-                        "agy_subagent_fallback_http" -> "轻量前厅兜底"
+                        "agy_subagent_fallback_http" -> "轻量助手（备用）"
                         else -> ""
                     }
                     if (tag.isNotEmpty() && _state.value.phase == Phase.THINKING) {

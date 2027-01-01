@@ -1,5 +1,7 @@
 package io.qzz.ifly.agychat.voice
 
+import io.qzz.ifly.agychat.SlashCompletionHelper
+import io.qzz.ifly.agychat.data.AgySlashCommand
 import io.qzz.ifly.agychat.data.VoiceAuthOption
 import io.qzz.ifly.agychat.data.VoiceFocusStateEvent
 import io.qzz.ifly.agychat.data.VoicePendingAuthSummary
@@ -476,5 +478,169 @@ class VoiceWave2LogicTest {
                 hasServerUndoOrVisible = false
             )
         )
+    }
+
+    @Test
+    fun offlineComposerVoiceMode_strictlyOfflineAndHonestDegradation() {
+        // 1. Voice Beta + offline model installed -> OFFLINE_READY
+        val ready = VoiceWave2Logic.resolveOfflineComposerVoiceMode(isVoiceBeta = true, hasSherpaInstalled = true)
+        assertEquals(VoiceWave2Logic.OfflineComposerVoiceMode.OFFLINE_READY, ready)
+        assertEquals(
+            "长按语音转文字",
+            VoiceWave2Logic.resolveEmptyComposerPlaceholder(ready, false, false, false, false, false)
+        )
+        assertTrue(VoiceWave2Logic.shouldCenterEmptyComposerPlaceholder(ready, "", false, false, false, false, false))
+        assertTrue(VoiceWave2Logic.shouldAllowEmptyComposerLongPressVoice(ready, "", false, false, false, false, false))
+        // Empty composer with active quote shows "回复引用内容…" and must NOT hijack long-press paste
+        assertFalse(VoiceWave2Logic.shouldAllowEmptyComposerLongPressVoice(ready, "", false, hasQuote = true, false, false, false))
+        // Empty OFFLINE_READY hides toolbar mic (empty EditText itself is the hold target); non-empty shows compact mic for hold-to-append
+        assertFalse(VoiceWave2Logic.shouldShowCompactMicInToolbar(ready, hasPayload = false))
+        assertTrue(VoiceWave2Logic.shouldShowCompactMicInToolbar(ready, hasPayload = true))
+        // Once user types 1 char, empty-box long-press MUST yield back to system text selection/paste!
+        assertFalse(VoiceWave2Logic.shouldCenterEmptyComposerPlaceholder(ready, "a", false, false, false, false, false))
+        assertFalse(VoiceWave2Logic.shouldAllowEmptyComposerLongPressVoice(ready, "a", false, false, false, false, false))
+
+        // 2. Voice Beta without downloaded model -> honest standard placeholder + mic icon to open download
+        val needDl = VoiceWave2Logic.resolveOfflineComposerVoiceMode(isVoiceBeta = true, hasSherpaInstalled = false)
+        assertEquals(VoiceWave2Logic.OfflineComposerVoiceMode.NEEDS_MODEL_DOWNLOAD, needDl)
+        assertEquals(
+            "输入消息（/ 命令 · @ 会话）",
+            VoiceWave2Logic.resolveEmptyComposerPlaceholder(needDl, false, false, false, false, false)
+        )
+        assertFalse(VoiceWave2Logic.shouldCenterEmptyComposerPlaceholder(needDl, "", false, false, false, false, false))
+        assertFalse(VoiceWave2Logic.shouldAllowEmptyComposerLongPressVoice(needDl, "", false, false, false, false, false))
+        assertTrue(VoiceWave2Logic.shouldShowCompactMicInToolbar(needDl, hasPayload = false))
+
+        // 3. Standard flavor -> UNAVAILABLE, zero misleading voice placeholder or mic button
+        val std = VoiceWave2Logic.resolveOfflineComposerVoiceMode(isVoiceBeta = false, hasSherpaInstalled = true)
+        assertEquals(VoiceWave2Logic.OfflineComposerVoiceMode.UNAVAILABLE, std)
+        assertEquals(
+            "输入消息（/ 命令 · @ 会话）",
+            VoiceWave2Logic.resolveEmptyComposerPlaceholder(std, false, false, false, false, false)
+        )
+        assertFalse(VoiceWave2Logic.shouldShowCompactMicInToolbar(std, hasPayload = false))
+        assertFalse(VoiceWave2Logic.shouldShowCompactMicInToolbar(std, hasPayload = true))
+        assertFalse(VoiceWave2Logic.shouldAllowEmptyComposerLongPressVoice(std, "", false, false, false, false, false))
+    }
+
+    @Test
+    fun polishLoadingSubtitle_twoTierStyleAwareAndSanitizedErrorCopy() {
+        assertEquals("正在提炼关键信息并梳理结构…", VoiceWave2Logic.polishLoadingSubtitle("structured", 0L))
+        assertEquals("正在提炼关键信息并梳理结构…", VoiceWave2Logic.polishLoadingSubtitle("structured", 2999L))
+        assertEquals("内容较丰富，正在完善细节与约束…", VoiceWave2Logic.polishLoadingSubtitle("structured", 3000L))
+        assertEquals("正在精简冗余表达并提炼要点…", VoiceWave2Logic.polishLoadingSubtitle("concise", 500L))
+        assertEquals("正在进一步凝练表达，请稍候…", VoiceWave2Logic.polishLoadingSubtitle("concise", 3500L))
+
+        val errors = listOf(
+            VoiceWave2Logic.mapPolishError(422, "forbidden_command"),
+            VoiceWave2Logic.mapPolishError(429, "rate_limited", retryAfterSec = 8),
+            VoiceWave2Logic.mapPolishError(503, "voice_llm_unavailable"),
+            VoiceWave2Logic.mapPolishError(504, "upstream_timeout"),
+            VoiceWave2Logic.mapPolishError(0, "client_timeout"),
+            VoiceWave2Logic.mapPolishError(502, "upstream_error", rawError = "EOFException: raw stack"),
+            VoiceWave2Logic.mapPolishError(400, "input_too_long")
+        )
+        val banned = listOf("口水词", "润色", "纠偏", "原文听写", "轻量整理模型", "Exception", "EOF")
+        for (e in errors) {
+            for (b in banned) {
+                assertFalse("Polish error must not contain '$b': ${e.message}", e.message.contains(b))
+            }
+        }
+    }
+
+    @Test
+    fun runningSendBarS1b_visibilityModeAndSafeResetContract() {
+        // Idle -> hidden & reset to QUEUE
+        val idle = VoiceWave2Logic.resolveRunningSendBarState(
+            isMainRunning = false,
+            hasPayload = true,
+            boundPid = 123L,
+            isSending = false,
+            isImportingImages = false,
+            isDictating = false,
+            selectedMode = VoiceWave2Logic.RunningSendMode.STEER
+        )
+        assertFalse(idle.visible)
+        assertEquals(VoiceWave2Logic.RunningSendMode.QUEUE, idle.mode)
+
+        // Running with empty composer -> hidden (stop button shown instead)
+        val runningEmpty = VoiceWave2Logic.resolveRunningSendBarState(
+            isMainRunning = true,
+            hasPayload = false,
+            boundPid = 123L,
+            isSending = false,
+            isImportingImages = false,
+            isDictating = false,
+            selectedMode = VoiceWave2Logic.RunningSendMode.STEER
+        )
+        assertFalse(runningEmpty.visible)
+
+        // Running with payload in default QUEUE mode
+        val queueState = VoiceWave2Logic.resolveRunningSendBarState(
+            isMainRunning = true,
+            hasPayload = true,
+            boundPid = 123L,
+            isSending = false,
+            isImportingImages = false,
+            isDictating = false,
+            selectedMode = VoiceWave2Logic.RunningSendMode.QUEUE
+        )
+        assertTrue(queueState.visible)
+        assertEquals(VoiceWave2Logic.RunningSendMode.QUEUE, queueState.mode)
+        assertEquals("AI 运行中 · 发送方式", queueState.headerText)
+        assertEquals("排队", queueState.primaryButtonLabel)
+
+        // Running with payload switched to STEER mode
+        val steerState = VoiceWave2Logic.resolveRunningSendBarState(
+            isMainRunning = true,
+            hasPayload = true,
+            boundPid = 123L,
+            isSending = false,
+            isImportingImages = false,
+            isDictating = false,
+            selectedMode = VoiceWave2Logic.RunningSendMode.STEER
+        )
+        assertTrue(steerState.visible)
+        assertEquals(VoiceWave2Logic.RunningSendMode.STEER, steerState.mode)
+        assertEquals("AI 运行中 · 立即插话引导", steerState.headerText)
+        assertEquals("引导", steerState.primaryButtonLabel)
+
+        // Dictating hides the bar so hold-to-speak stays unobstructed
+        val dictatingState = VoiceWave2Logic.resolveRunningSendBarState(
+            isMainRunning = true,
+            hasPayload = true,
+            boundPid = 123L,
+            isSending = false,
+            isImportingImages = false,
+            isDictating = true,
+            selectedMode = VoiceWave2Logic.RunningSendMode.STEER
+        )
+        assertFalse(dictatingState.visible)
+    }
+
+    @Test
+    fun slashCompletion_supportsFullWidthChineseSlashAndNormalizesReplacement() {
+        assertEquals("/review", SlashCompletionHelper.normalizeLeadingSlash("／review"))
+        assertEquals("/btw hello", SlashCompletionHelper.normalizeLeadingSlash("  ／btw hello"))
+        assertEquals("hello", SlashCompletionHelper.normalizeLeadingSlash("hello"))
+
+        val catalog = listOf(
+            AgySlashCommand(name = "review", command = "/review", title = "代码评审", description = "评审改动", category = "builtin"),
+            AgySlashCommand(name = "btw", command = "/btw", title = "旁路问答", description = "不打断主会话", category = "builtin")
+        )
+        val allOnFullWidth = SlashCompletionHelper.resolveSuggestions("／", catalog)
+        assertTrue(allOnFullWidth != null && allOnFullWidth.rows.size == 2)
+        assertTrue(allOnFullWidth!!.rows.all { it.replacementText.startsWith("/") })
+
+        val filtered = SlashCompletionHelper.resolveSuggestions("／rev", catalog)
+        assertTrue(filtered != null && filtered.rows.size == 1)
+        assertEquals("/review", filtered!!.rows[0].replacementText)
+    }
+
+    @Test
+    fun bargeInSensitivityLabels_unifiedAcrossSettingsAndSummary() {
+        assertEquals("防误触", VoiceBargeInConfig.BargeInSensitivity.CONSERVATIVE.displayLabel)
+        assertEquals("均衡", VoiceBargeInConfig.BargeInSensitivity.DEFAULT.displayLabel)
+        assertEquals("灵敏", VoiceBargeInConfig.BargeInSensitivity.FLEXIBLE.displayLabel)
     }
 }

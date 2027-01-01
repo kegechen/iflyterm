@@ -227,7 +227,7 @@ object RelayAccountHelper {
         if (!isAlive(activity)) return
         val isRelay = host.mode == ConnectionMode.RELAY && host.hasRelayConfigured()
         val msg = if (isRelay && host.relaySub.isNotBlank()) {
-            "删除主机「${host.name}」将同时向官方中转解除该电脑的绑定名额并踢断其连接，是否继续？"
+            "删除主机「${host.name}」将同时向官方中转解除该电脑的绑定名额并立即断开连接，是否继续？"
         } else if (isRelay) {
             "删除中转主机「${host.name}」将尝试通知中转服务器解绑并清除本地配置，是否继续？"
         } else {
@@ -470,7 +470,7 @@ object RelayAccountHelper {
                             ThemeHelper.showActionSheet(
                                 context = activity,
                                 title = "选择要解绑的云端主机",
-                                subtitle = "解绑后将立即踢断该主机并释放名额",
+                                subtitle = "解绑后将立即断开该主机连接并释放名额",
                                 options = entries.map { target ->
                                     val label = target.hostLabel.ifBlank { target.nodeId.take(10) }
                                     ThemeHelper.SheetAction(

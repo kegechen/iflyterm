@@ -932,7 +932,7 @@ class AgyChatApp : Application() {
         onResult: (result: RelayPairResult, savedHost: HostProfile?, autoSwitched: Boolean) -> Unit
     ) {
         if (!TsnetBridge.loaded) {
-            onResult(RelayPairResult(ok = false, error = "libtsnetbridge.so 未加载"), null, false)
+            onResult(RelayPairResult(ok = false, error = "内置加密连接组件未加载"), null, false)
             return
         }
         val myPairSeq = pairSeq.incrementAndGet()
@@ -1309,7 +1309,7 @@ class AgyChatApp : Application() {
                 nodeId = if (active.mode == ConnectionMode.RELAY) active.relayNodeId else "",
                 transportPath = "",
                 p2pRttMs = 0L,
-                lastError = TsnetBridge.loadError.ifBlank { "内置加密隧道组件 libtsnetbridge.so 加载失败" }
+                lastError = TsnetBridge.loadError.ifBlank { "内置加密连接组件加载失败" }
             )
         }
         val st = TsnetBridge.getStatus()

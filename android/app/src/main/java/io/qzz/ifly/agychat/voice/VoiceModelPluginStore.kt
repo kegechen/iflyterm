@@ -488,7 +488,7 @@ object VoiceModelPluginStore {
             }
             if (isCancelled()) throw CancellationException("下载已取消")
 
-            onProgress("正在原子写入模型...", SPEAKER_MODEL_ARTIFACT.sizeBytes, SPEAKER_MODEL_ARTIFACT.sizeBytes, true)
+            onProgress("正在写入模型文件…", SPEAKER_MODEL_ARTIFACT.sizeBytes, SPEAKER_MODEL_ARTIFACT.sizeBytes, true)
             val targetModel = File(tmpDir, "model.onnx")
             partFile.copyTo(targetModel, overwrite = true)
             val marker = JSONObject().apply {
@@ -513,7 +513,7 @@ object VoiceModelPluginStore {
                 if (movedOldToBackup && backupDir.exists()) {
                     runCatching { backupDir.renameTo(finalDir) }
                 }
-                throw IOException("原子切换声纹模型目录失败")
+                throw IOException("保存声纹模型目录失败，请重试")
             }
             runCatching { backupDir.deleteRecursively() }
             runCatching { partFile.delete() }
@@ -544,7 +544,7 @@ object VoiceModelPluginStore {
         VoiceModelPack(
             id = "zipformer-zh-en-punct-480ms",
             displayName = "中英双语带标点流式（推荐）",
-            subtitle = "480ms 真流式 Zipformer int8 + Silero VAD，中英混排编程术语更准，自动加标点",
+            subtitle = "低延迟实时流式识别，中英文与编程术语识别更准，支持自动加标点",
             totalSizeMB = 128,
             vadArtifact = vadArtifact,
             asrArtifact = ModelArtifact(
@@ -565,7 +565,7 @@ object VoiceModelPluginStore {
         VoiceModelPack(
             id = "zipformer-zh-multi-59m",
             displayName = "轻量中文流式（省流量）",
-            subtitle = "真流式多域中文 Zipformer int8 + Silero VAD，仅 ~60 MB，下载快占用低",
+            subtitle = "轻量实时中文流式识别，仅约 60 MB，下载快占用低",
             totalSizeMB = 60,
             vadArtifact = vadArtifact,
             asrArtifact = ModelArtifact(
@@ -1128,7 +1128,7 @@ object VoiceModelPluginStore {
         return when (normalizeEngineMode(mode)) {
             ENGINE_DIRECT_MAIN -> "主会话直通"
             ENGINE_AGY_SUBAGENT -> "agy 子代理"
-            else -> "轻量前厅（默认）"
+            else -> "轻量助手（默认）"
         }
     }
 
@@ -1317,7 +1317,7 @@ object VoiceModelPluginStore {
                 }
             }
             if (!tmpDir.renameTo(finalDir)) {
-                throw IOException("原子切换模型目录失败")
+                throw IOException("保存模型目录失败，请重试")
             }
             runCatching { backupDir.deleteRecursively() }
             runCatching { vadCacheFile.delete() }
@@ -1325,7 +1325,7 @@ object VoiceModelPluginStore {
 
             setActivePackId(context, pack.id)
             return resolveInstalledFiles(context, pack.id)
-                ?: throw IOException("模型解压后缺少必要文件（encoder/decoder/joiner/tokens）")
+                ?: throw IOException("模型文件不完整，请重新下载")
         } catch (t: Throwable) {
             runCatching { tmpDir.deleteRecursively() }
             throw t

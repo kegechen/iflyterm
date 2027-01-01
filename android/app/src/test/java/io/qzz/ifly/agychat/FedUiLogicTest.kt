@@ -240,7 +240,7 @@ class FedUiLogicTest {
 
         val tooBig = FedUiHelper.buildFedRecoveryInfo(422, "privacy_blocked", ruleId = "PAYLOAD_TOO_LARGE")
         assertEquals(FedUiHelper.HostStatusTone.RED, tooBig.tone)
-        assertTrue(tooBig.title.contains("64 KiB"))
+        assertTrue(tooBig.title.contains("64 KB"))
 
         val hook = FedUiHelper.buildFedRecoveryInfo(400, "hook_not_installed")
         assertEquals("iflyterm hook install", hook.copyCommand)

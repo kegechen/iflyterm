@@ -25,11 +25,11 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.ImageButton
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
@@ -47,23 +47,30 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.abs
 
 /**
- * Encapsulates Wave 2 Chat Composer features for both `standard` and `voiceBeta`:
- * 1) Tiered quick dictation (tap toggle + press-and-hold PTT with swipe-up cancel, 44dp bar)
- * 2) AI one-tap requirement polish (`POST /api/voice/polish`, structured/concise toggle, diff preview,
- *    corrected_terms hint, Replace / Send / Keep buttons, full error code mapping)
- * 3) Gentle single-step undo bar (local polish snapshot + server `POST /api/agy/draft/undo`)
+ * Encapsulates redesigned Chat Composer voice & requirement-polish workflow:
+ * 1) Strict on-device offline hold-to-speak (`SHERPA_LOCAL` only, zero silent cloud fallback):
+ *    - Empty composer: hold >=220ms anywhere on `etMessage` -> in-place recording with blue border,
+ *      `离线识别` badge + wave bars, borderless bottom hint `松手完成转写 · 手指上滑取消`, swipe up >=48dp to cancel.
+ *    - Non-empty composer: `etMessage` long-press 100% returned to system selection/paste; compact mic icon
+ *      supports one-press hold-to-append.
+ * 2) AI requirement polish (`POST /api/voice/polish`):
+ *    - Honest style-aware 2-tier loading copy (0~3s / >3s), cancelable mid-flight.
+ *    - Ready preview card strictly converges to 2 buttons (`取消` / `确定`), zero direct-send button.
+ * 3) Single-step undo bar (`已替换为整理后的需求 [撤销] [×]`) + server `/api/agy/draft/undo`.
  */
 class ComposerVoiceController(
     private val activity: Activity,
     private val scope: CoroutineScope,
+    private val cardComposer: LinearLayout,
     private val etMessage: EditText,
+    private val llComposerToolbar: LinearLayout,
+    private val tvDictationGestureHint: TextView,
     private val hsvComposerTools: HorizontalScrollView,
     private val llComposerTools: LinearLayout,
     private val btnVoiceDictate: ImageButton,
@@ -72,26 +79,28 @@ class ComposerVoiceController(
     private val barPolishPreview: LinearLayout,
     private val barDraftUndo: LinearLayout,
     private val requestMicPermission: () -> Unit,
+    private val onOpenVoiceModelDownload: () -> Unit,
     private val hostTagProvider: () -> HostTag,
     private val focusWtPidProvider: () -> Long,
     private val conversationIdProvider: () -> String,
-    private val canSendDirectProvider: () -> Boolean,
+    private val hasPendingImagesProvider: () -> Boolean,
+    private val hasPendingQuoteProvider: () -> Boolean,
+    private val isBusyImportingOrSendingProvider: () -> Boolean,
     private val onDictationActiveChanged: (Boolean) -> Unit,
-    private val onReplaceDraftText: (String) -> Unit,
-    private val onDirectSendText: (String) -> Unit
+    private val onReplaceDraftText: (String) -> Unit
 ) {
     private val dp = activity.resources.displayMetrics.density
     private val mainHandler = Handler(Looper.getMainLooper())
     private val engine = ComposerDictationEngine(activity, scope)
 
-    private var serverSttEnabled: Boolean = false
     private var serverPolishEnabled: Boolean = false
     private var sessionEpoch: Long = 0L
     private var statusFetchJob: Job? = null
     private var polishJob: Job? = null
     private var undoJob: Job? = null
     private var polishCooldownUntilMs: Long = 0L
-    private var polishCooldownEndRunnable: Runnable? = null
+    private var polishCooldownTickRunnable: Runnable? = null
+    private var polishLoadingEscalationRunnable: Runnable? = null
     private var justDictatedChars: Int = 0
     private var polishPulseActive: Boolean = false
     private var polishPulseAnimator: ValueAnimator? = null
@@ -102,6 +111,7 @@ class ComposerVoiceController(
     private var lastLoggedPolishLayoutSig: String? = null
     private var reconcileLabelPending: Boolean = false
     private var reconcilePreDrawRegistered: Boolean = false
+
     private val reconcileLabelRunnable = Runnable {
         reconcileLabelPending = false
         reconcilePolishLabelNow()
@@ -120,19 +130,21 @@ class ComposerVoiceController(
             if (btnPolishDraft.visibility == View.VISIBLE) {
                 scheduleReconcilePolishLabel()
             } else {
-                // Toolbar width changed while polish pill is hidden; reconcile cleanly on next show.
                 reconcileLabelPending = false
             }
         }
     }
 
-    // Dictation insertion tracking (inserts at cursor without clobbering existing draft)
+    // One-press hold-to-speak state (shared between empty EditText hold & compact mic hold)
     private var preDictationPrefix: String = ""
     private var preDictationSuffix: String = ""
     private var dictationCancelArmed: Boolean = false
-    private var pttModeActive: Boolean = false
-    private var pttStartRawY: Float = 0f
-    private var pttPressRunnable: Runnable? = null
+    private var holdRecordingActive: Boolean = false
+    private var holdStartRawX: Float = 0f
+    private var holdStartRawY: Float = 0f
+    private var holdPressRunnable: Runnable? = null
+    private var emptyHoldDownEligible: Boolean = false
+    private var pendingPermRetryFromHold: Boolean = false
 
     // Polish preview state
     private var currentPolishRaw: String = ""
@@ -146,15 +158,16 @@ class ComposerVoiceController(
     private var localUndoPreviousText: String? = null
     private var serverUndoAvailable: Boolean = false
 
-    // Dictation bar dynamic views
+    // Dictation status bar dynamic views (compact top strip inside composer card)
     private lateinit var tvDictStatusDot: View
     private lateinit var tvDictTimer: TextView
+    private lateinit var dictWaveBars: List<View>
     private lateinit var tvDictSourceBadge: TextView
-    private lateinit var tvDictPreview: TextView
-    private lateinit var btnDictCancel: TextView
-    private lateinit var btnDictDone: TextView
+    private lateinit var tvDictHoldNote: TextView
+    private lateinit var btnDictPermAction: TextView
+    private lateinit var btnDictPermClose: TextView
 
-    // Polish preview bar dynamic views
+    // Polish preview bar dynamic views (strictly 2 actions: 取消 / 确定)
     private lateinit var tvPolishTitle: TextView
     private lateinit var btnStyleStructured: TextView
     private lateinit var btnStyleConcise: TextView
@@ -164,9 +177,8 @@ class ComposerVoiceController(
     private lateinit var tvPolishOriginal: TextView
     private lateinit var tvPolishBody: TextView
     private lateinit var tvPolishError: TextView
-    private lateinit var btnPolishKeep: TextView
-    private lateinit var btnPolishReplace: TextView
-    private lateinit var btnPolishSend: TextView
+    private lateinit var btnPolishCancel: TextView
+    private lateinit var btnPolishConfirm: TextView
     private lateinit var btnPolishRetry: TextView
 
     // Undo bar dynamic views
@@ -186,12 +198,18 @@ class ComposerVoiceController(
 
     fun isDictating(): Boolean = engine.isRunning()
 
+    fun currentOfflineVoiceMode(): VoiceWave2Logic.OfflineComposerVoiceMode {
+        return VoiceWave2Logic.resolveOfflineComposerVoiceMode(
+            isVoiceBeta = VoicePluginProvider.isSupportedInBuild(),
+            hasSherpaInstalled = engine.isSherpaOfflineReady()
+        )
+    }
+
     fun refreshCapabilities(force: Boolean = false) {
         if (!force && statusFetchJob?.isActive == true) return
         val reqEpoch = sessionEpoch
         val tag = hostTagProvider()
         if (tag.hostId.isBlank()) {
-            serverSttEnabled = false
             serverPolishEnabled = false
             updateVisibility()
             return
@@ -205,7 +223,6 @@ class ComposerVoiceController(
                 return@launch
             }
             if (st != null) {
-                serverSttEnabled = st.sttEnabled
                 serverPolishEnabled = st.polishEnabled
             }
             updateVisibility()
@@ -213,12 +230,16 @@ class ComposerVoiceController(
     }
 
     fun onMicPermissionGranted() {
-        if (!engine.isRunning()) {
-            startDictationNow(ptt = false)
+        barDictation.visibility = View.GONE
+        if (pendingPermRetryFromHold) {
+            pendingPermRetryFromHold = false
+            Toast.makeText(activity, "已获得麦克风权限，长按输入框或麦克风即可离线语音转文字", Toast.LENGTH_SHORT).show()
         }
+        updateVisibility()
     }
 
     fun onMicPermissionDenied() {
+        pendingPermRetryFromHold = false
         showPermissionDeniedInlineBar()
     }
 
@@ -228,6 +249,7 @@ class ComposerVoiceController(
         localUndoPreviousText = null
         serverUndoAvailable = false
         btnUndoAction.isEnabled = true
+        btnUndoAction.text = "撤销"
         barDraftUndo.visibility = View.GONE
     }
 
@@ -283,15 +305,8 @@ class ComposerVoiceController(
 
     fun onSessionSwitched() {
         sessionEpoch++
-        polishPulseEndRunnable?.let { mainHandler.removeCallbacks(it) }
-        polishPulseEndRunnable = null
-        polishCooldownEndRunnable?.let { mainHandler.removeCallbacks(it) }
-        polishCooldownEndRunnable = null
-        pttPressRunnable?.let { mainHandler.removeCallbacks(it) }
-        pttPressRunnable = null
+        clearTimersAndHoldState()
         stopPolishGuidePulse()
-        pttModeActive = false
-        dictationCancelArmed = false
         engine.cancel()
         polishJob?.cancel()
         polishJob = null
@@ -302,8 +317,9 @@ class ComposerVoiceController(
         localUndoPreviousText = null
         serverUndoAvailable = false
         lastLoggedPolishLayoutSig = null
-        btnVoiceDictate.imageTintList = ColorStateList.valueOf(ContextCompat.getColor(activity, R.color.icon_secondary))
+        restoreComposerCardNormalChrome()
         btnUndoAction.isEnabled = true
+        btnUndoAction.text = "撤销"
         barDictation.visibility = View.GONE
         barPolishPreview.visibility = View.GONE
         barDraftUndo.visibility = View.GONE
@@ -313,23 +329,18 @@ class ComposerVoiceController(
     }
 
     fun onPauseOrStop() {
+        clearHoldPendingRunnable()
+        holdRecordingActive = false
+        dictationCancelArmed = false
+        etMessage.parent?.requestDisallowInterceptTouchEvent(false)
+        btnVoiceDictate.parent?.requestDisallowInterceptTouchEvent(false)
         if (!engine.isRunning()) return
-        if (engine.activeBackend() == VoiceWave2Logic.DictationBackend.SERVER_STT) {
-            // Never blindly upload half-recorded audio when going to background.
-            engine.cancel()
-        } else {
-            // For SHERPA_LOCAL / SYSTEM_SPEECH, finish cleanly to preserve partial text and release AudioRecord immediately.
-            engine.finish()
-        }
+        // Preserve partial on-device recognition and immediately release AudioRecord on background.
+        engine.finish()
     }
 
     fun dispose() {
-        polishPulseEndRunnable?.let { mainHandler.removeCallbacks(it) }
-        polishPulseEndRunnable = null
-        polishCooldownEndRunnable?.let { mainHandler.removeCallbacks(it) }
-        polishCooldownEndRunnable = null
-        pttPressRunnable?.let { mainHandler.removeCallbacks(it) }
-        pttPressRunnable = null
+        clearTimersAndHoldState()
         reconcileLabelPending = false
         unregisterReconcilePreDrawListener()
         hsvComposerTools.removeCallbacks(reconcileLabelRunnable)
@@ -342,27 +353,71 @@ class ComposerVoiceController(
         engine.release()
     }
 
-    fun updateVisibility() {
-        val backend = engine.resolveAvailableBackend(serverSttEnabled)
-        btnVoiceDictate.visibility = if (backend != VoiceWave2Logic.DictationBackend.UNAVAILABLE) View.VISIBLE else View.GONE
+    private fun clearHoldPendingRunnable() {
+        holdPressRunnable?.let { mainHandler.removeCallbacks(it) }
+        holdPressRunnable = null
+        emptyHoldDownEligible = false
+    }
 
+    private fun clearTimersAndHoldState() {
+        polishPulseEndRunnable?.let { mainHandler.removeCallbacks(it) }
+        polishPulseEndRunnable = null
+        polishCooldownTickRunnable?.let { mainHandler.removeCallbacks(it) }
+        polishCooldownTickRunnable = null
+        polishLoadingEscalationRunnable?.let { mainHandler.removeCallbacks(it) }
+        polishLoadingEscalationRunnable = null
+        clearHoldPendingRunnable()
+        holdRecordingActive = false
+        dictationCancelArmed = false
+    }
+
+    fun updateVisibility() {
+        val voiceMode = currentOfflineVoiceMode()
         val curText = etMessage.text?.toString().orEmpty()
+        val hasPayload = curText.trim().isNotEmpty() || hasPendingImagesProvider()
+        val dictating = engine.isRunning()
+
+        // Bottom toolbar stays INVISIBLE (never GONE) while dictating so active touch target keeps receiving MOVE/UP.
+        llComposerToolbar.visibility = if (dictating) View.INVISIBLE else View.VISIBLE
+        tvDictationGestureHint.visibility = if (dictating) View.VISIBLE else View.GONE
+
+        // Compact mic in toolbar: hidden on empty OFFLINE_READY (empty EditText IS the hold target);
+        // shown when text/images/quote exist (hold-to-append/reply) or when model download is needed (tap to download).
+        // Never flip btnVoiceDictate to GONE while dictating (would detach active touch target on hold-to-append).
+        val showCompactMic = VoiceWave2Logic.shouldShowCompactMicInToolbar(
+            voiceMode,
+            hasPayload || hasPendingQuoteProvider()
+        )
+        if (!dictating) {
+            btnVoiceDictate.visibility = if (showCompactMic) View.VISIBLE else View.GONE
+        }
+        btnVoiceDictate.contentDescription = when (voiceMode) {
+            VoiceWave2Logic.OfflineComposerVoiceMode.OFFLINE_READY -> "按住进行离线语音追加"
+            VoiceWave2Logic.OfflineComposerVoiceMode.NEEDS_MODEL_DOWNLOAD -> "下载离线语音模型"
+            VoiceWave2Logic.OfflineComposerVoiceMode.UNAVAILABLE -> "离线语音不可用"
+        }
+        btnVoiceDictate.alpha = if (voiceMode == VoiceWave2Logic.OfflineComposerVoiceMode.NEEDS_MODEL_DOWNLOAD) 0.72f else 1f
+
         val showPolish = VoiceWave2Logic.shouldShowPolishPill(
             polishEnabled = serverPolishEnabled,
             text = curText,
             justFinishedDictationChars = justDictatedChars
         )
-        val wantPolishVisible = showPolish || isPolishing
+        val wantPolishVisible = (showPolish || isPolishing) && !dictating
         btnPolishDraft.visibility = if (wantPolishVisible) View.VISIBLE else View.GONE
         val tooLong = VoiceWave2Logic.isPolishInputTooLong(curText)
         val now = SystemClock.elapsedRealtime()
-        val cooling = now < polishCooldownUntilMs
-        btnPolishDraft.isEnabled = !isPolishing && !tooLong && !cooling && !engine.isRunning()
+        val remCoolSec = if (now < polishCooldownUntilMs) {
+            ((polishCooldownUntilMs - now + 999L) / 1000L).toInt().coerceAtLeast(1)
+        } else 0
+        val cooling = remCoolSec > 0
+        btnPolishDraft.isEnabled = !isPolishing && !tooLong && !cooling && !dictating
         btnPolishDraft.alpha = if (btnPolishDraft.isEnabled) 1f else 0.55f
-        btnPolishDraft.contentDescription = "AI 一键整理需求"
+        btnPolishDraft.contentDescription = "AI 整理需求"
         btnPolishDraft.text = when {
             isPolishing -> "整理中…"
-            tooLong -> "超2000字"
+            tooLong -> "超 2000 字"
+            cooling -> "冷却 ${remCoolSec}s"
             polishCompactLabel -> "整理"
             else -> "整理需求"
         }
@@ -400,6 +455,7 @@ class ComposerVoiceController(
         if (btnPolishDraft.visibility != View.VISIBLE || isPolishing) return
         val curText = etMessage.text?.toString().orEmpty()
         if (VoiceWave2Logic.isPolishInputTooLong(curText)) return
+        if (SystemClock.elapsedRealtime() < polishCooldownUntilMs) return
         val availableW = hsvComposerTools.width - hsvComposerTools.paddingStart - hsvComposerTools.paddingEnd
         if (availableW <= 0) return
 
@@ -420,7 +476,6 @@ class ComposerVoiceController(
             siblingsW += cw + (lp?.marginStart ?: 0) + (lp?.marginEnd ?: 0)
         }
 
-        // Measure the full "整理需求" pill width accurately (icon + compoundDrawablePadding + padding + text).
         val iconW = btnPolishDraft.compoundDrawablesRelative[0]?.bounds?.width() ?: (13 * dp).toInt()
         val fullTextW = kotlin.math.ceil(btnPolishDraft.paint.measureText("整理需求").toDouble()).toInt()
         val fullPillW = btnPolishDraft.paddingStart + btnPolishDraft.paddingEnd +
@@ -480,14 +535,15 @@ class ComposerVoiceController(
 
     private fun applyPolishPillStyle(highlighted: Boolean, pulseAlpha: Float = 1f) {
         val night = ThemeHelper.isNightMode(activity)
-        val fg = Color.parseColor(if (night) "#A5B4FC" else "#4F46E5")
+        // WCAG AA tokens: Light #1D4ED8 on #EFF6FF (6.16:1); Dark #93C5FD on #172554 (8.15:1)
+        val fg = Color.parseColor(if (night) "#93C5FD" else "#1D4ED8")
         val bg = Color.parseColor(
-            if (highlighted) (if (night) "#3D6366F1" else "#E0E7FF")
-            else (if (night) "#266366F1" else "#EEF2FF")
+            if (highlighted) (if (night) "#1E3A8A" else "#DBEAFE")
+            else (if (night) "#172554" else "#EFF6FF")
         )
         val baseBorder = Color.parseColor(
-            if (highlighted) (if (night) "#818CF8" else "#4F46E5")
-            else (if (night) "#312E81" else "#C7D2FE")
+            if (highlighted) (if (night) "#60A5FA" else "#2563EB")
+            else (if (night) "#1E3A8A" else "#BFDBFE")
         )
         val border = if (highlighted) {
             val alphaInt = (pulseAlpha.coerceIn(0.45f, 1f) * 255f).toInt()
@@ -497,7 +553,6 @@ class ComposerVoiceController(
 
         val existingBg = polishPillBgDrawable
         if (existingBg != null && polishPillStyledNight == night) {
-            // Mutate GradientDrawable in-place during 60fps pulse animation without calling setBackground/requestLayout.
             existingBg.setColor(bg)
             existingBg.setStroke(strokePx, border)
             existingBg.invalidateSelf()
@@ -522,6 +577,7 @@ class ComposerVoiceController(
         polishPillStyledNight = night
         btnPolishDraft.minHeight = (44 * dp).toInt()
         btnPolishDraft.background = InsetDrawable(RippleDrawable(ColorStateList.valueOf(ripple), content, mask), 0, insetV, 0, insetV)
+        // Always restore padding AFTER setting InsetDrawable background!
         btnPolishDraft.setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
         btnPolishDraft.setTextColor(fg)
         UiFormatHelper.applyTintedChipStartIcon(btnPolishDraft, R.drawable.ic_voice_polish, fg, sizeDp = 13f, gapDp = 4f)
@@ -541,6 +597,49 @@ class ComposerVoiceController(
         }
     }
 
+    private fun hideIme() {
+        val imm = activity.getSystemService(Activity.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(etMessage.windowToken, 0)
+    }
+
+    private fun applyComposerCardRecordingChrome(cancelArmed: Boolean) {
+        val night = ThemeHelper.isNightMode(activity)
+        val cardFill = if (cancelArmed) {
+            Color.parseColor(if (night) "#3B1519" else "#FEF2F2")
+        } else {
+            ContextCompat.getColor(activity, R.color.bg_input)
+        }
+        val cardStroke = if (cancelArmed) {
+            Color.parseColor(if (night) "#FCA5A5" else "#B91C1C")
+        } else {
+            Color.parseColor("#2563EB")
+        }
+        cardComposer.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 18f * dp
+            setColor(cardFill)
+            setStroke((1.5f * dp).toInt().coerceAtLeast(2), cardStroke)
+        }
+        if (cancelArmed) {
+            tvDictationGestureHint.text = "松开手指，取消本次离线语音"
+            tvDictationGestureHint.setTextColor(Color.parseColor(if (night) "#FCA5A5" else "#B91C1C"))
+            tvDictHoldNote.text = "松手即取消"
+            tvDictHoldNote.setTextColor(Color.parseColor(if (night) "#FCA5A5" else "#B91C1C"))
+        } else {
+            tvDictationGestureHint.text = "松手完成转写 · 手指上滑取消"
+            tvDictationGestureHint.setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
+            tvDictHoldNote.text = "手指保持按住…"
+            tvDictHoldNote.setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
+        }
+    }
+
+    private fun restoreComposerCardNormalChrome() {
+        cardComposer.setBackgroundResource(R.drawable.bg_composer_card)
+        tvDictationGestureHint.visibility = View.GONE
+        llComposerToolbar.visibility = View.VISIBLE
+        btnVoiceDictate.imageTintList = ColorStateList.valueOf(ContextCompat.getColor(activity, R.color.icon_secondary))
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private fun bindInteractions() {
         btnPolishDraft.setOnClickListener {
@@ -552,68 +651,167 @@ class ComposerVoiceController(
             }
             if (SystemClock.elapsedRealtime() < polishCooldownUntilMs) {
                 val rem = ((polishCooldownUntilMs - SystemClock.elapsedRealtime() + 999L) / 1000L).coerceAtLeast(1L)
-                Toast.makeText(activity, "整理过于频繁，请 ${rem} 秒后重试", Toast.LENGTH_SHORT).show()
+                Toast.makeText(activity, "操作过于频繁，请 ${rem} 秒后重试", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
             startPolishRequest(rawText = raw, style = "structured", currentDraft = "")
         }
 
-        // TalkBack / accessibility click handler + single-tap Toggle target
-        btnVoiceDictate.setOnClickListener { v ->
-            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-            if (engine.isRunning()) {
-                engine.finish()
-            } else {
-                ensureMicPermissionAndStart(ptt = false)
+        // Empty-composer one-press hold-to-speak (>=220ms) — non-empty composer returns false to preserve system selection/paste.
+        etMessage.setOnTouchListener { v, event ->
+            val voiceMode = currentOfflineVoiceMode()
+            val curText = etMessage.text?.toString().orEmpty()
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    clearHoldPendingRunnable()
+                    holdRecordingActive = false
+                    dictationCancelArmed = false
+                    val eligible = VoiceWave2Logic.shouldAllowEmptyComposerLongPressVoice(
+                        voiceMode = voiceMode,
+                        draftText = curText,
+                        hasImages = hasPendingImagesProvider(),
+                        hasQuote = hasPendingQuoteProvider(),
+                        isSending = isBusyImportingOrSendingProvider(),
+                        isImportingImages = false,
+                        isDictating = engine.isRunning()
+                    )
+                    emptyHoldDownEligible = eligible
+                    if (eligible) {
+                        holdStartRawX = event.rawX
+                        holdStartRawY = event.rawY
+                        val r = Runnable {
+                            holdPressRunnable = null
+                            if (!emptyHoldDownEligible || activity.isFinishing || activity.isDestroyed) return@Runnable
+                            if (etMessage.text?.toString().orEmpty().isNotEmpty() ||
+                                hasPendingImagesProvider() ||
+                                hasPendingQuoteProvider()
+                            ) return@Runnable
+                            // Cancel EditText's native CheckForLongPress so Android never pops Paste/Selection menu at ~400ms!
+                            v.cancelLongPress()
+                            v.isPressed = false
+                            v.parent?.requestDisallowInterceptTouchEvent(true)
+                            v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                            hideIme()
+                            holdRecordingActive = true
+                            ensureMicPermissionAndStartOfflineHold()
+                        }
+                        holdPressRunnable = r
+                        mainHandler.postDelayed(r, 220L)
+                    }
+                    // Always return false on ACTION_DOWN so quick tap (<220ms) focuses EditText and opens keyboard naturally.
+                    false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (holdRecordingActive && engine.isRunning()) {
+                        val dy = holdStartRawY - event.rawY
+                        val wantCancel = dy >= (48 * dp)
+                        if (wantCancel != dictationCancelArmed) {
+                            dictationCancelArmed = wantCancel
+                            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                            applyComposerCardRecordingChrome(cancelArmed = wantCancel)
+                        }
+                        true
+                    } else if (emptyHoldDownEligible && holdPressRunnable != null) {
+                        val moveX = abs(event.rawX - holdStartRawX)
+                        val moveY = abs(event.rawY - holdStartRawY)
+                        if (moveX > 18 * dp || moveY > 18 * dp) {
+                            clearHoldPendingRunnable()
+                        }
+                        false
+                    } else {
+                        false
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    clearHoldPendingRunnable()
+                    if (holdRecordingActive) {
+                        v.parent?.requestDisallowInterceptTouchEvent(false)
+                        v.cancelLongPress()
+                        v.isPressed = false
+                        val wasCancel = dictationCancelArmed || event.actionMasked == MotionEvent.ACTION_CANCEL
+                        holdRecordingActive = false
+                        dictationCancelArmed = false
+                        if (engine.isRunning()) {
+                            if (wasCancel) engine.cancel() else engine.finish()
+                        }
+                        // Consume UP so Android does not open long-press context menu after release.
+                        true
+                    } else {
+                        false
+                    }
+                }
+                else -> false
             }
         }
 
-        // Supports BOTH single-tap Toggle (delegating to performClick) AND press-and-hold PTT (>=220ms) with swipe-up cancel (>48dp)
+        // Compact mic icon in toolbar (visible when text exists for hold-to-append, or when model needs download)
+        btnVoiceDictate.setOnClickListener { v ->
+            val mode = currentOfflineVoiceMode()
+            if (mode == VoiceWave2Logic.OfflineComposerVoiceMode.NEEDS_MODEL_DOWNLOAD) {
+                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                onOpenVoiceModelDownload()
+            } else if (mode == VoiceWave2Logic.OfflineComposerVoiceMode.OFFLINE_READY) {
+                Toast.makeText(activity, "按住麦克风说话，松手追加到输入框", Toast.LENGTH_SHORT).show()
+            }
+        }
+
         btnVoiceDictate.setOnTouchListener { v, event ->
+            val mode = currentOfflineVoiceMode()
+            if (mode != VoiceWave2Logic.OfflineComposerVoiceMode.OFFLINE_READY) {
+                // Delegate clicks cleanly to OnClickListener (e.g. NEEDS_MODEL_DOWNLOAD opens download settings).
+                return@setOnTouchListener false
+            }
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    pttStartRawY = event.rawY
-                    pttModeActive = false
+                    clearHoldPendingRunnable()
+                    holdStartRawX = event.rawX
+                    holdStartRawY = event.rawY
+                    holdRecordingActive = false
                     dictationCancelArmed = false
                     if (!engine.isRunning()) {
                         val r = Runnable {
-                            pttModeActive = true
+                            holdPressRunnable = null
+                            if (activity.isFinishing || activity.isDestroyed) return@Runnable
+                            v.parent?.requestDisallowInterceptTouchEvent(true)
                             v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                            ensureMicPermissionAndStart(ptt = true)
+                            hideIme()
+                            holdRecordingActive = true
+                            ensureMicPermissionAndStartOfflineHold()
                         }
-                        pttPressRunnable = r
-                        mainHandler.postDelayed(r, 220L)
+                        holdPressRunnable = r
+                        mainHandler.postDelayed(r, 150L)
                     }
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    if (pttModeActive && engine.isRunning()) {
-                        val dy = pttStartRawY - event.rawY
-                        val wantCancel = dy > (48 * dp)
+                    if (holdRecordingActive && engine.isRunning()) {
+                        val dy = holdStartRawY - event.rawY
+                        val wantCancel = dy >= (48 * dp)
                         if (wantCancel != dictationCancelArmed) {
                             dictationCancelArmed = wantCancel
                             v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                            updateDictationBarCancelHint(wantCancel)
+                            applyComposerCardRecordingChrome(cancelArmed = wantCancel)
+                        }
+                    } else if (holdPressRunnable != null) {
+                        val moveX = abs(event.rawX - holdStartRawX)
+                        val moveY = abs(event.rawY - holdStartRawY)
+                        if (moveX > 18 * dp || moveY > 18 * dp) {
+                            clearHoldPendingRunnable()
                         }
                     }
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    pttPressRunnable?.let { mainHandler.removeCallbacks(it) }
-                    pttPressRunnable = null
-                    if (pttModeActive) {
+                    clearHoldPendingRunnable()
+                    if (holdRecordingActive) {
+                        v.parent?.requestDisallowInterceptTouchEvent(false)
                         val wasCancel = dictationCancelArmed || event.actionMasked == MotionEvent.ACTION_CANCEL
-                        pttModeActive = false
+                        holdRecordingActive = false
                         dictationCancelArmed = false
                         if (engine.isRunning()) {
-                            if (wasCancel) {
-                                engine.cancel()
-                            } else {
-                                engine.finish()
-                            }
+                            if (wasCancel) engine.cancel() else engine.finish()
                         }
-                    } else if (event.actionMasked == MotionEvent.ACTION_UP && abs(event.rawY - pttStartRawY) < 24 * dp) {
-                        // Quick tap: delegate to OnClickListener for TalkBack consistency
+                    } else if (event.actionMasked == MotionEvent.ACTION_UP && abs(event.rawY - holdStartRawY) < 24 * dp) {
                         v.performClick()
                     }
                     true
@@ -623,17 +821,19 @@ class ComposerVoiceController(
         }
     }
 
-    private fun ensureMicPermissionAndStart(ptt: Boolean) {
+    private fun ensureMicPermissionAndStartOfflineHold() {
         val granted = ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
         if (!granted) {
+            holdRecordingActive = false
+            pendingPermRetryFromHold = true
             requestMicPermission()
             return
         }
-        startDictationNow(ptt)
+        startOfflineDictationNow()
     }
 
-    private fun startDictationNow(ptt: Boolean) {
+    private fun startOfflineDictationNow() {
         if (engine.isRunning()) return
         // Mutual exclusion with polish preview and stale draft-undo banner
         barPolishPreview.visibility = View.GONE
@@ -655,44 +855,16 @@ class ComposerVoiceController(
                 focusWtPidProvider() != reqPid ||
                 conversationIdProvider() != reqCid
 
-        val started = engine.start(
+        // Hard redline: strictly on-device SHERPA_LOCAL only, NEVER fallback to cloud STT!
+        val started = engine.startOfflineOnly(
             hostId = tag.hostId,
-            hostTag = tag,
-            focusWtPid = reqPid,
-            serverSttEnabled = serverSttEnabled,
             listener = object : ComposerDictationEngine.Listener {
                 override fun onStarted(backend: VoiceWave2Logic.DictationBackend, maxSeconds: Int) {
                     if (isStaleContext()) return
-                    applyDictationBarNormalTheme()
-                    barDictation.visibility = View.VISIBLE
+                    showRecordingDictationStrip()
+                    applyComposerCardRecordingChrome(cancelArmed = false)
                     tvDictTimer.text = "00:00"
-                    tvDictSourceBadge.text = when (backend) {
-                        VoiceWave2Logic.DictationBackend.SHERPA_LOCAL -> "端侧离线"
-                        VoiceWave2Logic.DictationBackend.SYSTEM_SPEECH -> "系统听写"
-                        VoiceWave2Logic.DictationBackend.SERVER_STT -> "语音转写"
-                        VoiceWave2Logic.DictationBackend.UNAVAILABLE -> ""
-                    }
-                    val night = ThemeHelper.isNightMode(activity)
-                    val isOffline = backend == VoiceWave2Logic.DictationBackend.SHERPA_LOCAL
-                    val badgeFg = Color.parseColor(
-                        if (isOffline) (if (night) "#34D399" else "#047857")
-                        else (if (night) "#A5B4FC" else "#4F46E5")
-                    )
-                    val badgeBg = Color.parseColor(
-                        if (isOffline) (if (night) "#2410B981" else "#ECFDF5")
-                        else (if (night) "#266366F1" else "#EEF2FF")
-                    )
-                    tvDictSourceBadge.setTextColor(badgeFg)
-                    tvDictSourceBadge.background = GradientDrawable().apply {
-                        cornerRadius = 999f * dp
-                        setColor(badgeBg)
-                    }
-                    tvDictPreview.text = if (ptt) "松手完成，上滑取消…" else "请直接说话…"
-                    btnDictDone.visibility = View.VISIBLE
-                    btnDictDone.text = "完成"
-                    btnDictDone.setOnClickListener { engine.finish() }
-                    btnDictCancel.text = "取消"
-                    btnDictCancel.setOnClickListener { engine.cancel() }
+                    tvDictSourceBadge.text = "离线识别"
                     btnVoiceDictate.imageTintList = ColorStateList.valueOf(ContextCompat.getColor(activity, R.color.status_red))
                     onDictationActiveChanged(true)
                     updateVisibility()
@@ -700,44 +872,51 @@ class ComposerVoiceController(
 
                 override fun onPartial(text: String) {
                     if (isStaleContext()) return
-                    if (!dictationCancelArmed) {
-                        tvDictPreview.ellipsize = TextUtils.TruncateAt.START
-                        tvDictPreview.text = text
-                    }
                     applyDictationTextIntoComposer(text)
                 }
 
                 override fun onLevel(level01: Float) {
                     if (isStaleContext()) return
-                    val scale = 0.85f + (level01.coerceIn(0f, 1f) * 0.5f)
+                    val norm = level01.coerceIn(0f, 1f)
+                    val scale = 0.85f + (norm * 0.45f)
                     tvDictStatusDot.scaleX = scale
                     tvDictStatusDot.scaleY = scale
+                    if (dictWaveBars.size >= 3) {
+                        val h0 = (5f + norm * 9f).coerceIn(4f, 15f)
+                        val h1 = (7f + norm * 12f).coerceIn(5f, 17f)
+                        val h2 = (4f + norm * 8f).coerceIn(4f, 14f)
+                        val heights = floatArrayOf(h0, h1, h2)
+                        for (i in 0 until 3) {
+                            val lp = dictWaveBars[i].layoutParams
+                            val nextH = (heights[i] * dp).toInt().coerceAtLeast(4)
+                            if (lp.height != nextH) {
+                                lp.height = nextH
+                                dictWaveBars[i].layoutParams = lp
+                            }
+                        }
+                    }
                 }
 
                 override fun onElapsedSeconds(elapsedSec: Int, warnCountdownSec: Int) {
                     if (isStaleContext()) return
                     val night = ThemeHelper.isNightMode(activity)
-                    if (warnCountdownSec > 0) {
-                        tvDictTimer.text = "剩 ${warnCountdownSec}s"
-                        tvDictTimer.setTextColor(Color.parseColor(if (night) "#FBBF24" else "#B45309"))
-                    } else {
-                        tvDictTimer.text = String.format(Locale.US, "%02d:%02d", elapsedSec / 60, elapsedSec % 60)
-                        tvDictTimer.setTextColor(Color.parseColor(if (night) "#F87171" else "#B91C1C"))
-                    }
+                    tvDictTimer.text = String.format(Locale.US, "%02d:%02d", elapsedSec / 60, elapsedSec % 60)
+                    tvDictTimer.setTextColor(Color.parseColor(if (night) "#F87171" else "#B91C1C"))
                 }
 
                 override fun onTranscribing() {
                     if (isStaleContext()) return
-                    tvDictPreview.text = "正在转写…"
-                    btnDictDone.visibility = View.GONE
+                    tvDictHoldNote.text = "正在完成转写…"
                 }
 
                 override fun onFinal(text: String, backend: VoiceWave2Logic.DictationBackend) {
-                    if (isStaleContext()) return
-                    btnVoiceDictate.imageTintList = ColorStateList.valueOf(ContextCompat.getColor(activity, R.color.icon_secondary))
+                    if (activity.isFinishing || activity.isDestroyed) return
+                    holdRecordingActive = false
+                    dictationCancelArmed = false
                     barDictation.visibility = View.GONE
+                    restoreComposerCardNormalChrome()
                     onDictationActiveChanged(false)
-                    if (text.isNotBlank()) {
+                    if (!isStaleContext() && text.isNotBlank()) {
                         applyDictationTextIntoComposer(text)
                         justDictatedChars = text.codePointCount(0, text.length)
                         schedulePolishGuidePulse()
@@ -746,42 +925,36 @@ class ComposerVoiceController(
                 }
 
                 override fun onError(message: String, canRetry: Boolean) {
-                    if (isStaleContext()) return
-                    btnVoiceDictate.imageTintList = ColorStateList.valueOf(ContextCompat.getColor(activity, R.color.icon_secondary))
+                    if (activity.isFinishing || activity.isDestroyed) return
+                    holdRecordingActive = false
+                    dictationCancelArmed = false
+                    barDictation.visibility = View.GONE
+                    restoreComposerCardNormalChrome()
                     onDictationActiveChanged(false)
-                    if (canRetry && engine.hasRetryableServerAudio()) {
-                        barDictation.visibility = View.VISIBLE
-                        tvDictPreview.ellipsize = TextUtils.TruncateAt.END
-                        tvDictPreview.text = message
-                        btnDictDone.visibility = View.VISIBLE
-                        btnDictDone.text = "重试"
-                        btnDictDone.setOnClickListener {
-                            if (!isStaleContext()) engine.retryLastServerStt(this)
-                        }
-                        btnDictCancel.text = "关闭"
-                        btnDictCancel.setOnClickListener {
-                            engine.cancel()
-                            barDictation.visibility = View.GONE
-                        }
-                    } else {
-                        barDictation.visibility = View.GONE
+                    if (!isStaleContext()) {
                         Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
                     }
                     updateVisibility()
                 }
 
                 override fun onCancelled() {
-                    if (isStaleContext()) return
-                    btnVoiceDictate.imageTintList = ColorStateList.valueOf(ContextCompat.getColor(activity, R.color.icon_secondary))
+                    if (activity.isFinishing || activity.isDestroyed) return
+                    holdRecordingActive = false
+                    dictationCancelArmed = false
                     barDictation.visibility = View.GONE
-                    // Restore pre-dictation text cleanly without polluting existing draft
-                    onReplaceDraftText(preDictationPrefix + preDictationSuffix)
+                    restoreComposerCardNormalChrome()
+                    if (!isStaleContext()) {
+                        onReplaceDraftText(preDictationPrefix + preDictationSuffix)
+                    }
                     onDictationActiveChanged(false)
                     updateVisibility()
                 }
             }
         )
         if (!started) {
+            holdRecordingActive = false
+            dictationCancelArmed = false
+            restoreComposerCardNormalChrome()
             onDictationActiveChanged(false)
         }
     }
@@ -821,36 +994,59 @@ class ComposerVoiceController(
                 start()
             }
         } else {
-            // Reduced-motion fallback: static bold indigo border for 3s
             applyPolishPillStyle(highlighted = true, pulseAlpha = 1f)
         }
-        // Only ends the 3s pulse highlight; keeps justDictatedChars so 10-14 char post-dictation pill stays visible until cleared/sent/polished!
         val r = Runnable {
             polishPulseEndRunnable = null
             stopPolishGuidePulse()
             updateVisibility()
         }
         polishPulseEndRunnable = r
-        mainHandler.postDelayed(r, 3_000L)
+        mainHandler.postDelayed(r, 2_500L)
+    }
+
+    private fun showRecordingDictationStrip() {
+        val night = ThemeHelper.isNightMode(activity)
+        barDictation.background = null
+        barDictation.visibility = View.VISIBLE
+        tvDictStatusDot.visibility = View.VISIBLE
+        tvDictTimer.visibility = View.VISIBLE
+        for (b in dictWaveBars) b.visibility = View.VISIBLE
+        tvDictSourceBadge.visibility = View.VISIBLE
+        tvDictSourceBadge.text = "离线识别"
+        tvDictSourceBadge.setTextColor(Color.parseColor(if (night) "#6EE7B7" else "#047857"))
+        tvDictSourceBadge.background = GradientDrawable().apply {
+            cornerRadius = 999f * dp
+            setColor(Color.parseColor(if (night) "#0D2B22" else "#ECFDF5"))
+        }
+        tvDictHoldNote.visibility = View.VISIBLE
+        tvDictHoldNote.gravity = Gravity.END or Gravity.CENTER_VERTICAL
+        tvDictHoldNote.text = "手指保持按住…"
+        tvDictHoldNote.setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
+        btnDictPermAction.visibility = View.GONE
+        btnDictPermClose.visibility = View.GONE
     }
 
     private fun showPermissionDeniedInlineBar() {
         val night = ThemeHelper.isNightMode(activity)
         barPolishPreview.visibility = View.GONE
-        applyDictationBarNormalTheme()
-        barDictation.visibility = View.VISIBLE
-        tvDictTimer.text = "无权限"
-        tvDictSourceBadge.text = "麦克风"
-        tvDictSourceBadge.setTextColor(Color.parseColor(if (night) "#F87171" else "#B91C1C"))
-        tvDictSourceBadge.background = GradientDrawable().apply {
-            cornerRadius = 999f * dp
-            setColor(Color.parseColor(if (night) "#29EF4444" else "#FEE2E2"))
+        barDictation.background = GradientDrawable().apply {
+            cornerRadius = 10f * dp
+            setColor(Color.parseColor(if (night) "#3B1519" else "#FEF2F2"))
+            setStroke((1 * dp).toInt().coerceAtLeast(1), Color.parseColor(if (night) "#7F1D1D" else "#FECACA"))
         }
-        tvDictPreview.ellipsize = TextUtils.TruncateAt.END
-        tvDictPreview.text = "需要麦克风权限以使用语音听写"
-        btnDictDone.visibility = View.VISIBLE
-        btnDictDone.text = "去开启"
-        btnDictDone.setOnClickListener {
+        barDictation.visibility = View.VISIBLE
+        tvDictStatusDot.visibility = View.GONE
+        tvDictTimer.visibility = View.GONE
+        for (b in dictWaveBars) b.visibility = View.GONE
+        tvDictSourceBadge.visibility = View.GONE
+        tvDictHoldNote.visibility = View.VISIBLE
+        tvDictHoldNote.gravity = Gravity.START or Gravity.CENTER_VERTICAL
+        tvDictHoldNote.text = "需要麦克风权限才能使用离线语音转文字"
+        tvDictHoldNote.setTextColor(Color.parseColor(if (night) "#FCA5A5" else "#B91C1C"))
+        btnDictPermAction.visibility = View.VISIBLE
+        btnDictPermAction.text = "去开启"
+        btnDictPermAction.setOnClickListener {
             barDictation.visibility = View.GONE
             runCatching {
                 activity.startActivity(
@@ -860,22 +1056,38 @@ class ComposerVoiceController(
                 )
             }
         }
-        btnDictCancel.text = "关闭"
-        btnDictCancel.setOnClickListener { barDictation.visibility = View.GONE }
+        btnDictPermClose.visibility = View.VISIBLE
+        btnDictPermClose.text = "关闭"
+        btnDictPermClose.setOnClickListener { barDictation.visibility = View.GONE }
     }
 
-    private fun updateDictationBarCancelHint(armed: Boolean) {
-        if (armed) {
-            tvDictPreview.text = "松手取消本次录音（保留原草稿）"
-        } else {
-            tvDictPreview.text = "松手完成，上滑取消…"
+    private fun schedulePolishCooldownTicker() {
+        polishCooldownTickRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = object : Runnable {
+            override fun run() {
+                if (activity.isFinishing || activity.isDestroyed) return
+                updateVisibility()
+                if (SystemClock.elapsedRealtime() < polishCooldownUntilMs) {
+                    mainHandler.postDelayed(this, 1000L)
+                } else {
+                    polishCooldownTickRunnable = null
+                }
+            }
         }
+        polishCooldownTickRunnable = r
+        mainHandler.postDelayed(r, 1000L)
+    }
+
+    private fun cancelPolishLoadingEscalation() {
+        polishLoadingEscalationRunnable?.let { mainHandler.removeCallbacks(it) }
+        polishLoadingEscalationRunnable = null
     }
 
     private fun startPolishRequest(rawText: String, style: String, currentDraft: String) {
         if (isPolishing) return
         stopPolishGuidePulse()
         dismissDraftUndoState()
+        cancelPolishLoadingEscalation()
         justDictatedChars = 0
         polishJob?.cancel()
         isPolishing = true
@@ -900,20 +1112,24 @@ class ComposerVoiceController(
                     currentDraft = currentDraft,
                     hostTag = tag
                 )
-                if (activity.isFinishing || activity.isDestroyed ||
-                    sessionEpoch != reqEpoch ||
-                    hostTagProvider().epoch != tag.epoch ||
+                if (activity.isFinishing || activity.isDestroyed || sessionEpoch != reqEpoch) return@launch
+                if (hostTagProvider().epoch != tag.epoch ||
                     focusWtPidProvider() != pid ||
                     conversationIdProvider() != cid
                 ) {
+                    cancelPolishLoadingEscalation()
+                    isPolishing = false
+                    barPolishPreview.visibility = View.GONE
+                    updateVisibility()
                     return@launch
                 }
+                cancelPolishLoadingEscalation()
                 isPolishing = false
                 when (res) {
                     is VoicePolishFetchResult.Ok -> {
                         if (res.polishedText.isBlank() || res.polishedText.trim() == rawText.trim()) {
                             barPolishPreview.visibility = View.GONE
-                            Toast.makeText(activity, "当前表述已经很清晰，无需整理", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(activity, "当前表述已较清晰，无需调整", Toast.LENGTH_SHORT).show()
                         } else {
                             currentPolishText = res.polishedText
                             currentPolishStyle = res.style
@@ -930,15 +1146,7 @@ class ComposerVoiceController(
                             Toast.makeText(activity, pres.message, Toast.LENGTH_SHORT).show()
                         } else if (pres.cooldownSec > 0) {
                             polishCooldownUntilMs = SystemClock.elapsedRealtime() + pres.cooldownSec * 1000L
-                            polishCooldownEndRunnable?.let { mainHandler.removeCallbacks(it) }
-                            val r = Runnable {
-                                polishCooldownEndRunnable = null
-                                if (!activity.isFinishing && !activity.isDestroyed) {
-                                    updateVisibility()
-                                }
-                            }
-                            polishCooldownEndRunnable = r
-                            mainHandler.postDelayed(r, pres.cooldownSec * 1000L + 50L)
+                            schedulePolishCooldownTicker()
                             barPolishPreview.visibility = View.GONE
                             Toast.makeText(activity, pres.message, Toast.LENGTH_SHORT).show()
                         } else if (pres.retryable) {
@@ -950,17 +1158,21 @@ class ComposerVoiceController(
                     }
                 }
             } catch (e: CancellationException) {
-                if (sessionEpoch == reqEpoch) isPolishing = false
+                if (sessionEpoch == reqEpoch) {
+                    cancelPolishLoadingEscalation()
+                    isPolishing = false
+                }
                 throw e
             } catch (t: Throwable) {
                 if (sessionEpoch == reqEpoch) {
+                    cancelPolishLoadingEscalation()
                     isPolishing = false
                     if (t !is HostSwitchingException && !activity.isFinishing && !activity.isDestroyed &&
                         hostTagProvider().epoch == tag.epoch &&
                         focusWtPidProvider() == pid &&
                         conversationIdProvider() == cid
                     ) {
-                        renderPolishError(t.message?.take(80) ?: "整理失败，已保留原文")
+                        renderPolishError("需求整理服务暂时不可用，已保留原内容，请稍后重试")
                     }
                 }
             } finally {
@@ -973,71 +1185,77 @@ class ComposerVoiceController(
 
     private fun renderPolishLoading(style: String) {
         barPolishPreview.visibility = View.VISIBLE
-        syncPolishStylePills(style)
-        btnStyleStructured.visibility = View.GONE
-        btnStyleConcise.visibility = View.GONE
+        syncPolishStylePills(style, enabled = false)
+        btnStyleStructured.visibility = View.VISIBLE
+        btnStyleConcise.visibility = View.VISIBLE
         btnToggleOriginal.visibility = View.GONE
         tvPolishTitle.text = "正在整理需求…"
         tvPolishTerms.visibility = View.GONE
         tvPolishOriginal.visibility = View.GONE
         tvPolishError.visibility = View.GONE
         tvPolishBody.visibility = View.VISIBLE
-        tvPolishBody.text = "正在去口水词并提炼清晰结构，请稍候…"
-        btnPolishKeep.visibility = View.VISIBLE
-        btnPolishKeep.text = "取消"
-        btnPolishKeep.setOnClickListener {
+        tvPolishBody.text = VoiceWave2Logic.polishLoadingSubtitle(style, elapsedMs = 0L)
+
+        // Honest 2-tier progression: after 3s switch to gentle reassurance without faking backend stages.
+        cancelPolishLoadingEscalation()
+        val reqEpoch = sessionEpoch
+        val esc = Runnable {
+            polishLoadingEscalationRunnable = null
+            if (!isPolishing || sessionEpoch != reqEpoch || activity.isFinishing || activity.isDestroyed) return@Runnable
+            tvPolishBody.text = VoiceWave2Logic.polishLoadingSubtitle(style, elapsedMs = 3_000L)
+        }
+        polishLoadingEscalationRunnable = esc
+        mainHandler.postDelayed(esc, 3_000L)
+
+        btnPolishCancel.visibility = View.VISIBLE
+        btnPolishCancel.text = "取消"
+        btnPolishCancel.contentDescription = "取消需求整理"
+        btnPolishCancel.setOnClickListener {
+            cancelPolishLoadingEscalation()
             polishJob?.cancel()
             isPolishing = false
             barPolishPreview.visibility = View.GONE
             updateVisibility()
         }
-        btnPolishReplace.visibility = View.GONE
-        btnPolishSend.visibility = View.GONE
+        btnPolishConfirm.visibility = View.GONE
         btnPolishRetry.visibility = View.GONE
     }
 
     private fun renderPolishReady() {
         barPolishPreview.visibility = View.VISIBLE
-        syncPolishStylePills(currentPolishStyle)
+        syncPolishStylePills(currentPolishStyle, enabled = true)
         btnStyleStructured.visibility = View.VISIBLE
         btnStyleConcise.visibility = View.VISIBLE
         btnToggleOriginal.visibility = View.VISIBLE
-        tvPolishTitle.text = "已整理"
+        val compact = activity.resources.configuration.screenWidthDp < 360
+        tvPolishTitle.text = if (compact) "已整理" else "需求已整理"
         if (currentPolishTerms.isNotEmpty()) {
             tvPolishTerms.text = "已校准术语：${currentPolishTerms.joinToString("、")}"
             tvPolishTerms.visibility = View.VISIBLE
         } else {
             tvPolishTerms.visibility = View.GONE
         }
-        tvPolishOriginal.text = "原文：$currentPolishRaw"
+        tvPolishOriginal.text = "整理前原文：$currentPolishRaw"
         tvPolishOriginal.visibility = if (showingOriginalInPreview) View.VISIBLE else View.GONE
         btnToggleOriginal.text = if (showingOriginalInPreview) "收起原文 ▴" else "查看原文 ▾"
         tvPolishError.visibility = View.GONE
         tvPolishBody.visibility = View.VISIBLE
         tvPolishBody.text = currentPolishText
 
-        val compact = activity.resources.configuration.screenWidthDp < 380
-        btnPolishKeep.visibility = View.VISIBLE
-        btnPolishKeep.text = if (compact) "留原文" else "保留原文"
-        btnPolishKeep.setOnClickListener { barPolishPreview.visibility = View.GONE }
+        // Strictly converge to 2 buttons (取消 / 确定) — zero direct-send button!
+        btnPolishCancel.visibility = View.VISIBLE
+        btnPolishCancel.text = "取消"
+        btnPolishCancel.contentDescription = "取消并保留原文"
+        btnPolishCancel.setOnClickListener { barPolishPreview.visibility = View.GONE }
 
-        btnPolishReplace.visibility = View.VISIBLE
-        btnPolishReplace.text = if (compact) "替换" else "替换输入框"
-        btnPolishReplace.setOnClickListener {
+        btnPolishConfirm.visibility = View.VISIBLE
+        btnPolishConfirm.text = "确定"
+        btnPolishConfirm.contentDescription = "采用整理结果替换输入框"
+        btnPolishConfirm.setOnClickListener {
             localUndoPreviousText = etMessage.text?.toString().orEmpty()
             onReplaceDraftText(currentPolishText)
             barPolishPreview.visibility = View.GONE
             showUndoBar("已替换为整理后的需求")
-        }
-
-        val canSend = canSendDirectProvider()
-        btnPolishSend.visibility = if (canSend) View.VISIBLE else View.GONE
-        btnPolishSend.text = if (compact) "发送" else "直接发送"
-        btnPolishSend.setOnClickListener {
-            val toSend = currentPolishText
-            barPolishPreview.visibility = View.GONE
-            dismissDraftUndoState()
-            onDirectSendText(toSend)
         }
         btnPolishRetry.visibility = View.GONE
     }
@@ -1053,11 +1271,11 @@ class ComposerVoiceController(
         tvPolishBody.visibility = View.GONE
         tvPolishError.visibility = View.VISIBLE
         tvPolishError.text = errMsg
-        btnPolishKeep.visibility = View.VISIBLE
-        btnPolishKeep.text = "关闭"
-        btnPolishKeep.setOnClickListener { barPolishPreview.visibility = View.GONE }
-        btnPolishReplace.visibility = View.GONE
-        btnPolishSend.visibility = View.GONE
+        btnPolishCancel.visibility = View.VISIBLE
+        btnPolishCancel.text = "关闭"
+        btnPolishCancel.contentDescription = "关闭错误提示"
+        btnPolishCancel.setOnClickListener { barPolishPreview.visibility = View.GONE }
+        btnPolishConfirm.visibility = View.GONE
         btnPolishRetry.visibility = View.VISIBLE
         btnPolishRetry.setOnClickListener {
             startPolishRequest(currentPolishRaw, currentPolishStyle, "")
@@ -1066,6 +1284,8 @@ class ComposerVoiceController(
 
     private fun showUndoBar(label: String) {
         tvUndoHint.text = label
+        btnUndoAction.text = "撤销"
+        btnUndoAction.isEnabled = true
         barDraftUndo.visibility = View.VISIBLE
     }
 
@@ -1088,6 +1308,7 @@ class ComposerVoiceController(
         val cid = conversationIdProvider()
         undoJob?.cancel()
         btnUndoAction.isEnabled = false
+        btnUndoAction.text = "撤销中…"
         undoJob = scope.launch {
             try {
                 val res = AgyChatApp.instance.api.undoSessionDraft(pid, cid, tag)
@@ -1104,7 +1325,7 @@ class ComposerVoiceController(
                         serverUndoAvailable = false
                         barDraftUndo.visibility = View.GONE
                         onReplaceDraftText(res.draftText)
-                        Toast.makeText(activity, "已撤销上一次草稿更新", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(activity, "已恢复整理前原文", Toast.LENGTH_SHORT).show()
                     }
                     is DraftUndoFetchResult.NoUndoSnapshot -> {
                         serverUndoAvailable = false
@@ -1119,19 +1340,9 @@ class ComposerVoiceController(
             } finally {
                 if (sessionEpoch == reqEpoch && !activity.isFinishing && !activity.isDestroyed) {
                     btnUndoAction.isEnabled = true
+                    btnUndoAction.text = "撤销"
                 }
             }
-        }
-    }
-
-    private fun applyDictationBarNormalTheme() {
-        val night = ThemeHelper.isNightMode(activity)
-        val fill = Color.parseColor(if (night) "#29EF4444" else "#FEF2F2")
-        val stroke = Color.parseColor(if (night) "#7F1D1D" else "#FECACA")
-        barDictation.background = GradientDrawable().apply {
-            cornerRadius = 10f * dp
-            setColor(fill)
-            setStroke((1 * dp).toInt().coerceAtLeast(1), stroke)
         }
     }
 
@@ -1140,14 +1351,13 @@ class ComposerVoiceController(
         barDictation.removeAllViews()
         barDictation.orientation = LinearLayout.HORIZONTAL
         barDictation.gravity = Gravity.CENTER_VERTICAL
-        barDictation.minimumHeight = (44 * dp).toInt()
-        barDictation.setPadding((10 * dp).toInt(), (4 * dp).toInt(), (6 * dp).toInt(), (4 * dp).toInt())
-        applyDictationBarNormalTheme()
+        barDictation.minimumHeight = (36 * dp).toInt()
+        barDictation.setPadding((10 * dp).toInt(), (4 * dp).toInt(), (10 * dp).toInt(), (2 * dp).toInt())
 
         tvDictStatusDot = View(activity).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor(if (night) "#F87171" else "#B91C1C"))
+                setColor(Color.parseColor(if (night) "#F87171" else "#DC2626"))
             }
         }
         tvDictTimer = TextView(activity).apply {
@@ -1157,22 +1367,38 @@ class ComposerVoiceController(
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor(if (night) "#F87171" else "#B91C1C"))
         }
+        val waveTint = Color.parseColor("#2563EB")
+        dictWaveBars = List(3) { idx ->
+            View(activity).apply {
+                background = GradientDrawable().apply {
+                    cornerRadius = 2f * dp
+                    setColor(waveTint)
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    (2.5f * dp).toInt().coerceAtLeast(2),
+                    ((if (idx == 1) 11 else 7) * dp).toInt()
+                ).apply {
+                    marginEnd = (2 * dp).toInt()
+                }
+            }
+        }
         tvDictSourceBadge = TextView(activity).apply {
-            text = "语音转写"
+            text = "离线识别"
             textSize = 10.5f
             setTypeface(null, Typeface.BOLD)
-            setPadding((6 * dp).toInt(), (2 * dp).toInt(), (6 * dp).toInt(), (2 * dp).toInt())
+            setPadding((7 * dp).toInt(), (2 * dp).toInt(), (7 * dp).toInt(), (2 * dp).toInt())
         }
-        tvDictPreview = TextView(activity).apply {
-            textSize = 12.5f
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.START
-            setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
+        tvDictHoldNote = TextView(activity).apply {
+            textSize = 11.5f
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
         }
         val ripple = ContextCompat.getColor(activity, R.color.fed_ripple_blue)
         val insetV = (4 * dp).toInt()
-        btnDictCancel = TextView(activity).apply {
-            text = "取消"
+        btnDictPermClose = TextView(activity).apply {
+            text = "关闭"
             textSize = 12f
             gravity = Gravity.CENTER
             minHeight = (44 * dp).toInt()
@@ -1181,9 +1407,10 @@ class ComposerVoiceController(
             setPadding((8 * dp).toInt(), (8 * dp).toInt(), (8 * dp).toInt(), (8 * dp).toInt())
             isClickable = true
             isFocusable = true
+            visibility = View.GONE
         }
-        btnDictDone = TextView(activity).apply {
-            text = "完成"
+        btnDictPermAction = TextView(activity).apply {
+            text = "去开启"
             textSize = 12f
             setTypeface(null, Typeface.BOLD)
             gravity = Gravity.CENTER
@@ -1193,25 +1420,34 @@ class ComposerVoiceController(
             setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
             isClickable = true
             isFocusable = true
+            visibility = View.GONE
         }
 
-        barDictation.addView(tvDictStatusDot, LinearLayout.LayoutParams((8 * dp).toInt(), (8 * dp).toInt()).apply { marginEnd = (6 * dp).toInt() })
+        barDictation.addView(tvDictStatusDot, LinearLayout.LayoutParams((7 * dp).toInt(), (7 * dp).toInt()).apply { marginEnd = (6 * dp).toInt() })
         barDictation.addView(tvDictTimer, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (6 * dp).toInt() })
+        val waveRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            for (b in dictWaveBars) addView(b)
+        }
+        barDictation.addView(waveRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (18 * dp).toInt()).apply { marginEnd = (6 * dp).toInt() })
         barDictation.addView(tvDictSourceBadge, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (6 * dp).toInt() })
-        barDictation.addView(tvDictPreview, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (4 * dp).toInt() })
-        barDictation.addView(btnDictCancel)
-        barDictation.addView(btnDictDone, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = (4 * dp).toInt() })
+        barDictation.addView(tvDictHoldNote, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (4 * dp).toInt() })
+        barDictation.addView(btnDictPermClose)
+        barDictation.addView(btnDictPermAction, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = (4 * dp).toInt() })
     }
 
-    private fun syncPolishStylePills(activeStyle: String) {
+    private fun syncPolishStylePills(activeStyle: String, enabled: Boolean = true) {
         val night = ThemeHelper.isNightMode(activity)
-        val selBg = Color.parseColor(if (night) "#4F46E5" else "#4F46E5")
-        val unselBg = Color.parseColor(if (night) "#1E293B" else "#E8EEF6")
-        val unselFg = Color.parseColor(if (night) "#CBD5E1" else "#475569")
+        val selBg = Color.parseColor("#2563EB")
+        val unselBg = Color.parseColor(if (night) "#1E293B" else "#F1F5F9")
+        val unselFg = Color.parseColor(if (night) "#CBD5E1" else "#334155")
         val ripple = ContextCompat.getColor(activity, R.color.fed_ripple_blue)
         val insetV = (6 * dp).toInt()
         val isStruct = activeStyle != "concise"
 
+        btnStyleStructured.isEnabled = enabled
+        btnStyleStructured.alpha = if (enabled) 1f else 0.65f
         btnStyleStructured.minHeight = (44 * dp).toInt()
         btnStyleStructured.gravity = Gravity.CENTER
         btnStyleStructured.setTextColor(if (isStruct) Color.WHITE else unselFg)
@@ -1221,6 +1457,8 @@ class ComposerVoiceController(
         )
         btnStyleStructured.setPadding((10 * dp).toInt(), (9 * dp).toInt(), (10 * dp).toInt(), (9 * dp).toInt())
 
+        btnStyleConcise.isEnabled = enabled
+        btnStyleConcise.alpha = if (enabled) 1f else 0.65f
         btnStyleConcise.minHeight = (44 * dp).toInt()
         btnStyleConcise.gravity = Gravity.CENTER
         btnStyleConcise.setTextColor(if (!isStruct) Color.WHITE else unselFg)
@@ -1234,12 +1472,13 @@ class ComposerVoiceController(
     private fun buildPolishPreviewBarUi() {
         val night = ThemeHelper.isNightMode(activity)
         val cardBg = Color.parseColor(if (night) "#171F33" else "#F5F7FF")
-        val cardBorder = Color.parseColor(if (night) "#312E81" else "#C7D2FE")
-        val titleFg = Color.parseColor(if (night) "#C7D2FE" else "#3730A3")
+        val cardBorder = Color.parseColor(if (night) "#1E3A8A" else "#BFDBFE")
+        val titleFg = Color.parseColor(if (night) "#93C5FD" else "#1D4ED8")
         val bodyFg = Color.parseColor(if (night) "#F0F4F8" else "#0F172A")
-        val metaFg = Color.parseColor(if (night) "#94A3B8" else "#55657B")
-        val secBtnBg = Color.parseColor(if (night) "#1E293B" else "#E8EEF6")
-        val secBtnFg = Color.parseColor(if (night) "#E2E8F0" else "#1E293B")
+        val metaFg = Color.parseColor(if (night) "#94A3B8" else "#475569")
+        // WCAG AA tokens: Light #334155/#F1F5F9 (9.45:1); Dark #CBD5E1/#1E293B (9.85:1)
+        val secBtnBg = Color.parseColor(if (night) "#1E293B" else "#F1F5F9")
+        val secBtnFg = Color.parseColor(if (night) "#CBD5E1" else "#334155")
         val ripple = ContextCompat.getColor(activity, R.color.fed_ripple_blue)
 
         barPolishPreview.removeAllViews()
@@ -1254,7 +1493,7 @@ class ComposerVoiceController(
         val stripeInsetV = (9 * dp).toInt().coerceAtLeast(6)
         val accentStripe = GradientDrawable().apply {
             cornerRadius = 2f * dp
-            setColor(Color.parseColor(if (night) "#818CF8" else "#4F46E5"))
+            setColor(Color.parseColor(if (night) "#60A5FA" else "#2563EB"))
         }
         barPolishPreview.background = LayerDrawable(arrayOf(baseCard, accentStripe)).apply {
             setLayerWidth(1, stripeW)
@@ -1279,7 +1518,7 @@ class ComposerVoiceController(
             addView(leftHeaderRow)
         }
         tvPolishTitle = TextView(activity).apply {
-            text = "已整理"
+            text = "需求已整理"
             textSize = 12.5f
             setTypeface(null, Typeface.BOLD)
             setTextColor(titleFg)
@@ -1343,6 +1582,7 @@ class ComposerVoiceController(
             isClickable = true
             isFocusable = true
             setOnClickListener {
+                cancelPolishLoadingEscalation()
                 polishJob?.cancel()
                 isPolishing = false
                 barPolishPreview.visibility = View.GONE
@@ -1403,7 +1643,7 @@ class ComposerVoiceController(
 
         val actionRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
         }
         val insetV = (4 * dp).toInt()
         fun makeActionBtn(label: String, fill: Int, fg: Int): TextView = TextView(activity).apply {
@@ -1411,24 +1651,23 @@ class ComposerVoiceController(
             textSize = 12.5f
             setTypeface(null, Typeface.BOLD)
             gravity = Gravity.CENTER
+            minWidth = (72 * dp).toInt()
             minHeight = (44 * dp).toInt()
             setTextColor(fg)
             background = InsetDrawable(createOpaqueRipple(fill, cornerRadiusDp = 9f, rippleColor = ripple), 0, insetV, 0, insetV)
-            setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
+            setPadding((16 * dp).toInt(), (8 * dp).toInt(), (16 * dp).toInt(), (8 * dp).toInt())
             isClickable = true
             isFocusable = true
         }
-        btnPolishKeep = makeActionBtn("保留原文", secBtnBg, secBtnFg)
-        btnPolishReplace = makeActionBtn("替换输入框", Color.parseColor("#2563EB"), Color.WHITE)
-        btnPolishSend = makeActionBtn("直接发送", Color.parseColor("#047857"), Color.WHITE)
+        btnPolishCancel = makeActionBtn("取消", secBtnBg, secBtnFg)
+        btnPolishConfirm = makeActionBtn("确定", Color.parseColor("#2563EB"), Color.WHITE)
         btnPolishRetry = makeActionBtn("重试", Color.parseColor("#2563EB"), Color.WHITE).apply { visibility = View.GONE }
 
-        actionRow.addView(btnPolishKeep, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (6 * dp).toInt() })
-        actionRow.addView(btnPolishReplace, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f).apply { marginEnd = (6 * dp).toInt() })
-        actionRow.addView(btnPolishSend, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        actionRow.addView(btnPolishRetry, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        actionRow.addView(btnPolishCancel, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (8 * dp).toInt() })
+        actionRow.addView(btnPolishConfirm, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        actionRow.addView(btnPolishRetry, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         barPolishPreview.addView(actionRow)
-        syncPolishStylePills("structured")
+        syncPolishStylePills("structured", enabled = true)
     }
 
     private fun buildDraftUndoBarUi() {
@@ -1448,19 +1687,19 @@ class ComposerVoiceController(
         barDraftUndo.setPadding((10 * dp).toInt(), (2 * dp).toInt(), (4 * dp).toInt(), (2 * dp).toInt())
 
         tvUndoHint = TextView(activity).apply {
-            text = "已更新草稿"
+            text = "已替换为整理后的需求"
             textSize = 12f
             setTextColor(fg)
         }
         btnUndoAction = TextView(activity).apply {
-            text = "撤销更新"
+            text = "撤销"
             textSize = 12f
             setTypeface(null, Typeface.BOLD)
             setTextColor(accent)
             gravity = Gravity.CENTER
             minHeight = (44 * dp).toInt()
             background = createOpaqueRipple(Color.TRANSPARENT, cornerRadiusDp = 8f, rippleColor = ripple)
-            setPadding((10 * dp).toInt(), 0, (10 * dp).toInt(), 0)
+            setPadding((12 * dp).toInt(), 0, (12 * dp).toInt(), 0)
             isClickable = true
             isFocusable = true
             setOnClickListener { executeUndoDraft() }

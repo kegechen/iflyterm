@@ -274,7 +274,7 @@ object TsnetBridge {
         needPassport: Boolean = false
     ): RelayPairResult {
         if (!loaded) {
-            return RelayPairResult(ok = false, error = "libtsnetbridge.so 未加载: $loadError")
+            return RelayPairResult(ok = false, error = "内置加密连接组件未加载: $loadError")
         }
         return try {
             val raw = String(
@@ -304,7 +304,7 @@ object TsnetBridge {
     }
 
     fun syncRelayDirectory(stateDir: String, dirUrl: String = ""): RelayDirectorySyncResult {
-        if (!loaded) return RelayDirectorySyncResult(ok = false, error = "libtsnetbridge.so 未加载")
+        if (!loaded) return RelayDirectorySyncResult(ok = false, error = "内置加密连接组件未加载")
         if (stateDir.isBlank()) return RelayDirectorySyncResult(ok = false, error = "empty stateDir")
         return runCatching {
             val obj = JSONObject(String(nativeSyncRelayDirectoryBytes(stateDir, dirUrl), Charsets.UTF_8))
@@ -321,7 +321,7 @@ object TsnetBridge {
     }
 
     fun unbindRelayHost(relayUrl: String, relayToken: String, nodeId: String): RelayUnbindResult {
-        if (!loaded) return RelayUnbindResult(ok = false, error = "libtsnetbridge.so 未加载")
+        if (!loaded) return RelayUnbindResult(ok = false, error = "内置加密连接组件未加载")
         return runCatching {
             val obj = JSONObject(String(nativeRelayUnbindBytes(relayUrl, relayToken, nodeId), Charsets.UTF_8))
             RelayUnbindResult(
@@ -335,7 +335,7 @@ object TsnetBridge {
     }
 
     fun listRelayBindings(relayUrl: String, relayToken: String): RelayBindingsResult {
-        if (!loaded) return RelayBindingsResult(ok = false, error = "libtsnetbridge.so 未加载")
+        if (!loaded) return RelayBindingsResult(ok = false, error = "内置加密连接组件未加载")
         return runCatching {
             val obj = JSONObject(String(nativeRelayListBindingsBytes(relayUrl, relayToken), Charsets.UTF_8))
             val arr = obj.optJSONArray("bindings") ?: obj.optJSONArray("nodes")
@@ -367,7 +367,7 @@ object TsnetBridge {
     }
 
     fun signedAuthPost(authBaseUrl: String, path: String, bodyJson: String, passport: String): SignedAuthPostResult {
-        if (!loaded) return SignedAuthPostResult(ok = false, error = "libtsnetbridge.so 未加载")
+        if (!loaded) return SignedAuthPostResult(ok = false, error = "内置加密连接组件未加载")
         return runCatching {
             val obj = JSONObject(String(nativeSignedAuthPostBytes(authBaseUrl, path, bodyJson, passport), Charsets.UTF_8))
             SignedAuthPostResult(
@@ -387,7 +387,7 @@ object TsnetBridge {
         relayToken: String
     ): WebGatewayPostResult {
         if (!loaded) {
-            return WebGatewayPostResult(ok = false, code = "bridge_unloaded", error = "libtsnetbridge.so 未加载")
+            return WebGatewayPostResult(ok = false, code = "bridge_unloaded", error = "内置加密连接组件未加载")
         }
         return runCatching {
             val raw = String(nativeWebGatewayPostBytes(gatewayBaseUrl, path, bodyJson, relayToken), Charsets.UTF_8)
@@ -416,7 +416,7 @@ object TsnetBridge {
         activeEpoch: Long = 0L
     ): WebPCRequestResult {
         if (!loaded) {
-            return WebPCRequestResult(ok = false, code = "bridge_unloaded", error = "libtsnetbridge.so 未加载")
+            return WebPCRequestResult(ok = false, code = "bridge_unloaded", error = "内置加密连接组件未加载")
         }
         return runCatching {
             val raw = String(
@@ -448,7 +448,7 @@ object TsnetBridge {
         activeEpoch: Long = 0L
     ): WebPCRequestResult {
         if (!loaded) {
-            return WebPCRequestResult(ok = false, code = "bridge_unloaded", error = "libtsnetbridge.so 未加载")
+            return WebPCRequestResult(ok = false, code = "bridge_unloaded", error = "内置加密连接组件未加载")
         }
         return runCatching {
             val raw = String(
@@ -471,7 +471,7 @@ object TsnetBridge {
     }
 
     fun parsePassport(token: String, stateDir: String, relayUrl: String = "", nodeId: String = ""): PassportMetaResult {
-        if (!loaded) return PassportMetaResult(ok = false, error = "libtsnetbridge.so 未加载")
+        if (!loaded) return PassportMetaResult(ok = false, error = "内置加密连接组件未加载")
         return runCatching {
             val obj = JSONObject(String(nativeParsePassportBytes(token, stateDir, relayUrl, nodeId), Charsets.UTF_8))
             PassportMetaResult(
@@ -502,7 +502,7 @@ object TsnetBridge {
     }
 
     fun getLogsText(): String {
-        if (!loaded) return "(libtsnetbridge.so 未加载: $loadError)"
+        if (!loaded) return "(内置加密连接组件未加载: $loadError)"
         return runCatching {
             String(nativeLogsTextBytes(), Charsets.UTF_8)
         }.getOrElse { "(读取底层隧道日志失败: ${it.message})" }
@@ -588,7 +588,7 @@ object TsnetBridge {
 
     fun getStatus(): TsnetStatus {
         if (!loaded) {
-            return TsnetStatus(state = "error", lastError = "libtsnetbridge.so 加载失败: $loadError")
+            return TsnetStatus(state = "error", lastError = "内置加密连接组件加载失败: $loadError")
         }
         return try {
             val raw = String(nativeStatusJsonBytes(), Charsets.UTF_8)

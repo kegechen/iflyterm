@@ -762,7 +762,7 @@ class DownloadManagerActivity : AppCompatActivity() {
             }
             currentShaValueView = addMetaRow(
                 metaCard,
-                "文件 SHA256",
+                "文件 SHA-256",
                 shaLabel,
                 copyValue = computedFileSha.takeIf { it.isNotEmpty() },
                 valueColorRes = if (computedFileSha.isNotEmpty()) R.color.text_primary else R.color.text_muted

@@ -392,7 +392,7 @@ object AuthPromptSheetHelper {
             val warnMsg = if (prompt.echoState == "enabled") {
                 "⚠ 检测到终端当前处于回显状态，提交密码可能明文显示在终端中，请务必确认终端正处于密码输入状态。"
             } else {
-                "⚠ 当前无法确认终端是否已关闭密码回显（如 Windows ConPTY 或手动输入），提交前需二次确认。"
+                "⚠ 当前无法确认终端是否已关闭密码回显（如 Windows 终端环境或手动输入），提交前需二次确认。"
             }
             root.addView(TextView(activity).apply {
                 text = warnMsg
@@ -559,7 +559,7 @@ object AuthPromptSheetHelper {
             val confirmDialog = ThemeHelper.showConfirmSheet(
                 context = activity,
                 title = "确认发送安全凭据？",
-                message = "无法确认终端已关闭密码回显（例如 Windows ConPTY、尚未弹出密码提示或已退回普通 Shell）。继续提交可能导致内容在终端可见或进入命令历史，是否仍要发送？",
+                message = "无法确认终端已关闭密码回显（例如 Windows 终端环境、尚未弹出密码提示或已退回普通 Shell）。继续提交可能导致内容在终端可见或进入命令历史，是否仍要发送？",
                 positiveText = "确认发送",
                 negativeText = "取消",
                 isDangerous = true,

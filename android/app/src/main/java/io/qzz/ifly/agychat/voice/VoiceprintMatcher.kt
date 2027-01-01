@@ -253,7 +253,7 @@ object VoiceprintMatcher {
         if (!snrDb.isFinite() || snrDb < HARD_MIN_SNR_DB) {
             return SampleCheckResult(
                 SampleCheckStatus.REJECT_TOO_NOISY,
-                "当前环境背景噪音过大（SNR 不足 6dB），请换安静处重录"
+                "当前环境噪音过大，请换安静处重录"
             )
         }
         val normEmb = l2Normalize(rawEmbedding)
@@ -337,7 +337,7 @@ object VoiceprintMatcher {
         }
 
         val centroid = computeCentroid(normalized.map { it.embedding }, dim)
-            ?: return ProfileBuildResult(null, "声纹质心计算失败，请重新录入")
+            ?: return ProfileBuildResult(null, "声纹生成失败，请重新录入")
 
         return ProfileBuildResult(
             OwnerVoiceprintProfile(

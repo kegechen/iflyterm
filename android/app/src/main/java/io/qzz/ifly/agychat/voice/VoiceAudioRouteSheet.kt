@@ -264,7 +264,7 @@ object VoiceAudioRouteSheet {
         if (btAvail) {
             addOptionRow(
                 title = "蓝牙高音质听播 · 手机麦（推荐）",
-                desc = "A2DP 清晰立体声播报 + 手机机身麦克风收音，彻底摆脱 HFP 电话糊音",
+                desc = "蓝牙高清立体声播报 + 手机麦克风收音，避免蓝牙通话模式音质发闷",
                 selected = st.bluetoothA2dpMode && st.audioOutputRoute == VoiceSessionService.AudioOutputRoute.BLUETOOTH,
                 accentColor = 0xFF34D399.toInt()
             ) {
@@ -274,7 +274,7 @@ object VoiceAudioRouteSheet {
             }
             addOptionRow(
                 title = "蓝牙耳机全通道 · $btDisplay",
-                desc = "通过蓝牙耳机播放与收音（HFP 通话模式）",
+                desc = "通过蓝牙耳机同步播放与收音（标准通话模式）",
                 selected = !st.bluetoothA2dpMode && st.audioOutputRoute == VoiceSessionService.AudioOutputRoute.BLUETOOTH,
                 accentColor = 0xFF38BDF8.toInt()
             ) {
@@ -367,12 +367,12 @@ object VoiceAudioRouteSheet {
             VoiceModelPluginStore.isDrivingBlindMode(context)
         val acousticHint = if (isOpenRoute) {
             if (vpSupported) {
-                "外放或车机场景易受环境声干扰，推荐保守档或开启本人声纹保护"
+                "外放或车机场景易受环境声干扰，推荐防误触档或开启本人声纹保护"
             } else {
-                "外放或车机场景易受环境声干扰，推荐保守档或禁止语音打断"
+                "外放或车机场景易受环境声干扰，推荐防误触档或禁止语音打断"
             }
         } else {
-            "当前为贴耳私密通道，可放心使用默认打断灵敏度"
+            "当前为贴耳私密通道，可放心使用均衡打断灵敏度"
         }
         scrollContent.addView(TextView(context).apply {
             text = acousticHint
@@ -471,15 +471,15 @@ object VoiceAudioRouteSheet {
 
         addToggleCardRow(
             title = "禁止语音打断播报",
-            desc = if (bargeInOnNow) "开启后播报期彻底忽略人声，仅支持手动或按键打断" else "已禁止自动打断，播报期间 0 误触",
+            desc = if (bargeInOnNow) "开启后播报期不再响应语音打断，仅支持手动或按键打断" else "已关闭语音打断，播报期间 0 误触",
             checked = !bargeInOnNow
         ) { forbidNow, tvDesc ->
             VoiceModelPluginStore.setAutoBargeInEnabled(context, !forbidNow)
             VoiceSessionService.sendCommand(context, VoiceSessionService.ACTION_REFRESH_PREFS)
             tvDesc.text = if (forbidNow) {
-                "已禁止自动打断，播报期间 0 误触"
+                "已关闭语音打断，播报期间 0 误触"
             } else {
-                "开启后播报期彻底忽略人声，仅支持手动或按键打断"
+                "开启后播报期不再响应语音打断，仅支持手动或按键打断"
             }
             vpRowRef?.alpha = if (forbidNow) 0.72f else 1f
             vpDescRef?.text = if (forbidNow) vpPausedDesc else vpNormalDesc

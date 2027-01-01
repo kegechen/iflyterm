@@ -1471,8 +1471,82 @@
             android:layout_height="wrap_content"
             android:background="@drawable/bg_composer_card"
             android:orientation="vertical"
-            android:paddingTop="4dp"
+            android:paddingTop="1dp"
             android:paddingBottom="6dp">
+
+            <!-- S1-b: Running-state send mode light bar (visible ONLY when AI is running && has payload) -->
+            <LinearLayout
+                android:id="@+id/barRunningSendMode"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="1dp"
+                android:layout_marginEnd="1dp"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <LinearLayout
+                    android:id="@+id/llRunningSendModeRow"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:minHeight="36dp"
+                    android:orientation="horizontal"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="8dp">
+
+                    <View
+                        android:id="@+id/viewRunningModeDot"
+                        android:layout_width="6dp"
+                        android:layout_height="6dp"
+                        android:layout_marginEnd="6dp" />
+
+                    <TextView
+                        android:id="@+id/tvRunningModeHint"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:text="AI 运行中 · 发送方式"
+                        android:textSize="11.5sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/btnModeQueue"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:clickable="true"
+                        android:contentDescription="切换为排队发送"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:maxLines="1"
+                        android:minHeight="44dp"
+                        android:text="排队"
+                        android:textSize="11.5sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/btnModeSteer"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="4dp"
+                        android:clickable="true"
+                        android:contentDescription="切换为立即插话引导"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:maxLines="1"
+                        android:minHeight="44dp"
+                        android:text="引导"
+                        android:textSize="11.5sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <View
+                    android:id="@+id/dividerRunningSendMode"
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:background="@color/border_subtle" />
+            </LinearLayout>
 
             <!-- Pending Quote Preview Bar (above pending images, per-session isolated) -->
             <LinearLayout
@@ -1625,7 +1699,7 @@
                 android:orientation="horizontal"
                 android:visibility="gone" />
 
-            <!-- Wave 2: AI Polish Requirement Preview Bar (structured/concise toggle + diff + 3 actions) -->
+            <!-- Wave 2: AI Polish Requirement Preview Bar (structured/concise toggle + diff + 2 actions: 取消 / 确定) -->
             <LinearLayout
                 android:id="@+id/barVoicePolishPreview"
                 android:layout_width="match_parent"
@@ -1654,139 +1728,155 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:background="@null"
-                android:hint="输入消息…"
+                android:hint="输入消息（/ 命令 · @ 会话）"
                 android:inputType="textMultiLine|textCapSentences"
                 android:maxLines="5"
-                android:minHeight="36dp"
+                android:minHeight="44dp"
                 android:paddingStart="14dp"
                 android:paddingEnd="14dp"
-                android:paddingTop="6dp"
-                android:paddingBottom="4dp"
+                android:paddingTop="8dp"
+                android:paddingBottom="6dp"
                 android:textColor="@color/text_primary"
                 android:textColorHint="@color/text_muted"
                 android:textSize="15sp" />
 
-            <!-- Extensible Composer Toolbar (left: attachments & slash commands; right: steer & send/stop) -->
-            <LinearLayout
-                android:id="@+id/llComposerToolbar"
+            <!-- Bottom Toolbar Slot: toolbar stays INVISIBLE (never GONE) while hold-to-speak is active so active touch target keeps receiving MOVE/UP -->
+            <FrameLayout
+                android:id="@+id/flComposerBottomSlot"
                 android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:gravity="center_vertical"
-                android:orientation="horizontal"
-                android:paddingStart="6dp"
-                android:paddingEnd="8dp"
-                android:paddingTop="2dp">
+                android:layout_height="wrap_content">
 
-                <HorizontalScrollView
-                    android:id="@+id/hsvComposerTools"
-                    android:layout_width="0dp"
+                <LinearLayout
+                    android:id="@+id/llComposerToolbar"
+                    android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:fadingEdgeLength="12dp"
-                    android:requiresFadingEdge="horizontal"
-                    android:scrollbars="none">
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingStart="6dp"
+                    android:paddingEnd="8dp"
+                    android:paddingTop="2dp">
 
-                    <LinearLayout
-                        android:id="@+id/llComposerTools"
-                        android:layout_width="wrap_content"
+                    <HorizontalScrollView
+                        android:id="@+id/hsvComposerTools"
+                        android:layout_width="0dp"
                         android:layout_height="wrap_content"
-                        android:gravity="center_vertical"
-                        android:orientation="horizontal">
+                        android:layout_weight="1"
+                        android:fadingEdgeLength="12dp"
+                        android:requiresFadingEdge="horizontal"
+                        android:scrollbars="none">
 
-                        <ImageButton
-                            android:id="@+id/btnAttachImage"
-                            android:layout_width="36dp"
-                            android:layout_height="44dp"
-                            android:background="?attr/selectableItemBackgroundBorderless"
-                            android:contentDescription="添加图片"
-                            android:padding="6dp"
-                            android:scaleType="centerInside"
-                            android:src="@drawable/ic_add_photo" />
-
-                        <ImageButton
-                            android:id="@+id/btnSlashCommands"
-                            android:layout_width="36dp"
-                            android:layout_height="44dp"
-                            android:background="?attr/selectableItemBackgroundBorderless"
-                            android:contentDescription="斜杠指令与 Skill"
-                            android:padding="6dp"
-                            android:scaleType="centerInside"
-                            android:src="@drawable/ic_slash_cmd" />
-
-                        <ImageButton
-                            android:id="@+id/btnMentionSession"
-                            android:layout_width="36dp"
-                            android:layout_height="44dp"
-                            android:background="?attr/selectableItemBackgroundBorderless"
-                            android:contentDescription="提及活跃 Agent 会话"
-                            android:padding="6dp"
-                            android:scaleType="centerInside"
-                            android:src="@drawable/ic_mention_at" />
-
-                        <TextView
-                            android:id="@+id/btnPolishDraft"
+                        <LinearLayout
+                            android:id="@+id/llComposerTools"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:layout_marginStart="4dp"
-                            android:clickable="true"
-                            android:contentDescription="AI 一键整理需求"
-                            android:focusable="true"
                             android:gravity="center_vertical"
-                            android:maxLines="1"
-                            android:text="整理需求"
-                            android:textSize="12sp"
-                            android:textStyle="bold"
-                            android:visibility="gone" />
-                    </LinearLayout>
-                </HorizontalScrollView>
+                            android:orientation="horizontal">
 
-                <ImageButton
-                    android:id="@+id/btnVoiceDictate"
-                    android:layout_width="40dp"
+                            <ImageButton
+                                android:id="@+id/btnAttachImage"
+                                android:layout_width="36dp"
+                                android:layout_height="44dp"
+                                android:background="?attr/selectableItemBackgroundBorderless"
+                                android:contentDescription="添加图片"
+                                android:padding="6dp"
+                                android:scaleType="centerInside"
+                                android:src="@drawable/ic_add_photo" />
+
+                            <ImageButton
+                                android:id="@+id/btnMentionSession"
+                                android:layout_width="36dp"
+                                android:layout_height="44dp"
+                                android:background="?attr/selectableItemBackgroundBorderless"
+                                android:contentDescription="提及活跃 Agent 会话"
+                                android:padding="6dp"
+                                android:scaleType="centerInside"
+                                android:src="@drawable/ic_mention_at" />
+
+                            <TextView
+                                android:id="@+id/btnPolishDraft"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:layout_marginStart="4dp"
+                                android:clickable="true"
+                                android:contentDescription="AI 整理需求"
+                                android:focusable="true"
+                                android:gravity="center_vertical"
+                                android:maxLines="1"
+                                android:text="整理需求"
+                                android:textSize="12sp"
+                                android:textStyle="bold"
+                                android:visibility="gone" />
+                        </LinearLayout>
+                    </HorizontalScrollView>
+
+                    <ImageButton
+                        android:id="@+id/btnVoiceDictate"
+                        android:layout_width="38dp"
+                        android:layout_height="44dp"
+                        android:layout_marginStart="2dp"
+                        android:background="?attr/selectableItemBackgroundBorderless"
+                        android:contentDescription="按住进行离线语音转文字"
+                        android:padding="7dp"
+                        android:scaleType="centerInside"
+                        android:src="@drawable/ic_voice_mic"
+                        android:visibility="gone" />
+
+                    <ImageButton
+                        android:id="@+id/btnVoiceCall"
+                        android:layout_width="38dp"
+                        android:layout_height="44dp"
+                        android:layout_marginStart="4dp"
+                        android:background="?attr/selectableItemBackgroundBorderless"
+                        android:contentDescription="语音通话"
+                        android:padding="7dp"
+                        android:scaleType="centerInside"
+                        android:src="@drawable/ic_voice_call"
+                        android:visibility="gone" />
+
+                    <TextView
+                        android:id="@+id/btnSendModePrimary"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="4dp"
+                        android:clickable="true"
+                        android:contentDescription="加入待发送队列"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:maxLines="1"
+                        android:minHeight="44dp"
+                        android:text="排队"
+                        android:textSize="12.5sp"
+                        android:textStyle="bold"
+                        android:visibility="gone" />
+
+                    <ImageButton
+                        android:id="@+id/btnSend"
+                        android:layout_width="36dp"
+                        android:layout_height="36dp"
+                        android:layout_marginStart="4dp"
+                        android:background="@drawable/bg_circle_disabled"
+                        android:contentDescription="发送消息"
+                        android:padding="8dp"
+                        android:scaleType="centerInside"
+                        android:src="@drawable/ic_send_up" />
+                </LinearLayout>
+
+                <!-- Borderless gesture hint bar overlaid while hold-to-speak offline dictation is active -->
+                <TextView
+                    android:id="@+id/tvDictationGestureHint"
+                    android:layout_width="match_parent"
                     android:layout_height="44dp"
-                    android:layout_marginStart="2dp"
-                    android:background="?attr/selectableItemBackgroundBorderless"
-                    android:contentDescription="语音听写（点击切换，按住长说，上滑取消）"
-                    android:padding="8dp"
-                    android:scaleType="centerInside"
-                    android:src="@drawable/ic_voice_mic"
+                    android:layout_gravity="center_vertical"
+                    android:gravity="center"
+                    android:maxLines="1"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="12dp"
+                    android:text="松手完成转写 · 手指上滑取消"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12.5sp"
+                    android:textStyle="bold"
                     android:visibility="gone" />
-
-                <ImageButton
-                    android:id="@+id/btnVoiceCall"
-                    android:layout_width="38dp"
-                    android:layout_height="44dp"
-                    android:layout_marginStart="4dp"
-                    android:background="?attr/selectableItemBackgroundBorderless"
-                    android:contentDescription="语音通话"
-                    android:padding="7dp"
-                    android:scaleType="centerInside"
-                    android:src="@drawable/ic_voice_call"
-                    android:visibility="gone" />
-
-                <ImageButton
-                    android:id="@+id/btnSteerSend"
-                    android:layout_width="34dp"
-                    android:layout_height="34dp"
-                    android:layout_marginStart="4dp"
-                    android:background="@drawable/bg_circle_neutral"
-                    android:contentDescription="立即引导发送 (Alt+M)"
-                    android:padding="7dp"
-                    android:scaleType="centerInside"
-                    android:src="@drawable/ic_bolt"
-                    android:visibility="gone" />
-
-                <ImageButton
-                    android:id="@+id/btnSend"
-                    android:layout_width="36dp"
-                    android:layout_height="36dp"
-                    android:layout_marginStart="4dp"
-                    android:background="@drawable/bg_circle_disabled"
-                    android:contentDescription="发送消息"
-                    android:padding="8dp"
-                    android:scaleType="centerInside"
-                    android:src="@drawable/ic_send_up" />
-            </LinearLayout>
+            </FrameLayout>
         </LinearLayout>
 
         <!-- Inline Single-Session Voice Call Dock (replaces composer card during active call) -->

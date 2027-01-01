@@ -446,7 +446,7 @@ class TerminalActivity : AppCompatActivity() {
             ) { openManualTermSecretSheet() },
             GlobalMoreSheetHelper.MenuItem.Action(
                 title = "刷新终端连接",
-                subtitle = "探测隧道并重新加载 ConPTY 终端"
+                subtitle = "检测连接并重新加载终端画面"
             ) {
                 AgyChatApp.instance.pokeNetworkAsync()
                 loadTerminalPage()
@@ -1084,7 +1084,7 @@ class TerminalActivity : AppCompatActivity() {
             return
         }
         if (raw.length > MAX_PASTE_CHARS) {
-            Toast.makeText(this, "剪贴板文本超过 64 KB，已拒绝粘贴以防止终端卡死", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "剪贴板文本超过 64 KB，已拒绝粘贴以避免终端无响应", Toast.LENGTH_LONG).show()
             return
         }
         // Strip unexpected ASCII control chars (ESC, Ctrl+C, etc.) while keeping tab/CR/LF.

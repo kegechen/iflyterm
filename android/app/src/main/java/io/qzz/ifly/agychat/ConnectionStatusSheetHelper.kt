@@ -58,7 +58,7 @@ object ConnectionStatusSheetHelper {
     )
 
     private const val STUN_PRIVACY_DIALOG_MSG =
-        "开启「自动直连」时，跨网穿透会向公共 STUN 服务器查询本机出口 IP，仅用于建立端到端加密的 P2P 通道，绝不传输任何对话内容或凭据。\n\n如处于企业严格内网或对出口探测敏感，可随时切换至「仅局域网」或「关闭直连」。"
+        "开启「自动直连」时，跨网穿透会向外部探测服务器查询本机出口 IP，仅用于建立端到端加密的点对点通道，绝不传输任何对话内容或凭据。\n\n如处于企业严格内网或对出口探测敏感，可随时切换至「仅局域网」或「关闭直连」。"
 
     private fun createOpaqueRippleBox(
         dp: Float,
@@ -430,8 +430,8 @@ object ConnectionStatusSheetHelper {
             p2pWrap.addView(p2pHeaderRow)
 
             val segOptions = listOf(
-                Triple(TsnetStatus.P2P_MODE_AUTO, "自动直连", "同局域网优先直连，跨网借助公共 STUN 穿透降延迟"),
-                Triple(TsnetStatus.P2P_MODE_LAN_ONLY, "仅局域网", "仅同局域网直连，绝不访问任何公共 STUN 服务器"),
+                Triple(TsnetStatus.P2P_MODE_AUTO, "自动直连", "同局域网优先直连，跨网自动穿透降低延迟"),
+                Triple(TsnetStatus.P2P_MODE_LAN_ONLY, "仅局域网", "仅同局域网直连，绝不访问外部探测服务器"),
                 Triple(TsnetStatus.P2P_MODE_OFF, "关闭直连", "始终走端到端加密公网中转通道")
             )
             val segTrack = LinearLayout(activity).apply {
@@ -738,8 +738,8 @@ object ConnectionStatusSheetHelper {
             }
             tvHeroSub.text = when (vState) {
                 HeroConnVisualState.DIRECT_ONLINE -> when {
-                    active.mode == ConnectionMode.RELAY && st.transportPath == TsnetStatus.TRANSPORT_LAN_P2P -> "局域网直连加速 · QUIC E2EE"
-                    active.mode == ConnectionMode.RELAY -> "P2P 直连加速 · QUIC E2EE"
+                    active.mode == ConnectionMode.RELAY && st.transportPath == TsnetStatus.TRANSPORT_LAN_P2P -> "局域网直连加速 · 端到端加密"
+                    active.mode == ConnectionMode.RELAY -> "点对点直连加速 · 端到端加密"
                     active.mode == ConnectionMode.TSNET -> "内置 Tailscale 加密网格"
                     else -> "局域网直连 (LAN)"
                 }

@@ -772,12 +772,25 @@ object SlashCompletionHelper {
     )
 
     /**
+     * Normalizes a leading full-width Chinese slash `／` (U+FF0F) to ASCII `/` so mobile IME users
+     * typing `／` trigger slash command completion seamlessly.
+     */
+    fun normalizeLeadingSlash(raw: String): String {
+        val trimmedStart = raw.trimStart()
+        return if (trimmedStart.startsWith('\uFF0F')) {
+            "/" + trimmedStart.substring(1)
+        } else {
+            trimmedStart
+        }
+    }
+
+    /**
      * Resolves real-time inline suggestions for the current composer text.
      * Returns null when the input is not in a slash command / argument completion state.
      */
     fun resolveSuggestions(rawText: String, catalog: List<AgySlashCommand>): SuggestionResult? {
         if (rawText.isEmpty() || rawText.contains('\n')) return null
-        val trimmedStart = rawText.trimStart()
+        val trimmedStart = normalizeLeadingSlash(rawText)
         if (!trimmedStart.startsWith("/")) return null
         if (catalog.isEmpty()) return null
 

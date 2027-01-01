@@ -454,7 +454,7 @@ class VoiceCallActivity : AppCompatActivity() {
         applyDrivingModeLayout(latestUiState)
         Toast.makeText(
             this,
-            if (drivingBlindMode) "已开启车载盲操大模式（左下可按住长说）" else "已切回完整通话视图",
+            if (drivingBlindMode) "已开启车载大按钮模式（左下可按住长说）" else "已切回完整通话视图",
             Toast.LENGTH_SHORT
         ).show()
     }
@@ -522,7 +522,7 @@ class VoiceCallActivity : AppCompatActivity() {
             scaleType = ImageView.ScaleType.CENTER_INSIDE
             setPadding(dp(12), dp(12), dp(12), dp(12))
             background = circleRippleBg(0x1FFFFFFF, 0x44FFFFFF)
-            contentDescription = "切换车载盲操大模式"
+            contentDescription = "切换车载大按钮模式"
             setOnClickListener { toggleDrivingBlindMode() }
         }
         voicePickerPill = TextView(this).apply {
@@ -600,7 +600,7 @@ class VoiceCallActivity : AppCompatActivity() {
                 }
                 Toast.makeText(
                     this@VoiceCallActivity,
-                    if (nextFree) "已开启自由思考长停顿模式（防早切）" else "已切回常规快响应停顿",
+                    if (nextFree) "已开启长停顿思考模式（不易提前截断）" else "已切回常规快响应停顿",
                     Toast.LENGTH_SHORT
                 ).show()
                 true
@@ -895,7 +895,7 @@ class VoiceCallActivity : AppCompatActivity() {
             setLineSpacing(0f, 1.32f)
         }
         drivingSubStatusText = TextView(this).apply {
-            text = "点按左下静音 · 按住左下可长说防早切"
+            text = "点按左下静音 · 按住左下可连续长说"
             textSize = 13f
             setTextColor(0xFF94A3B8.toInt())
             gravity = Gravity.CENTER
@@ -1074,7 +1074,7 @@ class VoiceCallActivity : AppCompatActivity() {
             setPadding(dp(14), dp(16), dp(14), dp(16))
             isClickable = true
             isFocusable = true
-            contentDescription = "点按切换静音，按住不放强制长说防早切"
+            contentDescription = "点按切换静音，按住不放可连续长说"
             setOnClickListener {
                 VoiceSessionService.sendCommand(this@VoiceCallActivity, VoiceSessionService.ACTION_TOGGLE_PAUSE)
             }
@@ -1210,7 +1210,7 @@ class VoiceCallActivity : AppCompatActivity() {
                 editDispatchInput.setSelection(editOverlayPrevDraft.length)
                 editOverlayPrevDraft = ""
                 editOverlayUndoBtn.visibility = View.GONE
-                editOverlayStatusText.text = "已恢复润色前文本"
+                editOverlayStatusText.text = "已恢复整理前原文"
             }
         }.apply { visibility = View.GONE }
         val closeBtn = createActionChip("关闭", 0xFF1E293B.toInt(), 0xFFE2E8F0.toInt(), minHeightDp = 44) {
@@ -1241,7 +1241,7 @@ class VoiceCallActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(10), 0, dp(10))
         }
-        editOverlayPolishBtn = createActionChip("AI 润色整理", 0xFF182844.toInt(), 0xFF93C5FD.toInt(), minHeightDp = 44, iconRes = R.drawable.ic_voice_polish) {
+        editOverlayPolishBtn = createActionChip("整理需求", 0xFF182844.toInt(), 0xFF93C5FD.toInt(), minHeightDp = 44, iconRes = R.drawable.ic_voice_polish) {
             runEditOverlayPolish()
         }
         editOverlayStatusText = TextView(this).apply {
@@ -1332,13 +1332,13 @@ class VoiceCallActivity : AppCompatActivity() {
             return
         }
         if (VoiceWave2Logic.isPolishInputTooLong(text)) {
-            editOverlayStatusText.text = "内容超过 2000 字上限，请精简后再润色"
+            editOverlayStatusText.text = "内容超出 2000 字上限，请精简后再整理"
             return
         }
         editPolishJob?.cancel()
         editOverlayPolishBtn.isEnabled = false
         editOverlayPolishBtn.alpha = 0.6f
-        editOverlayStatusText.text = "正在调用 AI 润色整理…"
+        editOverlayStatusText.text = "正在整理需求…"
         val app = AgyChatApp.instance
         val tag = HostTag(app.getActiveHostId(), app.currentHostEpoch())
         val reqPid = latestUiState.focusWtPid
@@ -1364,7 +1364,7 @@ class VoiceCallActivity : AppCompatActivity() {
                 }
                 return@launch
             } catch (t: Throwable) {
-                VoicePolishFetchResult.Err(0, "network_error", t.message?.take(100) ?: "润色失败")
+                VoicePolishFetchResult.Err(0, "network_error", t.message?.take(100) ?: "需求整理失败")
             }
             if (isFinishing || isDestroyed ||
                 latestUiState.focusWtPid != reqPid ||
@@ -1382,9 +1382,9 @@ class VoiceCallActivity : AppCompatActivity() {
                     editDispatchInput.setText(res.polishedText)
                     editDispatchInput.setSelection(res.polishedText.length)
                     val termNote = if (res.correctedTerms.isNotEmpty()) {
-                        "（纠偏 ${res.correctedTerms.size} 处术语）"
+                        "（已校准 ${res.correctedTerms.size} 处术语）"
                     } else ""
-                    editOverlayStatusText.text = "已完成润色$termNote，可点右上角撤销上版"
+                    editOverlayStatusText.text = "整理完成$termNote，可点右上角撤销"
                 }
                 is VoicePolishFetchResult.Err -> {
                     val pres = VoiceWave2Logic.mapPolishError(res.httpCode, res.code, res.retryAfterSec, res.message)
@@ -1494,9 +1494,9 @@ class VoiceCallActivity : AppCompatActivity() {
         )
         drivingModeBtn.setColorFilter(if (drivingBlindMode) Color.WHITE else 0xFFE2E8F0.toInt())
         drivingModeBtn.contentDescription = if (drivingBlindMode) {
-            "当前已开启车载盲操大模式，点击切回标准视图"
+            "当前已开启车载大按钮模式，点击切回标准视图"
         } else {
-            "切换车载盲操大模式"
+            "切换车载大按钮模式"
         }
 
         if (drivingBlindMode) {
@@ -1529,7 +1529,7 @@ class VoiceCallActivity : AppCompatActivity() {
             st.phase == VoiceSessionService.Phase.THINKING -> "正在思考回复…"
             muted -> "麦克风已静音，点左下角恢复收音"
             lastAssistant.isNotBlank() -> lastAssistant
-            else -> st.statusHint.ifBlank { "直接开口说话，按住左下角可防长停顿早切" }
+            else -> st.statusHint.ifBlank { "直接开口说话，按住左下角可连续长说" }
         }
         drivingBigCaptionText.text = mainText
         val nowMs = System.currentTimeMillis()
@@ -1540,7 +1540,7 @@ class VoiceCallActivity : AppCompatActivity() {
             guardHintActive -> tempGuardHintText
             st.pttHolding -> "松手后立即发送本段语音"
             muted -> "静默监听模式（电脑新消息仍会自动播报）"
-            st.freeThinkingMode -> "自由思考防早切已开 · 按住左下可连续长说"
+            st.freeThinkingMode -> "长停顿思考模式已开 · 按住左下可连续长说"
             else -> "点按左下静音 · 按住左下强制长说"
         }
     }
@@ -1564,7 +1564,7 @@ class VoiceCallActivity : AppCompatActivity() {
                 drivingPttBtn.text = "按住长说 / 静音"
                 drivingPttBtn.background = pillRippleBg(0xFF047857.toInt(), dp(18).toFloat())
                 drivingPttBtn.setTextColor(Color.WHITE)
-                drivingPttBtn.contentDescription = "当前拾音中，点按静音，按住不放可长说防早切"
+                drivingPttBtn.contentDescription = "当前拾音中，点按静音，按住不放可连续长说"
             }
         }
         if (!st.running) {
@@ -1676,12 +1676,12 @@ class VoiceCallActivity : AppCompatActivity() {
                 hwBargeInGuardPill.visibility = View.VISIBLE
                 updateHardwarePill(
                     hwBargeInGuardPill,
-                    "声纹 · 保守",
+                    "声纹 · 防误触",
                     R.drawable.ic_voice_speaker_id,
                     0xFF0F292B.toInt(),
                     0xFF5EEAD4.toInt(),
                     0xFF10B981.toInt(),
-                    "播报防打断：本人声纹保护已生效（保守档），点击调整"
+                    "播报防打断：本人声纹保护已生效（防误触档），点击调整"
                 )
             }
             st.voiceprintActive -> {

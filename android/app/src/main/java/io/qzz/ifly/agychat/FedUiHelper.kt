@@ -93,16 +93,16 @@ object FedUiHelper {
         "PRIV_PEM_PRIVATE_KEY" to ("私钥或证书内容" to "检测到 PEM 私钥/证书片段，严禁跨机传出。请移除密钥文本后重试。"),
         "PRIV_IFLYTERM_SECRET" to ("iFlyTerm 凭据或本机令牌" to "检测到 iFlyTerm 通行证、邀请码、签名头或本机守护令牌，已强阻断。"),
         "PRIV_ENCODED_SECRET" to ("编码混淆的敏感凭据" to "在 Base64/Hex/URL 解码内容中检测到敏感凭据或超额编码载荷，请改发纯文本摘要。"),
-        "PRIV_API_KEY" to ("多处 API 密钥" to "检测到多处 API Key，已按 strict 策略阻断发送；请删除明文秘钥后重试。"),
+        "PRIV_API_KEY" to ("多处 API 密钥" to "检测到多处 API Key，已按严格脱敏策略阻断发送；请删除明文密钥后重试。"),
         "PRIV_AUTH_TOKEN" to ("认证 Token 或含密连接串" to "检测到 Bearer/Basic Token 或带明文密码的 URL，请移除凭据后再发送。"),
         "PRIV_SECRET_ASSIGN" to ("敏感密钥赋值表达式" to "检测到疑似 password/secret/token 赋值内容，请脱敏后重试。"),
         "PRIV_RUNTIME_ENV" to ("本机运行时环境变量" to "检测到与本机进程环境变量匹配的敏感值，禁止跨主机传出。"),
         "PRIV_HIGH_ENTROPY" to ("高熵疑似随机密钥" to "检测到高熵随机凭据字符串，请确认并替换为占位符后重试。"),
-        "PRIV_SENSITIVE_PATH" to ("敏感凭据路径" to "检测到 .ssh / .env / wt-mirror 等受保护路径，请勿引用敏感目录。"),
+        "PRIV_SENSITIVE_PATH" to ("敏感凭据路径" to "检测到 .ssh / .env 及 iFlyTerm 配置目录等受保护路径，请勿引用敏感目录。"),
         "PRIV_HOST_PATH" to ("本机绝对路径" to "包含受限本机路径已被处理，请仅使用工作区相对路径。"),
         "PRIV_PRIVATE_NET" to ("内网地址或主机标识" to "包含受限内网地址或主机标识，请去除具体内网地址后重试。"),
-        "PAYLOAD_TOO_LARGE" to ("消息超过 64 KiB 安全上限" to "单条跨机消息不可超过 64 KiB，请精简内容或分步提问。"),
-        "PRIV_INTERNAL_ERROR" to ("隐私网关 Fail-Closed 熔断" to "脱敏网关触发 Fail-Closed 安全保护，已阻断发送；请简化内容后重试。")
+        "PAYLOAD_TOO_LARGE" to ("消息超过 64 KB 安全上限" to "单条跨机消息不可超过 64 KB，请精简内容或分步提问。"),
+        "PRIV_INTERNAL_ERROR" to ("隐私安全保护已拦截" to "脱敏网关触发隐私安全保护，已阻断发送；请简化内容后重试。")
     )
 
     private val CATEGORY_LABELS: Map<String, String> = mapOf(
@@ -389,7 +389,7 @@ object FedUiHelper {
             return when (trans) {
                 "p2p_lan" -> HostStatusDesc(
                     label = "在线 · 局域网直连",
-                    detail = "L1 局域网端到端 QUIC 直连活跃$rttSuffix",
+                    detail = "局域网点对点直连活跃$rttSuffix",
                     tone = HostStatusTone.L1,
                     transportBadge = "L1 LAN"
                 )
@@ -457,8 +457,8 @@ object FedUiHelper {
     }
 
     fun tierFullLabel(tier: String): String = when (tier.trim().lowercase(Locale.ROOT)) {
-        "controlled_task" -> "受控任务执行 (controlled_task)"
-        else -> "只读查询 (read_only)"
+        "controlled_task" -> "受控任务执行"
+        else -> "只读查询"
     }
 
     fun formatRedactedCategories(categories: Map<String, Int>): String {
@@ -497,10 +497,11 @@ object FedUiHelper {
             val lookupKey = if (rule.isNotEmpty()) rule else code.uppercase(Locale.ROOT)
             val meta = PRIV_RULE_META[lookupKey]
             val title = if (meta != null) "出站已阻断：${meta.first}" else "出站隐私网关已阻断"
-            val guidance = meta?.second ?: "检测到高危敏感内容（规则 ${lookupKey.ifEmpty { "STRICT" }}），已阻止外发。请编辑输入框移除敏感信息后重试。"
+            val guidance = meta?.second ?: "检测到高危敏感内容，已阻止外发。请编辑输入框移除敏感信息后重试。"
+            val ruleLabel = meta?.first ?: "严格出站脱敏策略"
             return RecoveryInfo(
                 title = title,
-                summary = if (lookupKey.isNotEmpty()) "命中规则：$lookupKey（strict 不可降级，已阻止外发）" else "strict 出站脱敏策略已阻止本次外发",
+                summary = "已触发「$ruleLabel」（严格模式不可降级，已阻止外发）",
                 guidance = guidance,
                 tone = HostStatusTone.RED,
                 ruleId = lookupKey,
@@ -510,9 +511,9 @@ object FedUiHelper {
 
         if (code == "hook_not_installed") {
             return RecoveryInfo(
-                title = "未检测到强制护栏 Hook",
-                summary = "当前 CLI 尚未安装或启用 iFlyTerm PreToolUse/Stop Hook，已按安全策略拒绝开启暴露。",
-                guidance = "请在电脑端执行一次 hook 安装后再试：",
+                title = "未检测到操作前安全拦截",
+                summary = "当前 CLI 尚未安装或启用 iFlyTerm 操作前安全拦截，已按安全策略拒绝开启暴露。",
+                guidance = "请在电脑端执行一次安装命令后再试：",
                 tone = HostStatusTone.AMBER,
                 copyCommand = "iflyterm hook install",
                 errorCode = code
@@ -532,7 +533,7 @@ object FedUiHelper {
         if (code == "lockdown_active" || httpCode == 503) {
             return RecoveryInfo(
                 title = "跨机协作已处于急停状态",
-                summary = rawMessage.ifBlank { "已开启全局 Kill Switch，所有入站与出站跨主机消息均已熔断。" },
+                summary = rawMessage.ifBlank { "已开启跨机全局急停，所有入站与出站跨主机消息均已暂停。" },
                 guidance = "如需恢复，请在「跨主机协同与互信」面板中手动解除急停。",
                 tone = HostStatusTone.RED,
                 errorCode = code.ifEmpty { "lockdown_active" }
@@ -543,7 +544,7 @@ object FedUiHelper {
             val summary = when (code) {
                 "exposure_closed" -> "$target 未开启跨机暴露，或授权窗口已过期/未包含本机。"
                 "tier_denied" -> "$target 的暴露权限档位低于本次请求所需档位（或当前会话处于只读受控回合）。"
-                "forbidden_loopback_token" -> "当前连接方式不支持联邦提权写操作，请通过已配对公网加密中转（mTLS）或电脑端 Web/CLI 操作。"
+                "forbidden_loopback_token" -> "当前连接方式不支持联邦提权写操作，请通过已配对公网加密中转（双向加密通道）或电脑端操作。"
                 "ui_nonce_expired" -> "安全会话已过期，请刷新页面或重新连接后重试。"
                 else -> rawMessage.ifBlank { "对端拒绝了本次跨主机请求（HTTP 403）。" }
             }
@@ -570,7 +571,7 @@ object FedUiHelper {
             val detail = when (code) {
                 "loop_detected" -> "检测到跨机调用环路，已自动拦截防止死循环。"
                 "hop_limit_exceeded" -> "跨机转发跳数已达安全上限，无法继续向下游派发。"
-                "trace_fanout_exceeded" -> "单次追踪扇出请求数已达上限，已自动拦截。"
+                "trace_fanout_exceeded" -> "单次追踪并发派发请求数已达上限，已自动拦截。"
                 "rate_limited" -> "跨机请求频率过高，请稍候片刻再试。"
                 else -> rawMessage.ifBlank { "请求未通过安全护栏校验（HTTP 422）。" }
             }

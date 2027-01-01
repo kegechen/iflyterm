@@ -279,7 +279,7 @@ object Wave3DoctorSheetHelper {
             rowFixButtons.clear()
             checksContainer.removeAllViews()
             checksContainer.addView(TextView(activity).apply {
-                text = "若电脑端版本较旧尚未支持 /api/doctor，请先升级电脑端 iFlyTerm，或点击「连接诊断日志」查看本地隧道日志。"
+                text = "若电脑端版本较旧尚未支持系统健康自检，请先升级电脑端 iFlyTerm，或点击「连接诊断日志」查看本地连接日志。"
                 textSize = 12.5f
                 setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
                 setLineSpacing(0f, 1.3f)
@@ -454,7 +454,7 @@ object Wave3DoctorSheetHelper {
                                     context = activity,
                                     title = "确认执行高影响修复？",
                                     subtitle = item.title,
-                                    message = "即将执行「${item.fixLabel.ifBlank { item.fixActionId }}」，可能短暂重连本地守护服务（不会终止正在运行的终端）。确认继续？",
+                                    message = "即将执行「${item.fixLabel.ifBlank { "修复操作" }}」，可能短暂重连本地守护服务（不会终止正在运行的终端）。确认继续？",
                                     positiveText = "确认执行",
                                     isDangerous = true,
                                     onPositive = { executeFix(listOf(item.fixActionId), true) }
@@ -530,7 +530,7 @@ object Wave3DoctorSheetHelper {
                         }
                         if (!isAlive()) return@launch
                         val okCount = res.results.count { it.ok }
-                        val msgSummary = res.results.joinToString("；") { it.message.ifBlank { it.actionId } }
+                        val msgSummary = res.results.joinToString("；") { it.message.ifBlank { "已执行修复" } }
                         Toast.makeText(
                             activity,
                             if (msgSummary.isNotBlank()) msgSummary.take(80) else "已完成 $okCount 项修复",

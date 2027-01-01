@@ -771,9 +771,9 @@ object VoiceTurnController {
         }
 
         if (code == "upstream_timeout" || msg.contains("超时") || low.contains("timeout") || low.contains("timed out")) {
-            val isUpstream = code.startsWith("upstream") || msg.contains("前厅")
+            val isUpstream = code.startsWith("upstream") || msg.contains("前厅") || msg.contains("语音助手")
             return VoiceErrorPresentation(
-                spokenPrompt = "前厅响应超时了，请再说一次。",
+                spokenPrompt = "语音助手响应超时了，请再说一次。",
                 statusHint = "响应超时，可点击重试或重新说话",
                 perfStage = if (isUpstream) "upstream" else "network",
                 perfKind = if (isUpstream) "upstream_timeout" else "net_timeout",
@@ -794,6 +794,7 @@ object VoiceTurnController {
         val isTransport = code == "transport_error" ||
             msg.contains("SSE 连接中断") ||
             msg.contains("SSE 流意外中断") ||
+            msg.contains("实时连接意外中断") ||
             msg.contains("网络连接错误") ||
             msg.contains("网络连接中断") ||
             msg.contains("空响应流")
@@ -819,7 +820,7 @@ object VoiceTurnController {
         }
 
         return VoiceErrorPresentation(
-            spokenPrompt = "前厅处理出错了，请检查模型状态或重试。",
+            spokenPrompt = "语音助手处理出错了，请检查模型状态或重试。",
             statusHint = "请求失败，可点击重试或重新说话",
             perfStage = "upstream",
             perfKind = code.ifBlank { httpCode?.let { "http_$it" } ?: "sse_error" },

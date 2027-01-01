@@ -4251,7 +4251,7 @@ class MainActivity : AppCompatActivity() {
             ThemeHelper.createSheetHeader(
                 this,
                 "切换与管理主机",
-                if (hosts.isEmpty()) "支持同时管理多台 Windows / macOS / Linux 电脑" else "已保存 ${hosts.size} 台主机 · 点击即可无缝热切"
+                if (hosts.isEmpty()) "支持同时管理多台 Windows / macOS / Linux 电脑" else "已保存 ${hosts.size} 台主机 · 点击快速切换"
             )
         )
 
@@ -4785,7 +4785,7 @@ class MainActivity : AppCompatActivity() {
                 ThemeHelper.showConfirmSheet(
                     context = this@MainActivity,
                     title = "确认重置全局 E2EE 设备密钥？",
-                    message = "此操作将重新生成本机 Ed25519 公私钥，导致全部 ${relayHosts.size} 台公网中转主机（$names）均需重新扫码配对。",
+                    message = "此操作将重新生成本机加密密钥对，导致全部 ${relayHosts.size} 台公网中转主机（$names）均需重新扫码配对。",
                     positiveText = "确认重置",
                     isDangerous = true,
                     onPositive = {
@@ -5993,7 +5993,7 @@ class MainActivity : AppCompatActivity() {
         val relayGroup = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val etRelayUrl = ThemeHelper.createStyledEditText(this, "中转地址 (wss://relay.example.com/v1)", editingHost?.relayUrl.orEmpty())
         val etRelayNode = ThemeHelper.createStyledEditText(this, "电脑节点 ID (32位 hex)", editingHost?.relayNodeId.orEmpty())
-        val etRelayPcFp = ThemeHelper.createStyledEditText(this, "电脑公钥指纹 pc_fp (64位 hex)", editingHost?.relayPcFp.orEmpty())
+        val etRelayPcFp = ThemeHelper.createStyledEditText(this, "电脑公钥指纹（64 位十六进制）", editingHost?.relayPcFp.orEmpty())
         val etRelayToken = ThemeHelper.createStyledEditText(this, "中转访问令牌（留空保持已保存令牌）").apply {
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
@@ -6001,7 +6001,7 @@ class MainActivity : AppCompatActivity() {
         relayGroup.addView(etRelayUrl)
         relayGroup.addView(ThemeHelper.createFieldLabel(this, "电脑节点 ID"))
         relayGroup.addView(etRelayNode)
-        relayGroup.addView(ThemeHelper.createFieldLabel(this, "电脑证书指纹 (pc_fp)"))
+        relayGroup.addView(ThemeHelper.createFieldLabel(this, "电脑公钥指纹"))
         relayGroup.addView(etRelayPcFp)
         relayGroup.addView(ThemeHelper.createFieldLabel(this, "中转访问令牌（可选）"))
         relayGroup.addView(etRelayToken)
@@ -6251,7 +6251,7 @@ class MainActivity : AppCompatActivity() {
                 val relayTokInput = etRelayToken.text.toString().trim()
                 if (selectedMode == ConnectionMode.RELAY && relayTokInput.startsWith("ift1.", ignoreCase = true)) {
                     showFormError(
-                        "官方通行证（ift1）仅支持通过登录或扫码配对自动下发，请勿手动填入自建令牌栏",
+                        "官方通行证仅支持通过登录或扫码配对自动下发，请勿手动填入自建令牌栏",
                         etRelayToken
                     )
                     return@setOnClickListener

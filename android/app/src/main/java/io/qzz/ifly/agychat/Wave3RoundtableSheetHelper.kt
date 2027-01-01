@@ -96,7 +96,7 @@ object Wave3RoundtableSheetHelper {
             setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
         })
         titleCol.addView(TextView(activity).apply {
-            text = "单聊天室多声部受控评审（2~5 席 · 最多 3 轮 · 随时急停）"
+            text = "单聊天室多模型协同评审（2~5 席 · 最多 3 轮 · 随时急停）"
             textSize = 12f
             setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
         })
@@ -1036,7 +1036,7 @@ object Wave3RoundtableSheetHelper {
 
                 if (sc.decisionsNeeded.isNotEmpty()) {
                     sumCard.addView(TextView(activity).apply {
-                        text = "待拍板事项"
+                        text = "待决策事项"
                         textSize = 12f
                         setTypeface(null, Typeface.BOLD)
                         setTextColor(divBadgeFg)
@@ -1109,7 +1109,7 @@ object Wave3RoundtableSheetHelper {
             }
             val (confirmSheet, confirmRoot) = ThemeHelper.createStyledSheet(activity)
             confirmSheet.behavior.isDraggable = false
-            confirmRoot.addView(ThemeHelper.createSheetHeader(activity, "暂停全员圆桌讨论？", "立即停止后续扇出并清理尚未发出的圆桌排队消息"))
+            confirmRoot.addView(ThemeHelper.createSheetHeader(activity, "暂停全员圆桌讨论？", "立即停止后续并发派发并清理尚未发出的圆桌排队消息"))
             confirmRoot.addView(cbCtrlC, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = (12 * dp).toInt()
             })

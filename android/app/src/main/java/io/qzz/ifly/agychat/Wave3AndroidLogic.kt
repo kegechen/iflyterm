@@ -317,7 +317,7 @@ object Wave3AndroidLogic {
                 }
             }
             if (card.decisionsNeeded.isNotEmpty()) {
-                append("待拍板事项：\n")
+                append("待决策事项：\n")
                 card.decisionsNeeded.forEachIndexed { idx, line ->
                     append("${idx + 1}. $line\n")
                 }

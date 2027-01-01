@@ -2417,7 +2417,7 @@ class AgyApiClient(
             return VoiceSttFetchResult.Err(400, "empty_audio", "未采集到有效音频")
         }
         if (audioBytes.size > io.qzz.ifly.agychat.voice.VoiceWave2Logic.CLOUD_STT_MAX_BYTES) {
-            return VoiceSttFetchResult.Err(413, "audio_too_large", "音频超出 5MiB 上限")
+            return VoiceSttFetchResult.Err(413, "audio_too_large", "音频超出 5 MB 上限")
         }
         val base = try {
             requireBaseUrl()
@@ -3251,7 +3251,7 @@ class AgyApiClient(
                                     "error" -> {
                                         sawError = true
                                         listener.onError(
-                                            obj.optString("message", "前厅返回错误"),
+                                            obj.optString("message", "语音助手返回错误"),
                                             obj.optString("code", "")
                                         )
                                     }
@@ -3259,7 +3259,7 @@ class AgyApiClient(
                             }
                         }
                         if (!call.isCanceled() && !sawDone && !sawError) {
-                            listener.onError("SSE 流意外中断（发生网络错误），可重试当前轮", "transport_error")
+                            listener.onError("实时连接意外中断（发生网络错误），可重试当前轮", "transport_error")
                         }
                     } catch (e: IOException) {
                         if (!call.isCanceled() && !sawDone && !sawError) {

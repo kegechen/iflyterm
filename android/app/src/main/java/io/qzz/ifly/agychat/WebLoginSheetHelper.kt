@@ -2383,7 +2383,7 @@ object WebLoginSheetHelper {
                         LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                     )
                     val kickBtn = TextView(activity).apply {
-                        text = "踢下线"
+                        text = "下线"
                         textSize = 12.5f
                         setTypeface(typeface, Typeface.BOLD)
                         setTextColor(ContextCompat.getColor(activity, R.color.danger_text))
@@ -2391,7 +2391,7 @@ object WebLoginSheetHelper {
                         minimumHeight = (44 * dp).toInt()
                         isClickable = true
                         isFocusable = true
-                        contentDescription = "将 ${item.browserSummary} 网页会话踢下线"
+                        contentDescription = "将 ${item.browserSummary} 网页会话下线"
                         // InsetDrawable keeps 32dp visual pill inside 44dp touch target; immediately restore horizontal padding!
                         val insetV = (6 * dp).roundToInt()
                         val visualBg = createRoundMaskRipple(
@@ -2408,9 +2408,9 @@ object WebLoginSheetHelper {
                             val ipPart = if (item.clientIpMasked.isNotBlank()) "（${item.clientIpMasked}）" else ""
                             ThemeHelper.showConfirmSheet(
                                 context = activity,
-                                title = "确认将该网页会话踢下线？",
-                                message = "确认将「${item.browserSummary}」$ipPart 踢下线？对端浏览器将立即断开并清理缓存。",
-                                positiveText = "确认踢下线",
+                                title = "确认将该网页会话下线？",
+                                message = "确认将「${item.browserSummary}」$ipPart 下线？对端浏览器将立即断开并清理缓存。",
+                                positiveText = "确认下线",
                                 negativeText = "取消",
                                 isDangerous = true,
                                 onPositive = { performRevokeSingle(item) }

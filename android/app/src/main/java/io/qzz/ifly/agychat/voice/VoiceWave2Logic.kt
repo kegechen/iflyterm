@@ -36,6 +36,24 @@ object VoiceWave2Logic {
         UNAVAILABLE
     }
 
+    enum class OfflineComposerVoiceMode {
+        OFFLINE_READY,
+        NEEDS_MODEL_DOWNLOAD,
+        UNAVAILABLE
+    }
+
+    enum class RunningSendMode {
+        QUEUE,
+        STEER
+    }
+
+    data class RunningSendBarState(
+        val visible: Boolean,
+        val mode: RunningSendMode,
+        val headerText: String,
+        val primaryButtonLabel: String
+    )
+
     data class Sse404RecoveryDecision(
         val shouldRebuildSession: Boolean,
         val delayMs: Long = 0L,
@@ -188,6 +206,110 @@ object VoiceWave2Logic {
         return t.codePointCount(0, t.length) > POLISH_MAX_RUNES
     }
 
+    fun resolveOfflineComposerVoiceMode(
+        isVoiceBeta: Boolean,
+        hasSherpaInstalled: Boolean
+    ): OfflineComposerVoiceMode = when {
+        !isVoiceBeta -> OfflineComposerVoiceMode.UNAVAILABLE
+        hasSherpaInstalled -> OfflineComposerVoiceMode.OFFLINE_READY
+        else -> OfflineComposerVoiceMode.NEEDS_MODEL_DOWNLOAD
+    }
+
+    fun resolveEmptyComposerPlaceholder(
+        voiceMode: OfflineComposerVoiceMode,
+        isSending: Boolean,
+        isImportingImages: Boolean,
+        hasImages: Boolean,
+        hasQuote: Boolean,
+        isMainRunning: Boolean
+    ): String = when {
+        isSending -> "发送中…"
+        isImportingImages -> "正在读取图片…"
+        hasImages -> "添加图片说明…"
+        hasQuote -> "回复引用内容…"
+        voiceMode == OfflineComposerVoiceMode.OFFLINE_READY -> "长按语音转文字"
+        isMainRunning -> "追加消息（/ 命令 · @ 会话）"
+        else -> "输入消息（/ 命令 · @ 会话）"
+    }
+
+    fun shouldCenterEmptyComposerPlaceholder(
+        voiceMode: OfflineComposerVoiceMode,
+        draftText: String,
+        hasImages: Boolean,
+        hasQuote: Boolean,
+        isSending: Boolean,
+        isImportingImages: Boolean,
+        isDictating: Boolean
+    ): Boolean {
+        return voiceMode == OfflineComposerVoiceMode.OFFLINE_READY &&
+            draftText.isEmpty() &&
+            !hasImages &&
+            !hasQuote &&
+            !isSending &&
+            !isImportingImages &&
+            !isDictating
+    }
+
+    fun shouldAllowEmptyComposerLongPressVoice(
+        voiceMode: OfflineComposerVoiceMode,
+        draftText: String,
+        hasImages: Boolean,
+        hasQuote: Boolean = false,
+        isSending: Boolean,
+        isImportingImages: Boolean,
+        isDictating: Boolean
+    ): Boolean {
+        return voiceMode == OfflineComposerVoiceMode.OFFLINE_READY &&
+            draftText.isEmpty() &&
+            !hasImages &&
+            !hasQuote &&
+            !isSending &&
+            !isImportingImages &&
+            !isDictating
+    }
+
+    fun shouldShowCompactMicInToolbar(
+        voiceMode: OfflineComposerVoiceMode,
+        hasPayload: Boolean
+    ): Boolean = when (voiceMode) {
+        OfflineComposerVoiceMode.OFFLINE_READY -> hasPayload
+        OfflineComposerVoiceMode.NEEDS_MODEL_DOWNLOAD -> true
+        OfflineComposerVoiceMode.UNAVAILABLE -> false
+    }
+
+    fun polishLoadingSubtitle(style: String, elapsedMs: Long): String {
+        val isConcise = style.trim().equals("concise", ignoreCase = true)
+        return if (elapsedMs >= 3000L) {
+            if (isConcise) "正在进一步凝练表达，请稍候…" else "内容较丰富，正在完善细节与约束…"
+        } else {
+            if (isConcise) "正在精简冗余表达并提炼要点…" else "正在提炼关键信息并梳理结构…"
+        }
+    }
+
+    fun resolveRunningSendBarState(
+        isMainRunning: Boolean,
+        hasPayload: Boolean,
+        boundPid: Long,
+        isSending: Boolean,
+        isImportingImages: Boolean,
+        isDictating: Boolean,
+        selectedMode: RunningSendMode
+    ): RunningSendBarState {
+        val visible = isMainRunning && hasPayload && boundPid > 0L &&
+            !isSending && !isImportingImages && !isDictating
+        val effectiveMode = if (visible) selectedMode else RunningSendMode.QUEUE
+        return RunningSendBarState(
+            visible = visible,
+            mode = effectiveMode,
+            headerText = if (effectiveMode == RunningSendMode.STEER) {
+                "AI 运行中 · 立即插话引导"
+            } else {
+                "AI 运行中 · 发送方式"
+            },
+            primaryButtonLabel = if (effectiveMode == RunningSendMode.STEER) "引导" else "排队"
+        )
+    }
+
     fun mapPolishError(
         httpCode: Int,
         code: String,
@@ -197,36 +319,37 @@ object VoiceWave2Logic {
         val c = code.trim().lowercase(Locale.ROOT)
         return when {
             c == "forbidden_command" || httpCode == 422 -> PolishErrorPresentation(
-                message = "整理结果命中受限重置指令，已自动拦截，请保留原文",
+                message = "整理结果包含受限重置命令，已自动拦截，原内容未改动",
                 retryable = false
             )
             c == "rate_limited" || httpCode == 429 -> {
                 val sec = retryAfterSec.coerceAtLeast(3)
                 PolishErrorPresentation(
-                    message = "整理过于频繁，请 ${sec} 秒后重试",
+                    message = "操作过于频繁，请 ${sec} 秒后重试",
                     cooldownSec = sec,
                     retryable = true
                 )
             }
             c == "voice_llm_unavailable" || httpCode == 503 -> PolishErrorPresentation(
-                message = "暂未配置轻量整理模型，已保留原文听写",
+                message = "电脑端暂未配置需求整理模型，已保留原内容",
                 shouldHidePolishEntry = true,
                 retryable = false
             )
-            c == "client_timeout" -> PolishErrorPresentation(
-                message = "网络响应超时，已保留原文，可点击重试",
-                retryable = true
-            )
-            c == "upstream_timeout" || httpCode == 504 -> PolishErrorPresentation(
-                message = "模型整理超时，已保留原文，可点击重试",
+            c == "client_timeout" || c == "upstream_timeout" || httpCode == 504 -> PolishErrorPresentation(
+                message = "需求整理超时，已保留原内容，请重试",
                 retryable = true
             )
             c == "input_too_long" -> PolishErrorPresentation(
                 message = "内容超出 2000 字上限，请精简后再整理",
                 retryable = false
             )
+            httpCode == 502 || c == "upstream_error" -> PolishErrorPresentation(
+                message = "需求整理服务暂时不可用，已保留原内容，请稍后重试",
+                retryable = true
+            )
             else -> PolishErrorPresentation(
-                message = rawError.trim().ifEmpty { "整理失败，已保留原文" },
+                message = rawError.trim().takeIf { it.isNotEmpty() && !it.contains("Exception") && !it.contains("EOF") }
+                    ?: "需求整理服务暂时不可用，已保留原内容，请稍后重试",
                 retryable = true
             )
         }
@@ -551,7 +674,7 @@ object VoiceWave2Logic {
     /**
      * Plan A+ compact fallback for extreme narrow screens / large font scales (e.g. 360dp @ 1.3x):
      * switches the polish pill label from "整理需求" to compact "整理" (while keeping full
-     * contentDescription "AI 一键整理需求") whenever the full pill would exceed the available
+     * contentDescription "AI 整理需求") whenever the full pill would exceed the available
      * single-row HorizontalScrollView width. Uses hysteresisPx to avoid boundary oscillation.
      */
     fun shouldUseCompactPolishLabel(

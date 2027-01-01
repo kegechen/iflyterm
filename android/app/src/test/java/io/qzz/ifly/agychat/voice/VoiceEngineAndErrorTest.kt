@@ -26,8 +26,8 @@ class VoiceEngineAndErrorTest {
         assertEquals(VoiceModelPluginStore.ENGINE_DIRECT_MAIN, VoiceModelPluginStore.normalizeEngineMode("DIRECT_MAIN"))
         assertEquals(VoiceModelPluginStore.ENGINE_AGY_SUBAGENT, VoiceModelPluginStore.normalizeEngineMode("agy_subagent"))
 
-        assertEquals("轻量前厅（默认）", VoiceModelPluginStore.engineModeShortLabel(VoiceModelPluginStore.ENGINE_LIGHT_HTTP))
-        assertEquals("轻量前厅（默认）", VoiceModelPluginStore.engineModeShortLabel(""))
+        assertEquals("轻量助手（默认）", VoiceModelPluginStore.engineModeShortLabel(VoiceModelPluginStore.ENGINE_LIGHT_HTTP))
+        assertEquals("轻量助手（默认）", VoiceModelPluginStore.engineModeShortLabel(""))
         assertEquals("主会话直通", VoiceModelPluginStore.engineModeShortLabel(VoiceModelPluginStore.ENGINE_DIRECT_MAIN))
         assertEquals("agy 子代理", VoiceModelPluginStore.engineModeShortLabel(VoiceModelPluginStore.ENGINE_AGY_SUBAGENT))
     }

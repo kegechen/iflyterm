@@ -517,7 +517,7 @@ object SessionRoleSheetHelper {
             setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
         })
         guardCol.addView(TextView(activity).apply {
-            text = "仅拦截仓库代码编辑工具，放行 scratch 与协同命令"
+            text = "禁止修改仓库代码，仅放行临时文件与协同命令"
             textSize = 11.5f
             setLineSpacing(0f, 1.22f)
             setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
@@ -622,7 +622,7 @@ object SessionRoleSheetHelper {
             when (mode) {
                 "hook" -> {
                     val accent = Color.parseColor(if (night) "#34D399" else "#047857")
-                    tvCliHint.text = "✓ $cliDisplay：Hook 原生实时生效"
+                    tvCliHint.text = "✓ $cliDisplay：角色规则原生实时生效"
                     tvCliHint.setTextColor(accent)
                     tvCliHint.background = buildSoftBannerBg(activity, accent)
                 }

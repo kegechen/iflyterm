@@ -683,7 +683,7 @@ object MonitorSheetHelper {
             tvStatus.text = when {
                 loadMoreTarget == "sessions" -> "正在加载更多历史会话..."
                 loadMoreTarget == "tasks" -> "正在加载更多历史任务..."
-                includeRbuild -> "正在查询会话与构建工具状态 (rbuild / winbuild)..."
+                includeRbuild -> "正在查询会话与远端构建节点状态..."
                 else -> "正在刷新实时状态..."
             }
             btnRefresh.isEnabled = false
@@ -1114,7 +1114,7 @@ object MonitorSheetHelper {
 
         // Card 1: Token Usage
         val usageCard = makeSectionCard(context)
-        usageCard.addView(makeSectionTitle(context, "上下文 Context 用量（$kindTag）"))
+        usageCard.addView(makeSectionTitle(context, "上下文用量（$kindTag）"))
 
         if (ctx.contextUsed <= 0 && ctx.totalSteps <= 0) {
             usageCard.addView(TextView(context).apply {
@@ -1468,7 +1468,7 @@ object MonitorSheetHelper {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val tvTitle = makeSectionTitle(context, "构建任务监控（本机 + rbuild / winbuild）").apply {
+        val tvTitle = makeSectionTitle(context, "构建任务监控（本机与远端构建节点）").apply {
             setPadding(0, 0, 0, 0)
         }
         val btnRbuild = MaterialButton(
@@ -1542,14 +1542,14 @@ object MonitorSheetHelper {
             })
         } else if (loadingBuilds) {
             card.addView(TextView(context).apply {
-                text = "正在查询远端构建机状态（rbuild / winbuild）..."
+                text = "正在查询远端构建节点状态..."
                 textSize = 12f
                 setTextColor(ContextCompat.getColor(context, R.color.text_muted))
                 setPadding(0, (8 * dp).toInt(), 0, 0)
             })
         } else if (rbuildQueried) {
             card.addView(TextView(context).apply {
-                text = "未检测到 rbuild / winbuild 构建工具（也可通过 IFLYTERM_BUILD_STATUS_SCRIPT 自定义）"
+                text = "未检测到远端构建节点配置（也可通过自定义状态脚本接入）"
                 textSize = 12f
                 setTextColor(ContextCompat.getColor(context, R.color.text_muted))
                 setPadding(0, (8 * dp).toInt(), 0, 0)

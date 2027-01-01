@@ -217,6 +217,8 @@ class ChatActivity : AppCompatActivity() {
     private var currentTeamInfo: SessionTeamInfo? = null
     private var floatingNavDock: ChatFloatingNavDockHelper? = null
     private var composerVoiceController: io.qzz.ifly.agychat.voice.ComposerVoiceController? = null
+    private var runningSendMode = io.qzz.ifly.agychat.voice.VoiceWave2Logic.RunningSendMode.QUEUE
+    private var lastRunningBarRenderedSig: String? = null
     private var lastVoiceUndoNotifiedForSession: Boolean = false
     private val dictationMicPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -756,13 +758,29 @@ class ChatActivity : AppCompatActivity() {
             }
         }
         binding.btnAttachImage.setOnClickListener { openImagePicker() }
-        binding.btnSlashCommands.setOnClickListener { showSlashCommandsSheet() }
         binding.btnMentionSession.setOnClickListener { showMentionSessionSheet() }
         binding.btnVoiceCall.setOnClickListener { openDirectVoiceCall() }
+        binding.btnModeQueue.setOnClickListener {
+            if (runningSendMode != io.qzz.ifly.agychat.voice.VoiceWave2Logic.RunningSendMode.QUEUE) {
+                it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                runningSendMode = io.qzz.ifly.agychat.voice.VoiceWave2Logic.RunningSendMode.QUEUE
+                updateActionButton()
+            }
+        }
+        binding.btnModeSteer.setOnClickListener {
+            if (runningSendMode != io.qzz.ifly.agychat.voice.VoiceWave2Logic.RunningSendMode.STEER) {
+                it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                runningSendMode = io.qzz.ifly.agychat.voice.VoiceWave2Logic.RunningSendMode.STEER
+                updateActionButton()
+            }
+        }
         setupInlineVoiceCallDock()
         setupComposerVoiceController()
         refreshVoiceCallEnvironment()
         updateVoiceCallButtonVisibility(refreshGlobalBanner = true)
+        if (::binding.isInitialized && ::warmSession.isInitialized) {
+            updateActionButton()
+        }
         binding.btnAuthPromptAction.setOnClickListener {
             currentAuthPrompt?.let { prompt ->
                 if (prompt.kind == "tui_confirm") {
@@ -787,9 +805,7 @@ class ChatActivity : AppCompatActivity() {
         }
         binding.cardPendingAuthPrompt.setOnClickListener(showAuthDetail)
         binding.tvAuthPromptHint.setOnClickListener(showAuthDetail)
-        binding.btnSend.setOnClickListener { onPrimaryActionClicked() }
-        binding.btnSteerSend.setOnClickListener { onSteerSendClicked() }
-        binding.btnSend.setOnLongClickListener {
+        val longPressSendOptions = View.OnLongClickListener {
             val txt = binding.etMessage.text.toString().trim()
             if (pendingImageUris.isEmpty() && !isSending && inFlightPastedImages == 0) {
                 val (isBtw, btwQuestion) = parseBtwCommand(txt)
@@ -797,7 +813,7 @@ class ChatActivity : AppCompatActivity() {
                     clearInputAndDraft(preserveQuote = true)
                     hideSlashSuggestions()
                     openBtwSheet(btwQuestion)
-                    return@setOnLongClickListener true
+                    return@OnLongClickListener true
                 }
             }
             if ((txt.isNotEmpty() || pendingImageUris.isNotEmpty()) &&
@@ -805,11 +821,15 @@ class ChatActivity : AppCompatActivity() {
                 !isSending &&
                 inFlightPastedImages == 0
             ) {
-                if (isTuiConfirmBlocking()) return@setOnLongClickListener true
+                if (isTuiConfirmBlocking()) return@OnLongClickListener true
                 showSendOptionsDialog(txt)
                 true
             } else false
         }
+        binding.btnSend.setOnClickListener { onPrimaryActionClicked() }
+        binding.btnSend.setOnLongClickListener(longPressSendOptions)
+        binding.btnSendModePrimary.setOnClickListener { onPrimaryActionClicked() }
+        binding.btnSendModePrimary.setOnLongClickListener(longPressSendOptions)
         binding.cardResumeMetaPreview.setOnClickListener {
             if (!isResumingConversation && !isCurrentAStudioSession()) {
                 showCustomResumeDialog()
@@ -1616,7 +1636,7 @@ class ChatActivity : AppCompatActivity() {
             )
             "unconfirmed" -> arrayOf(
                 "终端未确认收到",
-                opt.errorMsg.ifBlank { "终端仍为空闲且未记录该消息，可能被终端吞掉。可立即重发或放回编辑。" },
+                opt.errorMsg.ifBlank { "终端仍为空闲且未记录该消息，可能未被终端接收。可立即重发或放回编辑。" },
                 "立即重发",
                 "删除"
             )
@@ -2129,7 +2149,7 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun parseBtwCommand(rawText: String): Pair<Boolean, String> {
-        val trimmed = rawText.trim()
+        val trimmed = SlashCompletionHelper.normalizeLeadingSlash(rawText).trim()
         if (trimmed.equals("/btw", ignoreCase = true)) {
             return true to ""
         }
@@ -2184,9 +2204,9 @@ class ChatActivity : AppCompatActivity() {
         if (!isSlashActionAllowed() || isTuiConfirmBlocking()) return
         exitDeepHistoryForSendIfNeeded()
         if (ChatStateDecoupler.shouldAutoEnqueue(mainRunState, runState)) {
-            enqueueText(cmd, clearInput = false)
+            enqueueText(cmd, clearInput = true)
         } else {
-            dispatchTextNow(cmd, steer = false, clearInput = false)
+            dispatchTextNow(cmd, steer = false, clearInput = true)
         }
     }
 
@@ -2359,11 +2379,7 @@ class ChatActivity : AppCompatActivity() {
             return
         }
         val catalog = slashCatalog.ifEmpty { SlashCompletionHelper.defaultLocalCatalog(activeProviderName()) }
-        var result = if (warmSession.pendingQuote == null) {
-            SlashCompletionHelper.resolveSuggestions(raw, catalog)
-        } else {
-            null
-        }
+        var result = SlashCompletionHelper.resolveSuggestions(raw, catalog)
         if (result == null) {
             val cursor = binding.etMessage.selectionStart.takeIf { it >= 0 } ?: raw.length
             val cachedFed = FedUiHelper.getCachedHosts(boundHostId)
@@ -2524,7 +2540,7 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun findInteractiveTuiCommand(rawText: String): AgySlashCommand? {
-        val trimmed = rawText.trim()
+        val trimmed = SlashCompletionHelper.normalizeLeadingSlash(rawText).trim()
         if (!trimmed.startsWith("/") || trimmed.contains('\n')) return null
         val tokens = trimmed.split(Regex("\\s+")).filter { it.isNotEmpty() }
         if (tokens.isEmpty()) return null
@@ -3770,44 +3786,6 @@ class ChatActivity : AppCompatActivity() {
         hideSlashSuggestions()
     }
 
-    private fun showSlashCommandsSheet() {
-        if (!isSlashActionAllowed()) {
-            Toast.makeText(this, "请先在电脑终端恢复对话后再使用斜杠指令", Toast.LENGTH_SHORT).show()
-            return
-        }
-        ensureSlashCatalogLoaded(forceRefresh = false)
-        val catalog = slashCatalog.ifEmpty { SlashCompletionHelper.defaultLocalCatalog(activeProviderName()) }
-        SlashCompletionHelper.showCatalogSheet(
-            activity = this,
-            catalog = catalog
-        ) { cmd ->
-            when {
-                cmd.command.equals("/btw", ignoreCase = true) -> {
-                    openBtwSheet("")
-                }
-                cmd.command.equals("/rename", ignoreCase = true) -> {
-                    showEditTitleSheet()
-                }
-                cmd.confirm -> {
-                    confirmAndSendResetSlashCommand(
-                        cmd.command,
-                        "将在当前终端发送 ${cmd.command}（${cmd.description.ifBlank { cmd.title }}），确认继续？"
-                    )
-                }
-                cmd.interactiveTui && cmd.args.isEmpty() -> {
-                    dispatchInteractiveTuiCommand(cmd.command, clearInput = false)
-                }
-                !cmd.needsArgs && cmd.args.isEmpty() -> {
-                    dispatchSlashCommand(cmd.command)
-                }
-                else -> {
-                    slashDismissedText = ""
-                    applySlashPrefixToInput("${cmd.command} ")
-                }
-            }
-        }
-    }
-
     private fun showEditTitleSheet(focusAlias: Boolean = false) {
         if (isFinishing || isDestroyed || activeSessionKind != "main") return
         val targetConvId = rootConversationId.ifBlank { conversationId }.trim()
@@ -4338,6 +4316,9 @@ class ChatActivity : AppCompatActivity() {
         ThemeHelper.applyScreenSecurity(this)
         refreshVoiceCallEnvironment()
         updateVoiceCallButtonVisibility(refreshGlobalBanner = true)
+        if (::binding.isInitialized && ::warmSession.isInitialized) {
+            updateActionButton()
+        }
         if (::adapter.isInitialized && adapter.hasAnyBoundFileCards()) {
             scope.launch {
                 val changed = runCatching { ApkInspector.refreshCachedStates(this@ChatActivity) }
@@ -4730,13 +4711,14 @@ class ChatActivity : AppCompatActivity() {
 
     private fun updateVoiceCallButtonVisibility(refreshGlobalBanner: Boolean = false) {
         val draft = if (::binding.isInitialized) binding.etMessage.text?.toString().orEmpty() else ""
-        val visible = io.qzz.ifly.agychat.voice.VoiceWave2Logic.shouldShowVoiceCallButtonInComposer(
-            isVoiceBeta = BuildConfig.IS_VOICE_BETA,
-            isMainSession = activeSessionKind == "main",
-            boundPid = boundPid,
-            hasInstalledPack = cachedHasVoicePack,
-            draftText = draft
-        )
+        val visible = pendingImageUris.isEmpty() &&
+            io.qzz.ifly.agychat.voice.VoiceWave2Logic.shouldShowVoiceCallButtonInComposer(
+                isVoiceBeta = BuildConfig.IS_VOICE_BETA,
+                isMainSession = activeSessionKind == "main",
+                boundPid = boundPid,
+                hasInstalledPack = cachedHasVoicePack,
+                draftText = draft
+            )
         val nextVis = if (visible) View.VISIBLE else View.GONE
         val changed = binding.btnVoiceCall.visibility != nextVis
         binding.btnVoiceCall.visibility = nextVis
@@ -4898,6 +4880,7 @@ class ChatActivity : AppCompatActivity() {
         resetFedTransientState()
         inlineVoiceComposerEditMode = false
         binding.barReturnToInlineVoice.visibility = View.GONE
+        runningSendMode = io.qzz.ifly.agychat.voice.VoiceWave2Logic.RunningSendMode.QUEUE
         composerVoiceController?.onSessionSwitched()
         if (forceResetBlank || newConvId.isBlank()) {
             BtwSheetHelper.clearPidCache(boundHostId, boundPid)
@@ -4998,7 +4981,10 @@ class ChatActivity : AppCompatActivity() {
         composerVoiceController = io.qzz.ifly.agychat.voice.ComposerVoiceController(
             activity = this,
             scope = scope,
+            cardComposer = binding.cardComposer,
             etMessage = binding.etMessage,
+            llComposerToolbar = binding.llComposerToolbar,
+            tvDictationGestureHint = binding.tvDictationGestureHint,
             hsvComposerTools = binding.hsvComposerTools,
             llComposerTools = binding.llComposerTools,
             btnVoiceDictate = binding.btnVoiceDictate,
@@ -5009,10 +4995,17 @@ class ChatActivity : AppCompatActivity() {
             requestMicPermission = {
                 dictationMicPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
             },
+            onOpenVoiceModelDownload = {
+                if (BuildConfig.IS_VOICE_BETA) {
+                    startActivity(Intent(this, io.qzz.ifly.agychat.voice.VoicePluginSettingsActivity::class.java))
+                }
+            },
             hostTagProvider = { HostTag(boundHostId, boundEpoch) },
             focusWtPidProvider = { boundPid },
             conversationIdProvider = { conversationId.ifBlank { rootConversationId } },
-            canSendDirectProvider = { activeSessionKind == "main" && boundPid > 0L },
+            hasPendingImagesProvider = { pendingImageUris.isNotEmpty() },
+            hasPendingQuoteProvider = { warmSession.pendingQuote != null },
+            isBusyImportingOrSendingProvider = { isSending || inFlightPastedImages > 0 },
             onDictationActiveChanged = {
                 updateActionButton()
             },
@@ -5025,19 +5018,6 @@ class ChatActivity : AppCompatActivity() {
                     ChatSessionStore.saveDraft(warmSession, newText)
                 }
                 updateActionButton()
-            },
-            onDirectSendText = { finalText ->
-                if (finalText.isBlank()) return@ComposerVoiceController
-                if (boundPid <= 0L) {
-                    Toast.makeText(this, "当前对话未绑定活跃终端，已保留到输入框", Toast.LENGTH_SHORT).show()
-                    return@ComposerVoiceController
-                }
-                exitDeepHistoryForSendIfNeeded()
-                if (ChatStateDecoupler.shouldAutoEnqueue(mainRunState, runState)) {
-                    enqueueText(finalText, clearInput = true)
-                } else {
-                    dispatchTextNow(finalText, steer = false, clearInput = true)
-                }
             }
         )
         composerVoiceController?.refreshCapabilities(force = true)
@@ -5857,7 +5837,7 @@ class ChatActivity : AppCompatActivity() {
         binding.tvQueueHeader.text = when {
             allSynced && online -> "待发送队列 (${queued.size} · 电脑托管 · 离线可续发)"
             online && unsyncedCount > 0 && warmSession.serverQueueSupported -> "待发送队列 (${queued.size} · 待同步 $unsyncedCount)"
-            online -> "待发送队列 (${queued.size} · 本地已持久保存)"
+            online -> "待发送队列 (${queued.size} · 本地已保存)"
             else -> "待发送队列 (${queued.size} · 本地离线暂存)"
         }
         binding.tvQueueClear.visibility = View.VISIBLE
@@ -6683,6 +6663,7 @@ class ChatActivity : AppCompatActivity() {
         resetFedTransientState()
         inlineVoiceComposerEditMode = false
         binding.barReturnToInlineVoice.visibility = View.GONE
+        runningSendMode = io.qzz.ifly.agychat.voice.VoiceWave2Logic.RunningSendMode.QUEUE
         composerVoiceController?.onSessionSwitched()
 
         // Persist current session's scroll position and (for main session) unsent draft without breaking its tab binding.
@@ -7904,8 +7885,128 @@ class ChatActivity : AppCompatActivity() {
         }
     }
 
+    private fun applyRunningSendModeBarUi(
+        state: io.qzz.ifly.agychat.voice.VoiceWave2Logic.RunningSendBarState
+    ) {
+        val nextVis = if (state.visible) View.VISIBLE else View.GONE
+        val visChanged = binding.barRunningSendMode.visibility != nextVis
+        binding.barRunningSendMode.visibility = nextVis
+        if (!state.visible) {
+            if (visChanged) {
+                composerVoiceController?.onToolbarLayoutMayHaveChanged()
+            }
+            return
+        }
+        val night = ThemeHelper.isNightMode(this)
+        val sig = "${state.mode}:$night"
+        if (sig == lastRunningBarRenderedSig && !visChanged) return
+        lastRunningBarRenderedSig = sig
+
+        val dp = resources.displayMetrics.density
+        fun px(v: Int): Int = (v * dp).toInt()
+        val barBg = Color.parseColor(if (night) "#161B22" else "#F8FAFC")
+        val hintFg = Color.parseColor(if (night) "#94A3B8" else "#475569")
+        val isSteer = state.mode == io.qzz.ifly.agychat.voice.VoiceWave2Logic.RunningSendMode.STEER
+
+        binding.llRunningSendModeRow.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadii = floatArrayOf(16f * dp, 16f * dp, 16f * dp, 16f * dp, 0f, 0f, 0f, 0f)
+            setColor(barBg)
+        }
+        binding.viewRunningModeDot.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.parseColor(if (isSteer) "#F59E0B" else "#10B981"))
+        }
+        binding.tvRunningModeHint.text = state.headerText
+        binding.tvRunningModeHint.setTextColor(hintFg)
+
+        val rippleTint = ContextCompat.getColor(this, R.color.fed_ripple_blue)
+        fun makeSegBg(fill: Int, stroke: Int = Color.TRANSPARENT): InsetDrawable {
+            val content = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 999f * dp
+                setColor(fill)
+                if (stroke != Color.TRANSPARENT) {
+                    setStroke(px(1).coerceAtLeast(1), stroke)
+                }
+            }
+            val mask = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 999f * dp
+                setColor(Color.WHITE)
+            }
+            return InsetDrawable(RippleDrawable(ColorStateList.valueOf(rippleTint), content, mask), 0, px(8), 0, px(8))
+        }
+
+        val unselFill = Color.parseColor(if (night) "#1E293B" else "#E8EEF6")
+        val unselFg = Color.parseColor(if (night) "#CBD5E1" else "#475569")
+
+        // Queue segment
+        val qFill = if (!isSteer) Color.parseColor("#2563EB") else unselFill
+        val qFg = if (!isSteer) Color.WHITE else unselFg
+        binding.btnModeQueue.background = makeSegBg(qFill)
+        binding.btnModeQueue.setPadding(px(10), px(8), px(10), px(8))
+        binding.btnModeQueue.setTextColor(qFg)
+
+        // Steer segment (monochrome vector bolt, zero bare emoji!)
+        val sFill = if (isSteer) {
+            Color.parseColor(if (night) "#F59E0B" else "#B45309")
+        } else {
+            Color.parseColor(if (night) "#2E2009" else "#FFFBEB")
+        }
+        val sStroke = if (isSteer) Color.TRANSPARENT else Color.parseColor(if (night) "#D97706" else "#F59E0B")
+        val sFg = if (isSteer) {
+            Color.parseColor(if (night) "#111827" else "#FFFFFF")
+        } else {
+            Color.parseColor(if (night) "#FCD34D" else "#92400E")
+        }
+        binding.btnModeSteer.background = makeSegBg(sFill, sStroke)
+        binding.btnModeSteer.setPadding(px(10), px(8), px(10), px(8))
+        binding.btnModeSteer.setTextColor(sFg)
+        UiFormatHelper.applyTintedChipStartIcon(binding.btnModeSteer, R.drawable.ic_bolt, sFg, sizeDp = 12f, gapDp = 3f)
+
+        // Single semantic primary pill in bottom toolbar
+        val primaryFill = if (isSteer) {
+            Color.parseColor(if (night) "#F59E0B" else "#B45309")
+        } else {
+            Color.parseColor("#2563EB")
+        }
+        val primaryFg = if (isSteer) {
+            Color.parseColor(if (night) "#111827" else "#FFFFFF")
+        } else {
+            Color.WHITE
+        }
+        val primaryContent = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 999f * dp
+            setColor(primaryFill)
+        }
+        val primaryMask = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 999f * dp
+            setColor(Color.WHITE)
+        }
+        binding.btnSendModePrimary.text = state.primaryButtonLabel
+        binding.btnSendModePrimary.contentDescription = if (isSteer) "立即插话引导发送" else "加入待发送队列"
+        binding.btnSendModePrimary.setTextColor(primaryFg)
+        binding.btnSendModePrimary.background = InsetDrawable(
+            RippleDrawable(ColorStateList.valueOf(rippleTint), primaryContent, primaryMask),
+            0, px(4), 0, px(4)
+        )
+        binding.btnSendModePrimary.setPadding(px(14), px(6), px(14), px(6))
+        if (isSteer) {
+            UiFormatHelper.applyTintedChipStartIcon(binding.btnSendModePrimary, R.drawable.ic_bolt, primaryFg, sizeDp = 13f, gapDp = 4f)
+        } else {
+            binding.btnSendModePrimary.setCompoundDrawablesRelativeWithIntrinsicBounds(null, null, null, null)
+        }
+        if (visChanged) {
+            composerVoiceController?.onToolbarLayoutMayHaveChanged()
+        }
+    }
+
     private fun updateActionButton() {
-        val hasText = binding.etMessage.text.toString().trim().isNotEmpty()
+        val rawDraft = binding.etMessage.text?.toString().orEmpty()
+        val hasText = rawDraft.trim().isNotEmpty()
         val hasImages = pendingImageUris.isNotEmpty()
         val isImportingImages = inFlightPastedImages > 0
         val isDictating = composerVoiceController?.isDictating() == true
@@ -7921,8 +8022,6 @@ class ChatActivity : AppCompatActivity() {
 
         binding.btnAttachImage.isEnabled = !isSending && boundPid > 0L
         binding.btnAttachImage.alpha = if (binding.btnAttachImage.isEnabled) 1f else 0.45f
-        binding.btnSlashCommands.isEnabled = !isSending && boundPid > 0L
-        binding.btnSlashCommands.alpha = if (binding.btnSlashCommands.isEnabled) 1f else 0.45f
         binding.btnMentionSession.isEnabled = !isSending && boundPid > 0L
         binding.btnMentionSession.alpha = if (binding.btnMentionSession.isEnabled) 1f else 0.45f
         binding.btnQuotePreviewClear.isEnabled = !isSending
@@ -7930,70 +8029,102 @@ class ChatActivity : AppCompatActivity() {
         binding.etMessage.isEnabled = !isSending
         renderPendingImagesPanel()
 
-        // Plan A+ (REQ-085a-02): hide low-frequency voice call icon whenever draft text is non-blank.
+        // Hide low-frequency voice call icon whenever draft text or pending images exist.
         updateVoiceCallButtonVisibility()
 
-        // Show direct Alt+M steer button right next to Send when main session is busy and user has text or images (blocked while dictating).
-        val nextSteerVis =
-            if (isMainRunning && hasPayload && boundPid > 0L && !isSending && !isImportingImages && !isDictating) View.VISIBLE else View.GONE
-        val steerChanged = binding.btnSteerSend.visibility != nextSteerVis
-        binding.btnSteerSend.visibility = nextSteerVis
-        if (steerChanged) {
-            composerVoiceController?.onToolbarLayoutMayHaveChanged()
-        }
-        binding.etMessage.hint = when {
-            isSending -> "发送中…"
-            isImportingImages -> "正在读取图片…"
-            hasImages -> "添加图片说明…"
-            warmSession.pendingQuote != null -> "回复引用内容…"
-            isMainRunning -> "追加消息…"
-            else -> "输入消息…"
+        // Empty-composer placeholder & centered hold-to-speak visual state
+        val voiceMode = composerVoiceController?.currentOfflineVoiceMode()
+            ?: io.qzz.ifly.agychat.voice.VoiceWave2Logic.OfflineComposerVoiceMode.UNAVAILABLE
+        binding.etMessage.hint = io.qzz.ifly.agychat.voice.VoiceWave2Logic.resolveEmptyComposerPlaceholder(
+            voiceMode = voiceMode,
+            isSending = isSending,
+            isImportingImages = isImportingImages,
+            hasImages = hasImages,
+            hasQuote = warmSession.pendingQuote != null,
+            isMainRunning = isMainRunning
+        )
+        val wantCenteredHint = io.qzz.ifly.agychat.voice.VoiceWave2Logic.shouldCenterEmptyComposerPlaceholder(
+            voiceMode = voiceMode,
+            draftText = rawDraft,
+            hasImages = hasImages,
+            hasQuote = warmSession.pendingQuote != null,
+            isSending = isSending,
+            isImportingImages = isImportingImages,
+            isDictating = isDictating
+        )
+        val targetGravity = if (wantCenteredHint) Gravity.CENTER else (Gravity.START or Gravity.TOP)
+        if (binding.etMessage.gravity != targetGravity) {
+            binding.etMessage.gravity = targetGravity
         }
 
-        when {
-            isSending || isImportingImages || isDictating -> {
-                binding.btnSend.isEnabled = false
-                binding.btnSend.setImageResource(R.drawable.ic_send_up)
-                binding.btnSend.imageTintList = android.content.res.ColorStateList.valueOf(
-                    ContextCompat.getColor(this, R.color.icon_send_disabled)
-                )
-                binding.btnSend.alpha = 1f
-                binding.btnSend.setBackgroundResource(R.drawable.bg_circle_disabled)
-                binding.btnSend.contentDescription = when {
-                    isDictating -> "语音听写中"
-                    isSending -> "发送中"
-                    else -> "正在读取图片"
+        // S1-b: Running-state send mode light bar & single semantic primary pill
+        val runningBarState = io.qzz.ifly.agychat.voice.VoiceWave2Logic.resolveRunningSendBarState(
+            isMainRunning = isMainRunning,
+            hasPayload = hasPayload,
+            boundPid = boundPid,
+            isSending = isSending,
+            isImportingImages = isImportingImages,
+            isDictating = isDictating,
+            selectedMode = runningSendMode
+        )
+        if (!runningBarState.visible) {
+            runningSendMode = io.qzz.ifly.agychat.voice.VoiceWave2Logic.RunningSendMode.QUEUE
+        }
+        applyRunningSendModeBarUi(runningBarState)
+
+        if (runningBarState.visible) {
+            binding.btnSend.visibility = View.GONE
+            binding.btnSendModePrimary.visibility = View.VISIBLE
+            binding.btnSendModePrimary.isEnabled = true
+        } else {
+            binding.btnSendModePrimary.visibility = View.GONE
+            binding.btnSend.visibility = View.VISIBLE
+            when {
+                isSending || isImportingImages || isDictating -> {
+                    binding.btnSend.isEnabled = false
+                    binding.btnSend.setImageResource(R.drawable.ic_send_up)
+                    binding.btnSend.imageTintList = android.content.res.ColorStateList.valueOf(
+                        ContextCompat.getColor(this, R.color.icon_send_disabled)
+                    )
+                    binding.btnSend.alpha = 1f
+                    binding.btnSend.setBackgroundResource(R.drawable.bg_circle_disabled)
+                    binding.btnSend.contentDescription = when {
+                        isDictating -> "离线语音识别中"
+                        isSending -> "发送中"
+                        else -> "正在读取图片"
+                    }
+                }
+                isStopMode -> {
+                    binding.btnSend.isEnabled = true
+                    binding.btnSend.setImageResource(R.drawable.ic_stop_square)
+                    binding.btnSend.imageTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
+                    binding.btnSend.alpha = 1f
+                    binding.btnSend.setBackgroundResource(R.drawable.bg_circle_stop)
+                    binding.btnSend.contentDescription = "停止生成"
+                }
+                hasPayload -> {
+                    binding.btnSend.isEnabled = true
+                    binding.btnSend.setImageResource(R.drawable.ic_send_up)
+                    binding.btnSend.imageTintList = android.content.res.ColorStateList.valueOf(
+                        ContextCompat.getColor(this, R.color.icon_send_active)
+                    )
+                    binding.btnSend.alpha = 1f
+                    binding.btnSend.setBackgroundResource(R.drawable.bg_circle_send)
+                    binding.btnSend.contentDescription = "发送消息"
+                }
+                else -> {
+                    binding.btnSend.isEnabled = false
+                    binding.btnSend.setImageResource(R.drawable.ic_send_up)
+                    binding.btnSend.imageTintList = android.content.res.ColorStateList.valueOf(
+                        ContextCompat.getColor(this, R.color.icon_send_disabled)
+                    )
+                    binding.btnSend.alpha = 1f
+                    binding.btnSend.setBackgroundResource(R.drawable.bg_circle_disabled)
+                    binding.btnSend.contentDescription = "发送消息"
                 }
             }
-            isStopMode -> {
-                binding.btnSend.isEnabled = true
-                binding.btnSend.setImageResource(R.drawable.ic_stop_square)
-                binding.btnSend.imageTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
-                binding.btnSend.alpha = 1f
-                binding.btnSend.setBackgroundResource(R.drawable.bg_circle_stop)
-                binding.btnSend.contentDescription = "停止生成"
-            }
-            hasPayload -> {
-                binding.btnSend.isEnabled = true
-                binding.btnSend.setImageResource(R.drawable.ic_send_up)
-                binding.btnSend.imageTintList = android.content.res.ColorStateList.valueOf(
-                    ContextCompat.getColor(this, R.color.icon_send_active)
-                )
-                binding.btnSend.alpha = 1f
-                binding.btnSend.setBackgroundResource(R.drawable.bg_circle_send)
-                binding.btnSend.contentDescription = if (isMainRunning) "加入待发送队列" else "发送消息"
-            }
-            else -> {
-                binding.btnSend.isEnabled = false
-                binding.btnSend.setImageResource(R.drawable.ic_send_up)
-                binding.btnSend.imageTintList = android.content.res.ColorStateList.valueOf(
-                    ContextCompat.getColor(this, R.color.icon_send_disabled)
-                )
-                binding.btnSend.alpha = 1f
-                binding.btnSend.setBackgroundResource(R.drawable.bg_circle_disabled)
-                binding.btnSend.contentDescription = "发送消息"
-            }
         }
+        composerVoiceController?.updateVisibility()
         updateSlashSuggestions()
     }
 
@@ -8017,11 +8148,13 @@ class ChatActivity : AppCompatActivity() {
             return
         }
         if (text.isEmpty() && !hasImages) return
+        val hapticView = if (binding.btnSendModePrimary.visibility == View.VISIBLE) binding.btnSendModePrimary else binding.btnSend
+        val normalizedSlashText = SlashCompletionHelper.normalizeLeadingSlash(text)
         if (!hasImages) {
-            val (isBtw, btwQuestion) = parseBtwCommand(text)
+            val (isBtw, btwQuestion) = parseBtwCommand(normalizedSlashText)
             if (isBtw) {
                 lastSendOrStopActionAtMs = android.os.SystemClock.elapsedRealtime()
-                binding.btnSend.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                hapticView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                 clearInputAndDraft(preserveQuote = true)
                 hideSlashSuggestions()
                 openBtwSheet(btwQuestion)
@@ -8032,7 +8165,7 @@ class ChatActivity : AppCompatActivity() {
                 val directFed = FedUiHelper.parseDirectCrossHostCommand(text, pairedHosts)
                 if (directFed != null) {
                     lastSendOrStopActionAtMs = android.os.SystemClock.elapsedRealtime()
-                    binding.btnSend.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    hapticView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                     hideSlashSuggestions()
                     exitDeepHistoryForSendIfNeeded()
                     sendDirectCrossHostMessage(directFed, queueIfBusy = false)
@@ -8045,50 +8178,46 @@ class ChatActivity : AppCompatActivity() {
             return
         }
         if (isTuiConfirmBlocking()) return
+        // Protect destructive session-reset slash commands (/clear, /new, /exit) with confirmation even when typed manually or quoted.
+        if (!hasImages && normalizedSlashText.startsWith("/") && !normalizedSlashText.contains('\n')) {
+            val firstTok = normalizedSlashText.split(Regex("\\s+")).firstOrNull().orEmpty()
+            val cmdName = firstTok.removePrefix("/").lowercase(Locale.ROOT)
+            val catalog = slashCatalog.ifEmpty { SlashCompletionHelper.defaultLocalCatalog(activeProviderName()) }
+            val matchedReset = catalog.firstOrNull { it.confirm && it.name.equals(cmdName, ignoreCase = true) }
+            if (matchedReset != null) {
+                hapticView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                hideSlashSuggestions()
+                confirmAndSendResetSlashCommand(
+                    normalizedSlashText,
+                    "将在当前终端发送 ${matchedReset.command}（${matchedReset.description.ifBlank { matchedReset.title }}），确认继续？"
+                )
+                return
+            }
+        }
         exitDeepHistoryForSendIfNeeded()
         lastSendOrStopActionAtMs = android.os.SystemClock.elapsedRealtime()
-        binding.btnSend.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+        hapticView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+        val effectiveText = if (normalizedSlashText.startsWith("/")) normalizedSlashText else text
         if (!warmSession.wsConnected && !hasImages) {
-            val finalPrompt = ChatQuoteHelper.buildQuotedPrompt(warmSession.pendingQuote, text)
+            val finalPrompt = ChatQuoteHelper.buildQuotedPrompt(warmSession.pendingQuote, effectiveText)
             enqueueText(finalPrompt)
             Toast.makeText(this, "当前网络暂未连接，已保存到本地队列，联网后自动同步电脑发送", Toast.LENGTH_SHORT).show()
             return
         }
         if (ChatStateDecoupler.shouldAutoEnqueue(mainRunState, runState)) {
-            sendWithOptionalImages(text, steer = false, enqueue = true)
-        } else if (!hasImages && warmSession.pendingQuote == null && findInteractiveTuiCommand(text) != null) {
-            dispatchInteractiveTuiCommand(text, clearInput = true)
-        } else {
-            sendWithOptionalImages(text, steer = false, enqueue = false)
-        }
-    }
-
-    private fun onSteerSendClicked() {
-        if (composerVoiceController?.isDictating() == true) {
-            return
-        }
-        if (inFlightPastedImages > 0) {
-            Toast.makeText(this, "正在读取图片，请稍候", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val text = binding.etMessage.text.toString().trim()
-        if (pendingImageUris.isEmpty() && !isSending) {
-            val (isBtw, btwQuestion) = parseBtwCommand(text)
-            if (isBtw) {
-                lastSendOrStopActionAtMs = android.os.SystemClock.elapsedRealtime()
-                binding.btnSteerSend.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                clearInputAndDraft(preserveQuote = true)
-                hideSlashSuggestions()
-                openBtwSheet(btwQuestion)
-                return
+            val wantSteer = runningSendMode == io.qzz.ifly.agychat.voice.VoiceWave2Logic.RunningSendMode.STEER
+            // Always auto-reset back to safe default QUEUE right after dispatching a steer prompt!
+            runningSendMode = io.qzz.ifly.agychat.voice.VoiceWave2Logic.RunningSendMode.QUEUE
+            if (wantSteer) {
+                sendWithOptionalImages(effectiveText, steer = true, enqueue = false)
+            } else {
+                sendWithOptionalImages(effectiveText, steer = false, enqueue = true)
             }
+        } else if (!hasImages && warmSession.pendingQuote == null && findInteractiveTuiCommand(effectiveText) != null) {
+            dispatchInteractiveTuiCommand(effectiveText, clearInput = true)
+        } else {
+            sendWithOptionalImages(effectiveText, steer = false, enqueue = false)
         }
-        if ((text.isEmpty() && pendingImageUris.isEmpty()) || boundPid <= 0L || isSending) return
-        if (isTuiConfirmBlocking()) return
-        exitDeepHistoryForSendIfNeeded()
-        lastSendOrStopActionAtMs = android.os.SystemClock.elapsedRealtime()
-        binding.btnSteerSend.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-        sendWithOptionalImages(text, steer = true, enqueue = false)
     }
 
     private fun sendWithOptionalImages(text: String, steer: Boolean, enqueue: Boolean) {
@@ -8200,6 +8329,7 @@ class ChatActivity : AppCompatActivity() {
             renderQuotePreview()
         }
         ChatSessionStore.saveDraft(warmSession, "", immediateSync = true)
+        runningSendMode = io.qzz.ifly.agychat.voice.VoiceWave2Logic.RunningSendMode.QUEUE
         composerVoiceController?.onDraftClearedOrSent()
         updateActionButton()
     }
@@ -8474,7 +8604,7 @@ class ChatActivity : AppCompatActivity() {
         )
 
         val tvDraftResetHint = TextView(this).apply {
-            text = "草稿态：点「恢复对话」后将解除默认锁定并按系统默认恢复，点取消零副作用"
+            text = "草稿态：点「恢复对话」后将解除默认锁定并按系统默认恢复，取消不会影响原设置"
             textSize = 11f
             setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.status_amber_text))
             setBackgroundResource(R.drawable.bg_resume_badge_amber)
@@ -8586,7 +8716,7 @@ class ChatActivity : AppCompatActivity() {
             text = if (wasServerLocked) {
                 "原已锁定态默认勾选；点「恢复系统默认」将取消勾选并清除锁定"
             } else {
-                "临时修改不自动勾选防误锁；仅会话原为「已锁定」时默认勾选"
+                "临时修改不会自动锁定；仅会话原为「已锁定」时默认勾选"
             }
             textSize = 11.5f
             setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.text_secondary))
@@ -11268,7 +11398,7 @@ class ChatMessageAdapter(
                         }
                         b.tvThinkingBody.isClickable = true
                         b.tvThinkingBody.isFocusable = true
-                        b.tvThinkingBody.contentDescription = "深度思考轻窥内容，点击展开全文"
+                        b.tvThinkingBody.contentDescription = "深度思考摘要，点击展开全文"
                         b.tvThinkingBody.setOnClickListener(toggleThinking)
                         b.tvThinkingBody.maxLines = 3
                         b.tvThinkingBody.ellipsize = android.text.TextUtils.TruncateAt.END

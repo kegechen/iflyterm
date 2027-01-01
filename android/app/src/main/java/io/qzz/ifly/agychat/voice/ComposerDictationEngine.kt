@@ -71,8 +71,42 @@ class ComposerDictationEngine(
 
     fun hasRetryableServerAudio(): Boolean = lastRecordedWavBytes != null
 
+    fun isSherpaOfflineReady(): Boolean {
+        return VoicePluginProvider.isSupportedInBuild() && VoiceModelPluginStore.hasAnyInstalledPack(context)
+    }
+
+    /**
+     * Strictly on-device offline dictation (`SHERPA_LOCAL` only).
+     * Hard invariant: NEVER silently falls back to cloud `/api/voice/stt` or online system speech.
+     */
+    fun startOfflineOnly(
+        hostId: String,
+        listener: Listener
+    ): Boolean {
+        if (!running.compareAndSet(false, true)) return false
+        val gen = runGen.incrementAndGet()
+        this.listener = listener
+        this.lastPartialText = ""
+        this.lastFocusWtPid = 0L
+        this.lastHostTag = null
+
+        if (!isSherpaOfflineReady()) {
+            activeBackend = VoiceWave2Logic.DictationBackend.UNAVAILABLE
+            running.set(false)
+            listener.onError("离线语音模型未就绪，请先下载离线语音模型", canRetry = false)
+            return false
+        }
+
+        activeBackend = VoiceWave2Logic.DictationBackend.SHERPA_LOCAL
+        val maxSec = VoiceWave2Logic.LOCAL_STT_MAX_SECONDS
+        listener.onStarted(VoiceWave2Logic.DictationBackend.SHERPA_LOCAL, maxSec)
+        startElapsedTimer(gen, VoiceWave2Logic.DictationBackend.SHERPA_LOCAL, maxSec)
+        startSherpaLocal(gen, hostId)
+        return true
+    }
+
     fun resolveAvailableBackend(serverSttEnabled: Boolean): VoiceWave2Logic.DictationBackend {
-        val sherpaReady = VoicePluginProvider.isSupportedInBuild() && VoiceModelPluginStore.hasAnyInstalledPack(context)
+        val sherpaReady = isSherpaOfflineReady()
         val systemReady = runCatching { SpeechRecognizer.isRecognitionAvailable(context) }.getOrDefault(false)
         return VoiceWave2Logic.resolveDictationBackend(
             hasSherpaInstalled = sherpaReady,
@@ -99,7 +133,7 @@ class ComposerDictationEngine(
         activeBackend = backend
         if (backend == VoiceWave2Logic.DictationBackend.UNAVAILABLE) {
             running.set(false)
-            listener.onError("当前设备无可用语音识别服务，且电脑端未开启云端 STT", canRetry = false)
+            listener.onError("当前设备无可用语音识别服务，且电脑端未开启云端语音转写", canRetry = false)
             return false
         }
 
@@ -213,6 +247,18 @@ class ComposerDictationEngine(
                     ?: throw IllegalStateException("离线语音模型未就绪")
                 val cachedHw = VoiceModelPluginStore.getCachedHotwordsFile(context, hostId)
                 engine.initialize(baseFiles.copy(hotwordsFile = cachedHw), 16000)
+
+                // If user released before model finished loading, skip opening AudioRecord (prevents flashing mic dot).
+                if (!isActive || runGen.get() != gen) return@launch
+                if (!running.get()) {
+                    withContext(Dispatchers.Main) {
+                        if (runGen.get() == gen) {
+                            timerJob?.cancel()
+                            listener?.onFinal("", VoiceWave2Logic.DictationBackend.SHERPA_LOCAL)
+                        }
+                    }
+                    return@launch
+                }
 
                 val minBuf = AudioRecord.getMinBufferSize(
                     16000,
@@ -486,8 +532,8 @@ class ComposerDictationEngine(
                     val friendly = when {
                         result.code == "invalid_audio_format" || result.httpCode == 400 -> "音频格式不受支持，请重试"
                         result.httpCode == 429 -> "语音转写过于频繁，请稍后重试"
-                        result.httpCode == 503 -> "电脑端未开启云端 STT 服务"
-                        else -> result.message.ifBlank { "云端转写失败，请重试" }
+                        result.httpCode == 503 -> "电脑端未开启云端语音转写服务"
+                        else -> result.message.ifBlank { "云端语音转写失败，请重试" }
                     }
                     listener?.onError(friendly, canRetry = result.httpCode != 503)
                 }

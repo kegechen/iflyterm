@@ -233,7 +233,7 @@ object VoiceprintEnrollSheetHelper {
                 gravity = Gravity.CENTER
             })
             col.addView(TextView(activity).apply {
-                text = "仅在本地提取 192 维声纹特征向量并加密保存，原始录音用完立即清零，绝不上传云端。"
+                text = "仅在本地提取声纹特征并加密保存，原始录音用完立即清零，绝不上传云端。"
                 textSize = 12.5f
                 setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
                 gravity = Gravity.CENTER

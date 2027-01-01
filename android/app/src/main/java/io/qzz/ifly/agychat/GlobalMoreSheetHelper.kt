@@ -200,7 +200,7 @@ object GlobalMoreSheetHelper {
             MenuItem.Action(
                 title = "直连加速策略",
                 value = p2pModeShortLabel(app.getP2PMode()),
-                subtitle = "控制局域网/跨网 P2P 直连与公共 STUN 探测"
+                subtitle = "控制局域网与跨网点对点直连探测"
             ) {
                 showP2PModeSheet(context)
             }
@@ -356,12 +356,12 @@ object GlobalMoreSheetHelper {
         P2PModeOption(
             value = TsnetStatus.P2P_MODE_AUTO,
             title = "自动直连（推荐）",
-            description = "同局域网优先直连，跨网借助公共 STUN 穿透，显著降低中转延迟与流量"
+            description = "同局域网优先直连，跨网借助公网地址探测穿透，显著降低中转延迟与流量"
         ),
         P2PModeOption(
             value = TsnetStatus.P2P_MODE_LAN_ONLY,
             title = "仅局域网直连",
-            description = "仅同局域网直连，绝不访问任何公共 STUN 服务器（适合企业内网或强隐私需求）"
+            description = "仅同局域网直连，绝不访问任何外部探测服务器（适合企业内网或强隐私需求）"
         ),
         P2PModeOption(
             value = TsnetStatus.P2P_MODE_OFF,
@@ -371,7 +371,7 @@ object GlobalMoreSheetHelper {
     )
 
     private const val STUN_PRIVACY_NOTE =
-        "隐私说明：开启自动直连时，跨网穿透会向公共 STUN 服务器查询本机出口 IP（仅用于建立 P2P 通道，不传输任何对话内容）；如介意可切至「仅局域网直连」。"
+        "隐私说明：开启自动直连时，跨网穿透会向外部探测服务器查询本机出口 IP（仅用于建立点对点通道，不传输任何对话内容）；如介意可切至「仅局域网直连」。"
 
     /**
      * Reusable 3-option P2P direct acceleration policy selector + STUN privacy notice.
@@ -502,7 +502,7 @@ object GlobalMoreSheetHelper {
             ThemeHelper.createSheetHeader(
                 context,
                 "直连加速策略",
-                "对公网加密中转 (E2EE) 主机生效，切换后实时热生效"
+                "对公网加密中转主机生效，修改后立即生效"
             )
         )
 
@@ -680,7 +680,7 @@ object GlobalMoreSheetHelper {
                 else -> "自动续跑：已关闭（点击开启）"
             }
             tvStatus.text = when {
-                cfg.envForcedOff -> "电脑端已设置 WT_MIRROR_AUTO_RETRY=0，所有终端均已禁用自动重试。"
+                cfg.envForcedOff -> "已被本机环境变量关闭自动重试，所有终端均已禁用自动重试。"
                 effectiveOn -> "当前策略：最多 ${cfg.maxAttempts} 次，首轮等待 ${cfg.baseDelaySec}s（线性退避），发后冷却 ${cfg.cooldownSec}s，文案「${cfg.prompt}」。"
                 else -> "当前已关闭，遇到请求失败时不再自动向终端发送「${cfg.prompt}」。"
             }
@@ -1040,7 +1040,7 @@ object GlobalMoreSheetHelper {
             if (serverHealth != null && (serverHealth.serverVersion.isNotBlank() || serverHealth.versionMissing)) {
                 append("\nHost: ${app.getActiveHostName()} (${serverHealth.hostOs.ifBlank { "unknown" }})")
                 append("\nServer: ${if (serverHealth.versionMissing) "legacy/unknown" else serverHealth.serverVersion}")
-                if (serverHealth.lkgVersion.isNotBlank()) append(" | LKG: ${serverHealth.lkgVersion}")
+                if (serverHealth.lkgVersion.isNotBlank()) append(" | 可用备份: ${serverHealth.lkgVersion}")
                 if (serverHealth.stagedUpdateVersion.isNotBlank()) append(" | Staged: ${serverHealth.stagedUpdateVersion}")
                 if (serverHealth.frozenVersions.isNotEmpty()) append(" | Frozen: ${serverHealth.frozenVersions.joinToString(",")}")
                 serverHealth.lastRollback?.let { rb ->
@@ -1152,7 +1152,7 @@ object GlobalMoreSheetHelper {
             }
             hostStatusItems.add(
                 MenuItem.Action(
-                    title = "已校验稳定备份 (LKG)",
+                    title = "可用版本备份",
                     value = serverHealth.lkgVersion.ifBlank { "尚未生成" },
                     subtitle = "升级异常时自动回退至该版本",
                     showChevron = false,
@@ -1295,7 +1295,7 @@ object GlobalMoreSheetHelper {
         )
 
         val footer = TextView(context).apply {
-            text = "端到端加密中转 · 多主机热切换 · 源码透明"
+            text = "端到端加密中转 · 多主机快速切换 · 源码透明"
             textSize = 11f
             gravity = Gravity.CENTER
             setTextColor(ContextCompat.getColor(context, R.color.text_muted))

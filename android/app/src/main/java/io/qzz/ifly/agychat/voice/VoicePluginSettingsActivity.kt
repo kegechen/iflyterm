@@ -603,9 +603,9 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
             setPadding(dp(3), dp(3), dp(3), dp(3))
         }
         val tiers = listOf(
-            VoiceBargeInConfig.BargeInSensitivity.CONSERVATIVE to "保守",
-            VoiceBargeInConfig.BargeInSensitivity.DEFAULT to "默认",
-            VoiceBargeInConfig.BargeInSensitivity.FLEXIBLE to "灵活"
+            VoiceBargeInConfig.BargeInSensitivity.CONSERVATIVE to "防误触",
+            VoiceBargeInConfig.BargeInSensitivity.DEFAULT to "均衡",
+            VoiceBargeInConfig.BargeInSensitivity.FLEXIBLE to "灵敏"
         )
         sensButtons = tiers.map { (tier, label) ->
             val btn = TextView(this).apply {
@@ -732,7 +732,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
 
     private fun buildPcRouteGroup(): LinearLayout {
         val group = settingsGroupContainer()
-        val (engineRow, engineVal) = buildSettingRow("对话模式", "轻量前厅（默认）") { showEngineModeSheet() }
+        val (engineRow, engineVal) = buildSettingRow("对话模式", "轻量助手（默认）") { showEngineModeSheet() }
         valEngineMode = engineVal
         group.addView(engineRow)
         group.addView(insetDivider())
@@ -863,7 +863,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                 if (pc.routeMode == "external") {
                     "自定义外部模型 · ${shortModelLabel(pc.model)}"
                 } else {
-                    "按会话自动分配轻量前厅 · 默认 ${shortModelLabel(pc.model)}"
+                    "按会话自动分配轻量助手 · 默认 ${shortModelLabel(pc.model)}"
                 }
             }
             pc != null -> "电脑端未配置模型，点下方「模型来源」选择"
@@ -1142,7 +1142,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         tvAutoBargeInSub.text = if (bargeEnabled) {
             "AI 播报时开口说话可自动打断并切入收音"
         } else {
-            "已彻底禁止语音打断，播报期间仅支持点按「停止播报」或按住长说"
+            "已关闭语音打断，播报期间仅支持点按「停止播报」或按住长说"
         }
         (swAutoBargeIn.parent as? View)?.contentDescription =
             "允许语音打断播报，${if (bargeEnabled) "已开启" else "已关闭"}"
@@ -1272,7 +1272,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                             ThemeHelper.showConfirmSheet(
                                 context = this,
                                 title = "端侧声纹版本说明",
-                                message = "当前安装的是轻量正式版（Standard），不包含离线 Sherpa-ONNX 语音与声纹推理引擎。\n\n如需使用端侧声纹防误打断功能，可在「设置 → 实验性功能 / 版本更新」切换至语音 Beta 版（同包名平滑升级，不丢失已有主机配置）。",
+                                message = "当前安装的是轻量正式版（Standard），不包含离线语音与声纹引擎。\n\n如需使用端侧声纹防误打断功能，可在「设置 → 实验性功能 / 版本更新」切换至语音 Beta 版（同包名平滑升级，不丢失已有主机配置）。",
                                 positiveText = "知道了",
                                 negativeText = null,
                                 onPositive = {}
@@ -1716,7 +1716,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                 ThemeHelper.createSheetHeader(
                     this,
                     title = "删除已录入声纹",
-                    subtitle = "删除后播报防打断将自动退回纯声学门控，不保留任何声纹特征"
+                    subtitle = "删除后播报防打断将自动退回常规防误打断模式，不保留任何声纹特征"
                 )
             )
             val cbAlsoModel = MaterialCheckBox(this).apply {
@@ -2101,8 +2101,8 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     private fun showMutedSpeechReminderSheet() {
         val enabled = VoiceModelPluginStore.isMutedSpeechReminderEnabled(this)
         val choices = listOf(
-            true to ("开启（推荐 · 软静音开口提醒）" to "关闭麦克风期间仅做本地能量+VAD 探活（不转写、不上传），检测到开口说话时提醒你打开麦克风"),
-            false to ("关闭（静音期间静默）" to "关闭麦克风期间完全跳过本地探活，不再提示打开麦克风（零额外开销）")
+            true to ("开启（推荐 · 软静音开口提醒）" to "关闭麦克风期间仅做本地开口说话检测（不转写、不上传），检测到开口说话时提醒你打开麦克风"),
+            false to ("关闭（静音期间静默）" to "关闭麦克风期间完全跳过本地检测，不再提示打开麦克风（零额外开销）")
         )
         showTrackedSheet {
             ThemeHelper.showActionSheet(
@@ -2135,14 +2135,14 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     private fun showPerfTraceSheet() {
         val enabled = VoiceModelPluginStore.isPerfTraceEnabled(this)
         val choices = listOf(
-            true to ("开启全链路耗时埋点" to "按 trace_id 串起收音、ASR、网络、服务端与 TTS 播报耗时，脱敏不含语音与正文"),
+            true to ("开启全链路耗时记录" to "记录收音、语音识别、网络传输、服务端处理与语音播报各阶段耗时，仅含脱敏指标，不含语音与正文"),
             false to ("关闭（默认 · 零开销）" to "不采集、不上报任何性能指标，不影响通话延迟")
         )
         showTrackedSheet {
             ThemeHelper.showActionSheet(
                 context = this,
-                title = "语音性能耗时埋点",
-                subtitle = "通过现有诊断通道自动汇聚落盘，可在电脑端执行 iflyterm voice perf report 分析瓶颈",
+                title = "语音性能耗时记录",
+                subtitle = "通过诊断通道自动保存至电脑端供分析，可在电脑端执行 iflyterm voice perf report 查看统计",
                 options = choices.map { (on, pair) ->
                     val selected = enabled == on
                     ThemeHelper.SheetAction(
@@ -2373,21 +2373,21 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
             ThemeHelper.showActionSheet(
                 context = this,
                 title = "选择语音对话模式",
-                subtitle = "默认走轻量前厅（先讨论整理、省主模型额度、确认再派单）；需要直接对话主会话时可切直通",
+                subtitle = "默认使用轻量助手（先讨论整理、省主模型额度、确认再派单）；需要直接对话主会话时可切直通",
                 options = listOf(
                     ThemeHelper.SheetAction(
-                        title = if (isLight) "✓\uFE0E 轻量前厅 · 省额度极速闲聊（默认）" else "轻量前厅 · 省额度极速闲聊（默认）",
-                        subtitle = "走独立轻量模型 1~2 秒快速响应、物理只读省主模型额度，确认后再派单给主会话",
+                        title = if (isLight) "✓\uFE0E 轻量助手 · 省额度快速对话（默认）" else "轻量助手 · 省额度快速对话（默认）",
+                        subtitle = "使用独立轻量模型 1~2 秒快速响应、只读省主模型额度，确认后再派发给主会话",
                         onClick = {
                             VoiceModelPluginStore.setEngineMode(this, VoiceModelPluginStore.ENGINE_LIGHT_HTTP)
                             VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
                             refreshUi()
-                            Toast.makeText(this, "已切换为轻量前厅（默认）", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this, "已切换为轻量助手（默认）", Toast.LENGTH_SHORT).show()
                         }
                     ),
                     ThemeHelper.SheetAction(
                         title = if (isDirect) "✓\uFE0E 主会话直通 · 需求整理模式" else "主会话直通 · 需求整理模式",
-                        subtitle = "直接发给当前主会话：100% 完整上下文、先口头理需求不动手、确认后派子 Agent 后台开整、回复自动口语播报",
+                        subtitle = "保留完整上下文，先梳理需求不改动代码，确认后再派发子 Agent 后台处理，回复自动语音播报",
                         onClick = {
                             VoiceModelPluginStore.setEngineMode(this, VoiceModelPluginStore.ENGINE_DIRECT_MAIN)
                             VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_REFRESH_PREFS)
@@ -2412,9 +2412,9 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                 } else {
                     shortModelLabel(st.model)
                 }
-                "通话时按当前会话自动分配轻量前厅（默认兜底：$fallbackDesc）。Claude / Pi / Codex 优先用各自轻量模型，agy 自动复用本机最快轻源。"
+                "通话时按当前会话自动分配轻量助手（备用模型：$fallbackDesc）。Claude / Pi / Codex 优先用各自轻量模型，自动复用本机最快轻量模型。"
             }
-            else -> "通话时按当前会话自动分配前厅，无需单独配置"
+            else -> "通话时按当前会话自动分配语音助手，无需单独配置"
         }
         showTrackedSheet {
             val actions = mutableListOf(
@@ -2433,7 +2433,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                 actions.add(
                     ThemeHelper.SheetAction(
                         title = "恢复自动路由（本机 Agent）",
-                        subtitle = "清除自定义外部锁定，恢复按会话自动分配轻量前厅",
+                        subtitle = "清除自定义外部锁定，恢复按会话自动分配轻量助手",
                         onClick = { confirmResetRouteToAuto() }
                     )
                 )
@@ -2507,7 +2507,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
             root.addView(
                 ThemeHelper.createSheetHeader(
                     this,
-                    title = "自定义前厅模型 API",
+                    title = "自定义语音助手模型 API",
                     subtitle = "支持任意 OpenAI 兼容、Anthropic 接口或本机 Ollama；密钥仅保存于电脑端受保护配置，保存后立即生效"
                 )
             )
@@ -2788,7 +2788,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                         pcStatusError = ""
                         refreshUi()
                         val directModeHint = if (VoiceModelPluginStore.getEngineMode(this@VoicePluginSettingsActivity) == VoiceModelPluginStore.ENGINE_DIRECT_MAIN) {
-                            "（当前为直连主会话，切至轻量前厅即可使用）"
+                            "（当前为直连主会话，切至轻量助手即可使用）"
                         } else {
                             ""
                         }
