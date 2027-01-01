@@ -443,6 +443,63 @@ type agyManager struct {
 	uiNonces             *fedUINonceManager
 	doctor               *doctorEngine
 	roundtables          *roundtableManager
+	clientMsgDedup       *clientMsgDedupStore
+}
+
+func (m *agyManager) getClientMsgDedup() *clientMsgDedupStore {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	d := m.clientMsgDedup
+	m.mu.RUnlock()
+	if d != nil {
+		return d
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.clientMsgDedup == nil {
+		m.clientMsgDedup = newClientMsgDedupStore(clientMsgDedupMaxEntries, clientMsgDedupTTL)
+	}
+	return m.clientMsgDedup
+}
+
+// cachedTranscriptItemCount returns the last cached item count for convID purely from RAM
+// without touching disk or triggering an expensive multi-MB transcript re-parse on the PTY
+// send critical path.
+func (m *agyManager) cachedTranscriptItemCount(convID string) int {
+	if m == nil || !isValidConvID(convID) {
+		return 0
+	}
+	if prov, rawID := splitConvID(convID); prov == providerAStudio && m.astudio != nil {
+		if ct, _, _, err := m.astudio.GetTranscript(rawID); err == nil {
+			return len(ct.items)
+		}
+		return 0
+	}
+	m.mu.RLock()
+	if c, ok := m.transcriptCache[convID]; ok {
+		n := len(c.items)
+		m.mu.RUnlock()
+		return n
+	}
+	if mc, ok := m.metaCache[convID]; ok && mc.summary.MessageCount > 0 {
+		n := mc.summary.MessageCount
+		m.mu.RUnlock()
+		return n
+	}
+	m.mu.RUnlock()
+	return 0
+}
+
+// maybeAppendSessionAliasMappingHint skips enumerating live sessions/brokers on the send
+// critical path when outgoing text has no '@' mention (or is a slash command / already tagged).
+func (m *agyManager) maybeAppendSessionAliasMappingHint(text string, getCachedTitle func(uint32) string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || strings.HasPrefix(trimmed, "/") || !strings.Contains(text, "@") || strings.Contains(text, aliasMappingPrefix) {
+		return text
+	}
+	return appendSessionAliasMappingHint(text, resolveActiveAliasTargetsFn(m, getCachedTitle))
 }
 
 func (m *agyManager) SetUINonces(u *fedUINonceManager) {
@@ -600,6 +657,7 @@ func newAgyManager() *agyManager {
 	m.roles = newAgyRoleStore("")
 	m.aliases = newAgyAliasStore("")
 	m.sessionMeta = newAgySessionMetaStore("")
+	m.clientMsgDedup = newClientMsgDedupStore(clientMsgDedupMaxEntries, clientMsgDedupTTL)
 	m.loadBindings()
 	m.loadCustomTitles()
 	return m
@@ -9432,6 +9490,7 @@ func registerAgyChatRoutes(
 			Text                 string        `json:"text"`
 			Control              string        `json:"control"`
 			Mode                 string        `json:"mode"` // "" | "steer"
+			ClientMsgID          string        `json:"client_msg_id"`
 			Envelope             *PeerEnvelope `json:"envelope,omitempty"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -9445,6 +9504,10 @@ func registerAgyChatRoutes(
 			}
 			if len(req.Text) > maxDirectPromptBytes {
 				http.Error(w, fmt.Sprintf("prompt too large (%d bytes > %d max)", len(req.Text), maxDirectPromptBytes), http.StatusRequestEntityTooLarge)
+				return
+			}
+			if _, idErr := normalizeClientMsgID(req.ClientMsgID); idErr != nil {
+				http.Error(w, idErr.Error(), http.StatusBadRequest)
 				return
 			}
 		}
@@ -9641,12 +9704,11 @@ func registerAgyChatRoutes(
 			}
 		}
 
-		if err := mgr.waitPendingLaunch(r.Context(), targetPID); err != nil {
-			http.Error(w, "request canceled while waiting for tab launch", http.StatusRequestTimeout)
-			return
-		}
-
 		if req.Control != "" {
+			if err := mgr.waitPendingLaunch(r.Context(), targetPID); err != nil {
+				http.Error(w, "request canceled while waiting for tab launch", http.StatusRequestTimeout)
+				return
+			}
 			// Phase 3 closure point #3 (hardened): ONLY verified human callers may clear an active
 			// voice read-only lock via control takeover, and only after control delivery succeeds.
 			isHumanControl := isVerifiedHumanBrowserOrMobile(r, mgr.getUINonces())
@@ -9679,6 +9741,77 @@ func registerAgyChatRoutes(
 			return
 		}
 
+		// Cross-transport (WS + HTTP) client_msg_id idempotency guard: if a slow WS send is
+		// still in-flight or already completed within TTL, wait/reuse its outcome instead of
+		// writing to ConPTY a second time.
+		dedupClaim, dedupHitRes, dedupHitErr, dedupHit := mgr.getClientMsgDedup().Acquire(r.Context(), targetCID, targetPID, req.ClientMsgID)
+		if dedupHit {
+			if dedupHitErr != nil {
+				if errors.Is(dedupHitErr, errPendingAuthPrompt) {
+					w.Header().Set("Content-Type", "application/json; charset=utf-8")
+					w.Header().Set("Cache-Control", "no-store")
+					w.WriteHeader(http.StatusConflict)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"ok":              false,
+						"code":            "pending_auth_prompt",
+						"error":           dedupHitErr.Error(),
+						"deduplicated":    true,
+						"pid":             targetPID,
+						"conversation_id": targetCID,
+					})
+					return
+				}
+				if errors.Is(dedupHitErr, context.Canceled) || errors.Is(dedupHitErr, context.DeadlineExceeded) {
+					http.Error(w, "request canceled while waiting for duplicate send", http.StatusRequestTimeout)
+					return
+				}
+				http.Error(w, dedupHitErr.Error(), http.StatusBadGateway)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			resp := map[string]any{
+				"ok":              true,
+				"delivered":       dedupHitRes.Delivered,
+				"dropped":         dedupHitRes.Dropped,
+				"deduplicated":    true,
+				"pid":             targetPID,
+				"conversation_id": targetCID,
+			}
+			if dedupHitRes.Dropped && dedupHitRes.DropReason != "" {
+				resp["drop_reason"] = dedupHitRes.DropReason
+			}
+			if dedupHitRes.PeerDec.ReqID != "" {
+				resp["req_id"] = dedupHitRes.PeerDec.ReqID
+				resp["state"] = dedupHitRes.PeerDec.State
+				resp["seq"] = dedupHitRes.PeerDec.Seq
+			}
+			if dedupHitRes.PeerDec.HopCount > 0 || dedupHitRes.PeerDec.MaxHops > 0 {
+				resp["hop_count"] = dedupHitRes.PeerDec.HopCount
+				resp["max_hops"] = dedupHitRes.PeerDec.MaxHops
+			}
+			if dedupHitRes.PeerDec.ViaSubagent {
+				resp["via_subagent"] = true
+			}
+			if dedupHitRes.PeerDec.SourceAgentID != "" {
+				resp["source_agent_id"] = dedupHitRes.PeerDec.SourceAgentID
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+			return
+		}
+		if !dedupClaim.IsLeader {
+			// Validation error (e.g. client_msg_id too long).
+			http.Error(w, dedupHitErr.Error(), http.StatusBadRequest)
+			return
+		}
+		defer dedupClaim.AbortIfPending(errors.New("send aborted"))
+
+		if err := mgr.waitPendingLaunch(r.Context(), targetPID); err != nil {
+			dedupClaim.Complete(err, false, clientMsgDedupResult{})
+			http.Error(w, "request canceled while waiting for tab launch", http.StatusRequestTimeout)
+			return
+		}
+
 		// Phase 3 closure point #3 (hardened): ONLY verified human callers (mobile mTLS, admin.json,
 		// or verified human browser UI session) may clear an active voice read-only lock via ordinary
 		// text send, and NEVER if blocked by an active authPrompt.
@@ -9688,6 +9821,10 @@ func registerAgyChatRoutes(
 		}
 		res, err := mgr.dispatchDirectPromptWithFedTurn(r.Context(), targetCID, targetPID, req.Text, req.Mode, explicitSrc, normEnv, propFedTurn, getCachedTitle)
 		if err != nil {
+			dedupClaim.Complete(err, errors.Is(err, ErrBrokerAckTimeout), clientMsgDedupResult{
+				PID:            targetPID,
+				ConversationID: targetCID,
+			})
 			if errors.Is(err, errPendingAuthPrompt) {
 				w.Header().Set("Content-Type", "application/json; charset=utf-8")
 				w.Header().Set("Cache-Control", "no-store")
@@ -9704,6 +9841,14 @@ func registerAgyChatRoutes(
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
+		dedupClaim.Complete(nil, false, clientMsgDedupResult{
+			PID:            targetPID,
+			ConversationID: targetCID,
+			Delivered:      res.Delivered,
+			Dropped:        res.Dropped,
+			DropReason:     res.DropReason,
+			PeerDec:        res.PeerDec,
+		})
 		if res.Dropped {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
@@ -10375,7 +10520,7 @@ func registerAgyChatRoutes(
 			}
 			return writeWSFrame(wsOpText, payload)
 		}
-		emitSendAck := func(clientMsgID string, queued bool, pid uint32, cid string) {
+		emitSendAck := func(clientMsgID string, queued bool, pid uint32, cid string, deduplicated bool) {
 			ack := map[string]any{
 				"type":            "send_ack",
 				"queued":          queued,
@@ -10384,6 +10529,9 @@ func registerAgyChatRoutes(
 			}
 			if clientMsgID != "" {
 				ack["client_msg_id"] = clientMsgID
+			}
+			if deduplicated {
+				ack["deduplicated"] = true
 			}
 			_ = writeWSJSON(ack)
 		}
@@ -10400,13 +10548,16 @@ func registerAgyChatRoutes(
 		}
 
 		done := make(chan struct{})
+		wsCtx, wsCancel := context.WithCancel(rootCtx)
 		var once sync.Once
 		stop := func() {
 			once.Do(func() {
+				wsCancel()
 				close(done)
 				_ = ws.Close()
 			})
 		}
+		defer stop()
 
 		type wsSendReq struct {
 			text        string
@@ -10430,6 +10581,12 @@ func registerAgyChatRoutes(
 						emitSendError(req.clientMsgID, "empty_message", "发送内容不能为空")
 						continue
 					}
+					if req.control == "" {
+						if _, idErr := normalizeClientMsgID(req.clientMsgID); idErr != nil {
+							emitSendError("", "invalid_client_msg_id", idErr.Error())
+							continue
+						}
+					}
 					if !wsIsHumanCaller && (hasActiveNonExpiredFedTurn() || hasAnyActiveVoiceReadOnlyTurn()) {
 						emitSendError(req.clientMsgID, "fed_causal_identity_missing", "当前主机存在活跃受控/只读轮次，非人类 WS 调用禁止直接写终端")
 						continue
@@ -10447,30 +10604,80 @@ func registerAgyChatRoutes(
 						emitSendError(req.clientMsgID, "target_unavailable", msg)
 						continue
 					}
-					if !mgr.waitPendingLaunchStop(done, rootCtx, bpid) {
-						select {
-						case <-done:
-							return
-						default:
-							emitSendError(req.clientMsgID, "launch_canceled", "会话启动等待已取消，消息未发送")
-							stop()
-							return
+					if req.control != "" {
+						if !mgr.waitPendingLaunchStop(done, rootCtx, bpid) {
+							select {
+							case <-done:
+								return
+							default:
+								emitSendError(req.clientMsgID, "launch_canceled", "会话启动等待已取消，消息未发送")
+								stop()
+								return
+							}
 						}
-					}
-					if targetProv, targetRawID := splitConvID(targetCID); targetProv == providerAStudio && mgr.astudio != nil {
-						if req.control != "" {
+						if targetProv, targetRawID := splitConvID(targetCID); targetProv == providerAStudio && mgr.astudio != nil {
 							if serr := mgr.astudio.SendControl(rootCtx, targetRawID, req.control); serr != nil {
 								emitSendError(req.clientMsgID, "send_failed", sanitizeAStudioErrorText(serr.Error()))
 							} else {
-								emitSendAck(req.clientMsgID, false, bpid, targetCID)
+								emitSendAck(req.clientMsgID, false, bpid, targetCID, false)
 							}
-						} else if req.text != "" {
-							totalItems := 0
-							if isValidConvID(targetCID) {
-								if parsed, perr := mgr.getParsedTranscript(targetCID); perr == nil {
-									totalItems = len(parsed.items)
+						} else {
+							mgr.recordTabInput(bpid)
+							if serr := sendAgyControl(bpid, req.control); serr != nil {
+								emitSendError(req.clientMsgID, "send_failed", serr.Error())
+							} else {
+								if wsIsHumanCaller {
+									_ = ClearVoiceReadOnlyTurn(bpid)
 								}
+								emitSendAck(req.clientMsgID, false, bpid, targetCID, false)
 							}
+						}
+						mgr.notify()
+						continue
+					}
+
+					// Cross-transport (WS + HTTP) client_msg_id idempotency guard for text sends.
+					dedupClaim, dedupHitRes, dedupHitErr, dedupHit := mgr.getClientMsgDedup().Acquire(wsCtx, targetCID, bpid, req.clientMsgID)
+					if dedupHit {
+						if dedupHitErr == nil {
+							if dedupHitRes.Dropped {
+								reason := dedupHitRes.DropReason
+								if reason == "" {
+									reason = "消息已被去重拦截"
+								}
+								emitSendError(req.clientMsgID, "dropped", reason)
+							} else {
+								emitSendAck(req.clientMsgID, false, bpid, targetCID, true)
+							}
+						} else if wsCtx.Err() != nil {
+							return
+						} else if errors.Is(dedupHitErr, errPendingAuthPrompt) {
+							emitSendError(req.clientMsgID, "pending_auth_prompt", dedupHitErr.Error())
+						} else {
+							emitSendError(req.clientMsgID, "send_failed", dedupHitErr.Error())
+						}
+						continue
+					}
+					if !dedupClaim.IsLeader {
+						emitSendError("", "invalid_client_msg_id", dedupHitErr.Error())
+						continue
+					}
+
+					wsShouldStop := func() bool {
+						defer dedupClaim.AbortIfPending(errors.New("ws send aborted"))
+						if !mgr.waitPendingLaunchStop(done, rootCtx, bpid) {
+							dedupClaim.Complete(errors.New("会话启动等待已取消，消息未发送"), false, clientMsgDedupResult{})
+							select {
+							case <-done:
+								return true
+							default:
+								emitSendError(req.clientMsgID, "launch_canceled", "会话启动等待已取消，消息未发送")
+								stop()
+								return true
+							}
+						}
+						if targetProv, targetRawID := splitConvID(targetCID); targetProv == providerAStudio && mgr.astudio != nil {
+							totalItems := mgr.cachedTranscriptItemCount(targetCID)
 							var sendErr error
 							func() {
 								handle := queues.BeginDirectSend(targetCID, bpid)
@@ -10478,7 +10685,7 @@ func registerAgyChatRoutes(
 								defer func() {
 									queues.EndDirectSend(handle, totalItems, delivered)
 								}()
-								sendText := appendSessionAliasMappingHint(req.text, mgr.activeAliasTargets(getCachedTitle))
+								sendText := mgr.maybeAppendSessionAliasMappingHint(req.text, getCachedTitle)
 								sendText, roleCompatRev := maybePrependSendCompatRole(roles, providerAStudio, targetCID, bpid, sendText)
 								_, sendErr = mgr.astudio.SendMessage(rootCtx, targetRawID, "", sendText)
 								if sendErr == nil {
@@ -10493,38 +10700,26 @@ func registerAgyChatRoutes(
 								}
 							}()
 							if sendErr != nil {
-								emitSendError(req.clientMsgID, "send_failed", sanitizeAStudioErrorText(sendErr.Error()))
+								cleanErr := errors.New(sanitizeAStudioErrorText(sendErr.Error()))
+								dedupClaim.Complete(cleanErr, false, clientMsgDedupResult{PID: bpid, ConversationID: targetCID})
+								emitSendError(req.clientMsgID, "send_failed", cleanErr.Error())
 							} else {
-								emitSendAck(req.clientMsgID, false, bpid, targetCID)
+								dedupClaim.Complete(nil, false, clientMsgDedupResult{PID: bpid, ConversationID: targetCID, Delivered: true})
+								emitSendAck(req.clientMsgID, false, bpid, targetCID, false)
 							}
+							mgr.notify()
+							return false
 						}
-						mgr.notify()
-						continue
-					}
-					if req.control != "" {
-						mgr.recordTabInput(bpid)
-						if serr := sendAgyControl(bpid, req.control); serr != nil {
-							emitSendError(req.clientMsgID, "send_failed", serr.Error())
-						} else {
-							if wsIsHumanCaller {
-								_ = ClearVoiceReadOnlyTurn(bpid)
-							}
-							emitSendAck(req.clientMsgID, false, bpid, targetCID)
-						}
-					} else if req.text != "" {
+
 						if mgr.authPrompts != nil && mgr.authPrompts.GetForWT(bpid) != nil {
+							dedupClaim.Complete(errPendingAuthPrompt, false, clientMsgDedupResult{PID: bpid, ConversationID: targetCID})
 							emitSendError(req.clientMsgID, "pending_auth_prompt", errPendingAuthPrompt.Error())
-							continue
+							return false
 						}
 						if wsIsHumanCaller {
 							_ = ClearVoiceReadOnlyTurn(bpid)
 						}
-						totalItems := 0
-						if isValidConvID(targetCID) {
-							if parsed, perr := mgr.getParsedTranscript(targetCID); perr == nil {
-								totalItems = len(parsed.items)
-							}
-						}
+						totalItems := mgr.cachedTranscriptItemCount(targetCID)
 						var sendErr error
 						func() {
 							handle := queues.BeginDirectSend(targetCID, bpid)
@@ -10534,7 +10729,7 @@ func registerAgyChatRoutes(
 							}()
 							mgr.recordTabInput(bpid)
 							targetProv := mgr.resolveProviderForTarget(targetCID, bpid)
-							sendText := appendSessionAliasMappingHint(req.text, mgr.activeAliasTargets(getCachedTitle))
+							sendText := mgr.maybeAppendSessionAliasMappingHint(req.text, getCachedTitle)
 							sendText, roleCompatRev := maybePrependSendCompatRole(roles, targetProv, targetCID, bpid, sendText)
 							sendErr = directSendPromptFn(bpid, sendText, strings.EqualFold(req.mode, "steer"))
 							deliveredOrUncertain = sendErr == nil || errors.Is(sendErr, ErrBrokerAckTimeout)
@@ -10555,12 +10750,18 @@ func registerAgyChatRoutes(
 							}
 						}()
 						if sendErr != nil {
+							dedupClaim.Complete(sendErr, errors.Is(sendErr, ErrBrokerAckTimeout), clientMsgDedupResult{PID: bpid, ConversationID: targetCID})
 							emitSendError(req.clientMsgID, "send_failed", sendErr.Error())
 						} else {
-							emitSendAck(req.clientMsgID, false, bpid, targetCID)
+							dedupClaim.Complete(nil, false, clientMsgDedupResult{PID: bpid, ConversationID: targetCID, Delivered: true})
+							emitSendAck(req.clientMsgID, false, bpid, targetCID, false)
 						}
+						mgr.notify()
+						return false
+					}()
+					if wsShouldStop {
+						return
 					}
-					mgr.notify()
 				}
 			}
 		}()
@@ -11323,12 +11524,7 @@ func (m *agyManager) dispatchDirectPromptWithFedTurn(
 		}()
 	}
 
-	totalItems := 0
-	if isValidConvID(targetCID) {
-		if parsed, perr := m.getParsedTranscript(targetCID); perr == nil {
-			totalItems = len(parsed.items)
-		}
-	}
+	totalItems := m.cachedTranscriptItemCount(targetCID)
 
 	err := func() error {
 		var handle directSendHandle
@@ -11344,7 +11540,7 @@ func (m *agyManager) dispatchDirectPromptWithFedTurn(
 			}
 		}()
 		if targetProv, targetRawID := splitConvID(targetCID); targetProv == providerAStudio && m.astudio != nil {
-			sendText := appendSessionAliasMappingHint(text, resolveActiveAliasTargetsFn(m, getCachedTitle))
+			sendText := m.maybeAppendSessionAliasMappingHint(text, getCachedTitle)
 			sendText, roleCompatRev := maybePrependSendCompatRole(m.roles, providerAStudio, targetCID, targetPID, sendText)
 			sendText = maybeAppendAStudioPeerReplyHint(sendText, explicitSrc, normEnv)
 			_, serr := m.astudio.SendMessage(ctx, targetRawID, "", sendText)
@@ -11378,7 +11574,7 @@ func (m *agyManager) dispatchDirectPromptWithFedTurn(
 		m.recordTabInput(targetPID)
 		steer := strings.EqualFold(strings.TrimSpace(mode), "steer")
 		targetProv := m.resolveProviderForTarget(targetCID, targetPID)
-		sendText := appendSessionAliasMappingHint(text, resolveActiveAliasTargetsFn(m, getCachedTitle))
+		sendText := m.maybeAppendSessionAliasMappingHint(text, getCachedTitle)
 		sendText, roleCompatRev := maybePrependSendCompatRole(m.roles, targetProv, targetCID, targetPID, sendText)
 		serr := directSendPromptFn(targetPID, sendText, steer)
 		deliveredOrUncertain = serr == nil || errors.Is(serr, ErrBrokerAckTimeout)
