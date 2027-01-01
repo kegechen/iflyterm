@@ -196,6 +196,7 @@ export function isRemoteWebRestrictedRoute(urlOrPath, method = 'GET') {
   if (p.startsWith('/api/fed/turns/') && p.endsWith('/takeover')) return true;
   if (p.startsWith('/api/fed/reqs/') && p.endsWith('/cancel')) return true;
   if (hasPathSegmentPrefix(p, '/api/fed') && m !== 'GET' && m !== 'HEAD') return true;
+  if (hasPathSegmentPrefix(p, '/api/server/update-channel') && m !== 'GET' && m !== 'HEAD') return true;
   return false;
 }
 

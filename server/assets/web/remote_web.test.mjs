@@ -137,6 +137,12 @@ test('§4.4 restricted route classification and 503 vs 401 vs local-mode zero-in
   assert.equal(isRemoteWebRestrictedRoute('/api/agy/auto-retry/config', 'POST'), true);
   assert.equal(isRemoteWebRestrictedRoute('/api/fs/complete', 'GET'), true);
   assert.equal(isRemoteWebRestrictedRoute('/api/server/upgrade', 'POST'), true);
+  assert.equal(isRemoteWebRestrictedRoute('/api/server/update-channel', 'POST'), true);
+  assert.equal(isRemoteWebRestrictedRoute('/api/server/update-channel', 'PUT'), true);
+  assert.equal(isRemoteWebRestrictedRoute('/api/server/update-channel', 'DELETE'), true);
+  assert.equal(isRemoteWebRestrictedRoute('/api/server/update-channel', 'PATCH'), true);
+  assert.equal(isRemoteWebRestrictedRoute('/api/server/update-channel', 'GET'), false);
+  assert.equal(isRemoteWebRestrictedRoute('/api/server/update-channel', 'HEAD'), false);
   assert.equal(isRemoteWebRestrictedRoute('/api/sessions/open-terminal', 'POST'), true);
   assert.equal(isRemoteWebRestrictedRoute('/api/voice/config/save', 'POST'), true);
   assert.equal(isRemoteWebRestrictedRoute('/api/voice/habits', 'GET'), true);

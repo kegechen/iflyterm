@@ -539,7 +539,10 @@ export function createInitialStore() {
       lastError: '',
       lastCheckedAt: 0,
       localDesktop: false,
-      astudioAvailable: false
+      astudioAvailable: false,
+      updateChannel: 'stable', // 'stable' | 'beta'
+      updateChannelLocked: false,
+      updateChannelUpdatedBy: ''
     },
     stabilizer: new ConversationOrderStabilizer(),
     chatSnapshotCache: new Map(), // convId -> bounded LRU SWR snapshot (max 16)
@@ -657,6 +660,26 @@ export function createInitialStore() {
       approvalExpandedCmdIds: new Set()
     }
   };
+}
+
+export function normalizeUpdateChannel(raw) {
+  return String(raw || '').trim().toLowerCase() === 'beta' ? 'beta' : 'stable';
+}
+
+export function applyHostUpdateChannelFields(host, data) {
+  if (!host || !data || typeof data !== 'object') return;
+  const rawChan = data.update_channel !== undefined ? data.update_channel : data.channel;
+  if (rawChan !== undefined) {
+    host.updateChannel = normalizeUpdateChannel(rawChan);
+  }
+  const rawLocked = data.update_channel_locked !== undefined ? data.update_channel_locked : data.locked_by_env;
+  if (rawLocked !== undefined) {
+    host.updateChannelLocked = Boolean(rawLocked);
+  }
+  const rawUpdatedBy = data.update_channel_updated_by !== undefined ? data.update_channel_updated_by : data.updated_by;
+  if (rawUpdatedBy !== undefined) {
+    host.updateChannelUpdatedBy = String(rawUpdatedBy || '').trim();
+  }
 }
 
 export function persistPrefs(store) {

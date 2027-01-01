@@ -133,6 +133,79 @@ export function formatHostUptime(uptimeSec) {
   return '运行 ' + Math.max(1, mins) + ' 分钟';
 }
 
+export function formatUpdateChannelSource(updatedBy) {
+  const s = String(updatedBy || '').trim().toLowerCase();
+  if (!s) return '';
+  if (s === 'mobile_sync') return '由手机端同步';
+  if (s === 'web_ui') return '由电脑网页设置';
+  if (s === 'cli') return '由命令行设置';
+  return '本机配置';
+}
+
+export function renderUpdateChannelSettingControlHtml({
+  channel = 'stable',
+  locked = false,
+  isRemoteWeb = false,
+  localDesktop = false,
+  unsupported = false,
+  forbidden = false,
+  loading = false,
+  saving = false,
+  version = '',
+  updatedBy = ''
+} = {}) {
+  const normChan = String(channel || '').trim().toLowerCase() === 'beta' ? 'beta' : 'stable';
+  const isBeta = normChan === 'beta';
+  const rawVer = String(version || '').trim();
+  const verDisp = rawVer ? (/^v/i.test(rawVer) ? rawVer : ('v' + rawVer)) : '';
+  const srcLabel = formatUpdateChannelSource(updatedBy);
+
+  if (loading) {
+    return {
+      descText: '读取电脑端更新通道配置中…',
+      controlHtml: '<span class="update-channel-badge is-stable">加载中</span>'
+    };
+  }
+  if (unsupported) {
+    return {
+      descText: '当前电脑端版本暂不支持切换更新通道，请升级电脑端后重试',
+      controlHtml: '<span class="update-channel-badge is-stable">正式版</span>'
+    };
+  }
+  if (locked) {
+    const label = isBeta ? '体验版 · 已锁定' : '正式版 · 已锁定';
+    return {
+      descText: '已由电脑端环境变量锁定，如需修改请在电脑调整环境变量后重启服务',
+      controlHtml: '<span class="update-channel-badge is-locked" title="已由电脑端环境变量锁定">'
+        + UI_SVG_LOCK + '<span>' + escapeHtml(label) + '</span></span>'
+    };
+  }
+  if (isRemoteWeb || !localDesktop || forbidden) {
+    const badgeCls = isBeta ? 'is-beta' : 'is-stable';
+    const badgeText = isBeta ? '体验版 (Beta)' : '正式版';
+    const prefix = isRemoteWeb
+      ? '当前为公网网页访问，仅支持查看；如需切换请在本机浏览器或已配对手机 App 操作'
+      : '当前为远程访问，仅支持查看；如需切换请在本机浏览器或已配对手机 App 操作';
+    const extra = [verDisp ? ('当前版本 ' + verDisp) : '', srcLabel].filter(Boolean).join(' · ');
+    return {
+      descText: extra ? (extra + ' · ' + prefix) : prefix,
+      controlHtml: '<span class="update-channel-badge ' + badgeCls + '">' + escapeHtml(badgeText) + '</span>'
+    };
+  }
+  const descParts = [];
+  if (verDisp) descParts.push('当前版本 ' + verDisp);
+  if (srcLabel) descParts.push(srcLabel);
+  descParts.push('体验版可提前接收 Beta 预发布更新，异常自动回退');
+  const disAttr = saving ? ' disabled' : '';
+  return {
+    descText: descParts.join(' · '),
+    controlHtml: '<div class="chip-row update-channel-seg" role="group" aria-label="电脑端更新通道">'
+      + '<button type="button" class="chip-btn' + (!isBeta ? ' active' : '') + '" data-uc-val="stable" aria-pressed="' + (!isBeta ? 'true' : 'false') + '"' + disAttr + '>正式版</button>'
+      + '<button type="button" class="chip-btn' + (isBeta ? ' active' : '') + '" data-uc-val="beta" aria-pressed="' + (isBeta ? 'true' : 'false') + '"' + disAttr + '>体验版 (Beta)</button>'
+      + '</div>'
+  };
+}
+
 export function renderHostStatusPopoverHtml({
   connState = 'ok',
   host = {},
@@ -161,6 +234,7 @@ export function renderHostStatusPopoverHtml({
   const archStr = (metricsState.data && metricsState.data.arch) ? ('/' + String(metricsState.data.arch)) : '';
   const rawVer = String((metricsState.data && metricsState.data.server_version) || host.version || '');
   const verStr = rawVer ? (/^v/i.test(rawVer) ? rawVer : ('v' + rawVer)) : '';
+  const isBetaChannel = Boolean(host && host.updateChannel === 'beta');
 
   // Layer 1: Hero status card
   let html = '<div class="host-pop-wrap">'
@@ -169,6 +243,7 @@ export function renderHostStatusPopoverHtml({
     + '<span class="conn-dot ' + st.cls + '" aria-hidden="true"></span>'
     + '<span class="host-pop-state-title">' + escapeHtml(st.title) + '</span>'
     + (verStr ? '<span class="host-pop-ver mono">' + escapeHtml(verStr) + '</span>' : '')
+    + (isBetaChannel ? '<span class="update-channel-badge is-beta" title="电脑端更新通道：体验版（Beta）">Beta</span>' : '')
     + '</div>'
     + '<div class="host-pop-hero-sub">' + escapeHtml(st.desc) + '</div>'
     + '<div class="host-pop-hero-meta">'

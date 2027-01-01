@@ -452,6 +452,66 @@ export function updateAutoRetryConfig(patch) {
   });
 }
 
+export function fetchServerUpdateChannel({ signal } = {}) {
+  return requestJson('/api/server/update-channel', { method: 'GET', signal });
+}
+
+export function setServerUpdateChannel(channel, { triggerCheck = true, source = 'web_ui', signal } = {}) {
+  const norm = String(channel || '').trim().toLowerCase() === 'beta' ? 'beta' : 'stable';
+  return requestJson('/api/server/update-channel', {
+    method: 'POST',
+    body: JSON.stringify({
+      channel: norm,
+      trigger_check: Boolean(triggerCheck),
+      source: String(source || 'web_ui')
+    }),
+    signal
+  });
+}
+
+export function mapUpdateChannelError(err) {
+  const status = Number((err && err.status) || 0);
+  const data = (err && err.data && typeof err.data === 'object') ? err.data : {};
+  const code = String(data.code || data.error_code || (err && err.code) || '').trim().toLowerCase();
+  const channel = data.channel !== undefined
+    ? (String(data.channel || '').trim().toLowerCase() === 'beta' ? 'beta' : 'stable')
+    : '';
+  if (status === 409 || code === 'channel_locked_by_env') {
+    return {
+      kind: 'locked',
+      locked: true,
+      unsupported: false,
+      channel,
+      message: '已由电脑端环境变量锁定，无法远程修改'
+    };
+  }
+  if (status === 403) {
+    return {
+      kind: 'forbidden',
+      locked: false,
+      unsupported: false,
+      channel,
+      message: '公网网页仅支持查看，请在本机浏览器或手机 App 中修改'
+    };
+  }
+  if (status === 404 || status === 405) {
+    return {
+      kind: 'unsupported',
+      locked: false,
+      unsupported: true,
+      channel,
+      message: '当前电脑端版本暂不支持切换更新通道，请升级电脑端后重试'
+    };
+  }
+  return {
+    kind: 'error',
+    locked: false,
+    unsupported: false,
+    channel,
+    message: '更新通道切换失败，请稍后重试'
+  };
+}
+
 export function searchGlobal(q, limit = 30) {
   const sp = new URLSearchParams({ q, limit: String(limit) });
   return requestJson('/api/agy/search?' + sp.toString());

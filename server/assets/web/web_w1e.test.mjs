@@ -4,8 +4,21 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { createInitialStore, mergeChatFrame, setShowRoleFilterBarPref } from './store.js';
-import { sendChat, ChatSocket } from './api.js';
+import {
+  createInitialStore,
+  mergeChatFrame,
+  setShowRoleFilterBarPref,
+  normalizeUpdateChannel,
+  applyHostUpdateChannelFields
+} from './store.js';
+import {
+  sendChat,
+  ChatSocket,
+  fetchServerUpdateChannel,
+  setServerUpdateChannel,
+  mapUpdateChannelError,
+  ApiError
+} from './api.js';
 import { buildQuotedPrompt, formatTimeDividerLabel } from './markdown.js';
 import {
   formatMessageBubbleClock,
@@ -14,6 +27,8 @@ import {
   formatBytesGB,
   formatHostUptime,
   renderHostStatusPopoverHtml,
+  formatUpdateChannelSource,
+  renderUpdateChannelSettingControlHtml,
   renderSidebarHtml,
   renderSuggestTrayHtml,
   renderSuggestStatePillHtml,
@@ -444,4 +459,206 @@ test('REQ-3e11-549: P1-3 optimistic send_ack/fallback race guards, P1-4 around_s
   // Public repo hygiene: no local developer paths in this test file
   const selfSrc = fs.readFileSync(path.join(__dirname, 'web_w1e.test.mjs'), 'utf8');
   assert.ok(!/D:\/src\//i.test(selfSrc), 'web_w1e.test.mjs must not contain local developer workspace paths');
+});
+
+test('REQ-3e11-557: update_channel store parsing, API helpers, and friendly error mapping', async () => {
+  const store = createInitialStore();
+  assert.equal(store.host.updateChannel, 'stable');
+  assert.equal(store.host.updateChannelLocked, false);
+  assert.equal(store.host.updateChannelUpdatedBy, '');
+
+  assert.equal(normalizeUpdateChannel('BETA'), 'beta');
+  assert.equal(normalizeUpdateChannel('beta'), 'beta');
+  assert.equal(normalizeUpdateChannel('stable'), 'stable');
+  assert.equal(normalizeUpdateChannel('unknown'), 'stable');
+
+  // Parse GET /api/agy/conversations fields
+  applyHostUpdateChannelFields(store.host, {
+    update_channel: 'beta',
+    update_channel_locked: true,
+    update_channel_updated_by: 'mobile_sync'
+  });
+  assert.equal(store.host.updateChannel, 'beta');
+  assert.equal(store.host.updateChannelLocked, true);
+  assert.equal(store.host.updateChannelUpdatedBy, 'mobile_sync');
+
+  // Parse GET/POST /api/server/update-channel fields
+  applyHostUpdateChannelFields(store.host, {
+    channel: 'stable',
+    locked_by_env: false,
+    updated_by: 'web_ui'
+  });
+  assert.equal(store.host.updateChannel, 'stable');
+  assert.equal(store.host.updateChannelLocked, false);
+  assert.equal(store.host.updateChannelUpdatedBy, 'web_ui');
+
+  // Legacy server missing fields preserves existing defaults cleanly
+  const legacyStore = createInitialStore();
+  applyHostUpdateChannelFields(legacyStore.host, { server_version: 'v1.2.0' });
+  assert.equal(legacyStore.host.updateChannel, 'stable');
+  assert.equal(legacyStore.host.updateChannelLocked, false);
+
+  // Verify GET & POST /api/server/update-channel request payloads
+  const prevFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, opts = {}) => {
+    calls.push({ url: String(url), method: opts.method || 'GET', body: opts.body || '' });
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({
+        ok: true,
+        channel: 'beta',
+        locked_by_env: false,
+        updated_by: 'web_ui',
+        current_version: 'v1.2.1-beta'
+      })
+    };
+  };
+  try {
+    const info = await fetchServerUpdateChannel();
+    assert.equal(info.channel, 'beta');
+    assert.equal(calls[0].url, '/api/server/update-channel');
+    assert.equal(calls[0].method, 'GET');
+
+    const saved = await setServerUpdateChannel('beta', { triggerCheck: true, source: 'web_ui' });
+    assert.equal(saved.channel, 'beta');
+    assert.equal(calls[1].url, '/api/server/update-channel');
+    assert.equal(calls[1].method, 'POST');
+    assert.deepEqual(JSON.parse(calls[1].body), {
+      channel: 'beta',
+      trigger_check: true,
+      source: 'web_ui'
+    });
+  } finally {
+    if (prevFetch === undefined) delete globalThis.fetch;
+    else globalThis.fetch = prevFetch;
+  }
+
+  // Friendly error mapping: 409 channel_locked_by_env, 403, 404/405, generic
+  const err409 = mapUpdateChannelError(new ApiError('locked', 409, {
+    code: 'channel_locked_by_env',
+    channel: 'stable'
+  }));
+  assert.equal(err409.kind, 'locked');
+  assert.equal(err409.locked, true);
+  assert.equal(err409.channel, 'stable');
+
+  const err403 = mapUpdateChannelError(new ApiError('forbidden', 403, {}));
+  assert.equal(err403.kind, 'forbidden');
+
+  const err404 = mapUpdateChannelError(new ApiError('not found', 404, {}));
+  assert.equal(err404.kind, 'unsupported');
+  assert.equal(err404.unsupported, true);
+
+  const err405 = mapUpdateChannelError(new ApiError('method not allowed', 405, {}));
+  assert.equal(err405.kind, 'unsupported');
+
+  const err500 = mapUpdateChannelError(new ApiError('boom', 500, {}));
+  assert.equal(err500.kind, 'error');
+
+  // Copywriting redline: never leak internal env var / HTTP code / protocol terms
+  for (const mapped of [err409, err403, err404, err500]) {
+    assert.ok(!/IFLYTERM_UPDATE_CHANNEL|RelayTransportWeb|channel_locked_by_env|mobile_sync|更新渠道|\b409\b/i.test(mapped.message));
+  }
+});
+
+test('REQ-3e11-557: update channel 4-state UI gating, lock SVG, Beta badge visibility, and zero raw terms', () => {
+  assert.equal(formatUpdateChannelSource('mobile_sync'), '由手机端同步');
+  assert.equal(formatUpdateChannelSource('web_ui'), '由电脑网页设置');
+  assert.equal(formatUpdateChannelSource('cli'), '由命令行设置');
+  assert.equal(formatUpdateChannelSource('other'), '本机配置');
+  assert.equal(formatUpdateChannelSource(''), '');
+
+  // State 1: Local desktop & unlocked renders interactive segmented buttons
+  const localView = renderUpdateChannelSettingControlHtml({
+    channel: 'beta',
+    locked: false,
+    isRemoteWeb: false,
+    localDesktop: true,
+    version: '1.2.1-beta',
+    updatedBy: 'mobile_sync'
+  });
+  assert.ok(localView.controlHtml.includes('data-uc-val="stable"'));
+  assert.ok(localView.controlHtml.includes('data-uc-val="beta"'));
+  assert.ok(localView.controlHtml.includes('class="chip-btn active" data-uc-val="beta"'));
+  assert.ok(localView.descText.includes('当前版本 v1.2.1-beta'));
+  assert.ok(localView.descText.includes('由手机端同步'));
+
+  // State 2: Env locked renders monochrome SVG lock + read-only badge and ZERO write buttons
+  const lockedView = renderUpdateChannelSettingControlHtml({
+    channel: 'stable',
+    locked: true,
+    isRemoteWeb: false,
+    localDesktop: true,
+    version: '1.2.0'
+  });
+  assert.equal(lockedView.controlHtml.includes('<button'), false);
+  assert.equal(lockedView.controlHtml.includes('data-uc-val='), false);
+  assert.ok(lockedView.controlHtml.includes('<svg'));
+  assert.ok(lockedView.controlHtml.includes('正式版 · 已锁定'));
+  assert.ok(lockedView.descText.includes('环境变量锁定'));
+
+  // State 3: Remote web gateway NEVER renders write buttons even if localDesktop were somehow true
+  const remoteView = renderUpdateChannelSettingControlHtml({
+    channel: 'beta',
+    locked: false,
+    isRemoteWeb: true,
+    localDesktop: true,
+    version: '1.2.1-beta'
+  });
+  assert.equal(remoteView.controlHtml.includes('<button'), false);
+  assert.equal(remoteView.controlHtml.includes('data-uc-val='), false);
+  assert.ok(remoteView.controlHtml.includes('体验版 (Beta)'));
+  assert.ok(remoteView.descText.includes('公网网页访问，仅支持查看'));
+
+  // Non-local desktop also renders read-only with ZERO write buttons
+  const nonLocalView = renderUpdateChannelSettingControlHtml({
+    channel: 'stable',
+    locked: false,
+    isRemoteWeb: false,
+    localDesktop: false
+  });
+  assert.equal(nonLocalView.controlHtml.includes('<button'), false);
+  assert.ok(nonLocalView.controlHtml.includes('正式版'));
+
+  // State 4: Unsupported old server (404/405) renders gray read-only badge + upgrade hint
+  const unsupportedView = renderUpdateChannelSettingControlHtml({
+    channel: 'stable',
+    unsupported: true,
+    localDesktop: true
+  });
+  assert.equal(unsupportedView.controlHtml.includes('<button'), false);
+  assert.ok(unsupportedView.controlHtml.includes('is-stable'));
+  assert.ok(unsupportedView.descText.includes('暂不支持切换更新通道'));
+
+  // Zero bare emojis or leaked internal strings across all rendered outputs
+  const emojiRe = /[\u{1F300}-\u{1FAFF}]/u;
+  const leakRe = /IFLYTERM_UPDATE_CHANNEL|RelayTransportWeb|channel_locked_by_env|mobile_sync|web_ui|更新渠道|\b409\b/i;
+  for (const v of [localView, lockedView, remoteView, nonLocalView, unsupportedView]) {
+    assert.equal(emojiRe.test(v.descText + v.controlHtml), false);
+    assert.equal(leakRe.test(v.descText + v.controlHtml), false);
+  }
+
+  // Host Status Popover: Beta pill shown ONLY on beta channel, 0px omitted on stable
+  const betaPop = renderHostStatusPopoverHtml({
+    connState: 'direct',
+    host: { name: 'DevPC', os: 'windows', version: '1.2.1-beta', updateChannel: 'beta' }
+  });
+  assert.ok(betaPop.includes('update-channel-badge is-beta'));
+  assert.ok(betaPop.includes('>Beta<'));
+
+  const stablePop = renderHostStatusPopoverHtml({
+    connState: 'direct',
+    host: { name: 'DevPC', os: 'windows', version: '1.2.0', updateChannel: 'stable' }
+  });
+  assert.equal(stablePop.includes('update-channel-badge'), false);
+
+  // Static check: index.html has hidden #hostBetaBadge and app.js wires renderHostHeader + openSettingsModal
+  const htmlSrc = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  assert.ok(htmlSrc.includes('id="hostBetaBadge"') && htmlSrc.includes('update-channel-badge is-beta hidden'));
+  const appSrc = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  assert.ok(appSrc.includes('applyHostUpdateChannelFields(store.host, data)'));
+  assert.ok(appSrc.includes("hostBetaBadge.classList.toggle('hidden', store.host.updateChannel !== 'beta')"));
+  assert.ok(appSrc.includes('fetchServerUpdateChannel(') && appSrc.includes('setServerUpdateChannel('));
 });

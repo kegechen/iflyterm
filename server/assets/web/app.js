@@ -19,6 +19,9 @@ import {
   saveSessionRole,
   fetchAutoRetryConfig,
   updateAutoRetryConfig,
+  fetchServerUpdateChannel,
+  setServerUpdateChannel,
+  mapUpdateChannelError,
   searchGlobal,
   fetchCommands,
   completeFsPath,
@@ -148,6 +151,7 @@ import {
 } from './fed.js';
 import {
   createInitialStore,
+  applyHostUpdateChannelFields,
   persistPrefs,
   setShowRoleFilterBarPref,
   persistHiddenHistory,
@@ -195,6 +199,7 @@ import {
   taskKindBadgeMeta,
   formatClockWithSeconds,
   renderHostStatusPopoverHtml,
+  renderUpdateChannelSettingControlHtml,
   UI_SVG_PIN,
   UI_SVG_LOCK,
   UI_SVG_BOLT,
@@ -544,6 +549,7 @@ function syncSessionAliasState({
 const $ = id => document.getElementById(id);
 const hostOsBadge = $('hostOsBadge');
 const hostNameEl = $('hostName');
+const hostBetaBadge = $('hostBetaBadge');
 const hostSubEl = $('hostSub');
 const connDot = $('connDot');
 const globalSearchInput = $('globalSearchInput');
@@ -1873,6 +1879,9 @@ function resolveHostConnState() {
 function renderHostHeader() {
   hostOsBadge.textContent = store.host.os ? store.host.os.toUpperCase() : 'PC';
   hostNameEl.textContent = store.host.name || 'iFlyTerm';
+  if (hostBetaBadge) {
+    hostBetaBadge.classList.toggle('hidden', store.host.updateChannel !== 'beta');
+  }
   const activeCount = store.tabs.filter(t => t.has_agy).length;
   const verDisp = store.host.version
     ? ((/^v/i.test(store.host.version) ? store.host.version : 'v' + store.host.version) + ' · ')
@@ -4849,12 +4858,16 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
       if (store.host.name && store.host.name !== 'iFlyTerm' && store.host.name !== data.host_name) {
         clearChatSnapshotCache(store);
         store.active.snapshotCacheInvalidated = true;
+        store.host.updateChannel = 'stable';
+        store.host.updateChannelLocked = false;
+        store.host.updateChannelUpdatedBy = '';
       }
       store.host.name = data.host_name;
     }
     if (data.server_version) store.host.version = data.server_version;
     if (data.local_desktop !== undefined) store.host.localDesktop = !!data.local_desktop;
     if (data.astudio_available !== undefined) store.host.astudioAvailable = !!data.astudio_available;
+    applyHostUpdateChannelFields(store.host, data);
     store.host.connected = true;
     store.host.connState = 'ok';
     store.host.lastError = '';
@@ -10881,7 +10894,11 @@ function openSettingsModal() {
       + '<div class="chip-row" id="autoRetryCoolRow">'
       + [10, 15, 30, 60].map(v => '<button type="button" class="chip-btn" data-ar-cool="' + v + '">' + v + 's</button>').join('')
       + '</div></div>'
-      + '</div></div>',
+      + '</div></div>'
+      + '<div class="setting-row update-channel-row">'
+      + '<div class="update-channel-info"><div>电脑端更新通道</div><div class="setting-desc" id="updateChannelDesc">读取电脑端更新通道配置中…</div></div>'
+      + '<div class="update-channel-ctrl" id="updateChannelCtrl"><span class="update-channel-badge is-stable">加载中</span></div>'
+      + '</div>',
     footHtml: '<button type="button" class="btn-primary" id="btnCloseSettings">完成</button>',
     onMount() {
       $('setThemeRow').querySelectorAll('[data-theme-v]').forEach(btn => {
@@ -11002,6 +11019,130 @@ function openSettingsModal() {
         arBtn.disabled = true;
         arBtn.textContent = '不可用';
         arDesc.textContent = '当前电脑端版本不支持在线配置自动续跑';
+      });
+
+      const ucDesc = $('updateChannelDesc');
+      const ucCtrl = $('updateChannelCtrl');
+      const ucAbort = new AbortController();
+      const prevShareClose = modalRoot._shareClose;
+      modalRoot._shareClose = () => {
+        try { ucAbort.abort(); } catch {}
+        if (typeof prevShareClose === 'function') {
+          try { prevShareClose(); } catch {}
+        }
+      };
+      const isRemoteWeb = Boolean(remoteWebState && remoteWebState.active);
+      const ucState = {
+        channel: store.host.updateChannel || 'stable',
+        locked: Boolean(store.host.updateChannelLocked),
+        updatedBy: store.host.updateChannelUpdatedBy || '',
+        version: store.host.version || '',
+        loading: true,
+        saving: false,
+        unsupported: false,
+        forbidden: false
+      };
+      const renderUpdateChannelUi = () => {
+        if (!ucDesc || !ucCtrl || !ucCtrl.isConnected) return;
+        const view = renderUpdateChannelSettingControlHtml({
+          channel: ucState.channel,
+          locked: ucState.locked,
+          isRemoteWeb,
+          localDesktop: Boolean(store.host.localDesktop),
+          unsupported: ucState.unsupported,
+          forbidden: ucState.forbidden,
+          loading: ucState.loading,
+          saving: ucState.saving,
+          version: ucState.version || store.host.version || '',
+          updatedBy: ucState.updatedBy
+        });
+        ucDesc.textContent = view.descText;
+        ucCtrl.innerHTML = view.controlHtml;
+        ucCtrl.querySelectorAll('[data-uc-val]').forEach(btn => {
+          btn.onclick = async () => {
+            if (ucState.saving || ucState.locked || ucState.unsupported || ucState.forbidden || isRemoteWeb || !store.host.localDesktop) {
+              return;
+            }
+            const nextChan = btn.dataset.ucVal === 'beta' ? 'beta' : 'stable';
+            if (nextChan === ucState.channel) return;
+            ucState.saving = true;
+            renderUpdateChannelUi();
+            try {
+              const saved = await setServerUpdateChannel(nextChan, {
+                triggerCheck: true,
+                source: 'web_ui',
+                signal: ucAbort.signal
+              });
+              if (ucAbort.signal.aborted) return;
+              applyHostUpdateChannelFields(store.host, {
+                channel: nextChan,
+                updated_by: 'web_ui',
+                ...(saved && typeof saved === 'object' ? saved : {})
+              });
+              if (saved && saved.current_version) store.host.version = saved.current_version;
+              ucState.channel = store.host.updateChannel;
+              ucState.locked = store.host.updateChannelLocked;
+              ucState.updatedBy = store.host.updateChannelUpdatedBy;
+              ucState.version = store.host.version;
+              renderHostHeader();
+              if (ucCtrl.isConnected) {
+                showToast(ucState.channel === 'beta'
+                  ? '电脑端已切换为体验版（Beta）通道，正在后台检查更新'
+                  : '电脑端已切回正式版通道，当前版本不会降级');
+              }
+            } catch (err) {
+              if (ucAbort.signal.aborted || !ucCtrl.isConnected) return;
+              const mapped = mapUpdateChannelError(err);
+              if (mapped.locked) {
+                ucState.locked = true;
+                store.host.updateChannelLocked = true;
+                if (mapped.channel) {
+                  ucState.channel = mapped.channel;
+                  store.host.updateChannel = mapped.channel;
+                  renderHostHeader();
+                }
+              } else if (mapped.unsupported) {
+                ucState.unsupported = true;
+              } else if (mapped.kind === 'forbidden') {
+                ucState.forbidden = true;
+              }
+              showToast(mapped.message);
+            } finally {
+              ucState.saving = false;
+              renderUpdateChannelUi();
+            }
+          };
+        });
+      };
+      fetchServerUpdateChannel({ signal: ucAbort.signal }).then(info => {
+        if (ucAbort.signal.aborted || !ucCtrl || !ucCtrl.isConnected) return;
+        applyHostUpdateChannelFields(store.host, info);
+        if (info && info.current_version) store.host.version = info.current_version;
+        ucState.channel = store.host.updateChannel;
+        ucState.locked = store.host.updateChannelLocked;
+        ucState.updatedBy = store.host.updateChannelUpdatedBy;
+        ucState.version = store.host.version;
+        ucState.loading = false;
+        renderHostHeader();
+        renderUpdateChannelUi();
+      }).catch(err => {
+        if (ucAbort.signal.aborted || !ucCtrl || !ucCtrl.isConnected) return;
+        ucState.loading = false;
+        const mapped = mapUpdateChannelError(err);
+        if (mapped.unsupported) {
+          ucState.unsupported = true;
+        } else if (mapped.locked) {
+          ucState.locked = true;
+          store.host.updateChannelLocked = true;
+          if (mapped.channel) {
+            ucState.channel = mapped.channel;
+            store.host.updateChannel = mapped.channel;
+            renderHostHeader();
+          }
+        } else if (mapped.kind === 'forbidden') {
+          ucState.forbidden = true;
+        }
+        renderUpdateChannelUi();
       });
 
       $('btnCloseSettings').onclick = closeModal;
