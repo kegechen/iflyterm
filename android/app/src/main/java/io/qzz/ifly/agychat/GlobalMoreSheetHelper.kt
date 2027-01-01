@@ -1617,6 +1617,7 @@ object GlobalMoreSheetHelper {
 
         val leftCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
+            setPaddingRelative(0, 0, (14 * dp).toInt(), 0)
         }
         leftCol.addView(TextView(context).apply {
             text = item.title

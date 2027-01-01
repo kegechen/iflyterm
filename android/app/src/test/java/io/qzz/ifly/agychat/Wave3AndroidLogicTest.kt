@@ -110,6 +110,20 @@ class Wave3AndroidLogicTest {
         assertTrue(summary.contains("2 项正常"))
         assertTrue(summary.contains("3 项异常"))
         assertTrue(summary.contains("2 项可一键修复"))
+
+        // Compact fix button labels & gateway-IP-redacted Doctor summary formatting (A3)
+        assertEquals("重启守护服务", Wave3AndroidLogic.compactDoctorFixLabel("restart_daemon_via_task", "通过系统服务重启守护"))
+        assertEquals("重启守护服务", Wave3AndroidLogic.compactDoctorFixLabel("custom", "通过系统服务重启守护"))
+        assertEquals("一键修复", Wave3AndroidLogic.compactDoctorFixLabel("reinstall_hooks", ""))
+        assertEquals("重装 Hook", Wave3AndroidLogic.compactDoctorFixLabel("reinstall_hooks", "重装 Hook"))
+
+        val cleanedSummary = Wave3AndroidLogic.formatDoctorSummary(
+            "语音前厅已就绪 · 模型 198-51-100-10-8300/deepseek-v4.1-flash",
+            "ok"
+        )
+        assertEquals("语音前厅已就绪 · 模型\u00A0deepseek-v4.1-flash", cleanedSummary)
+        assertEquals("检测通过", Wave3AndroidLogic.formatDoctorSummary("  ", "ok"))
+        assertEquals("需要关注", Wave3AndroidLogic.formatDoctorSummary("", "warn"))
     }
 
     @Test

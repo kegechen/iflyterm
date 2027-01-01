@@ -873,7 +873,7 @@ object FedSheetHelper {
                 background = FedUiHelper.buildColorBox(activity, R.color.bg_card, R.color.border_subtle, 12f)
                 setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
             }
-            val approvalsBtn = makeActionButton(activity, "查看跨机待审批票据（M3.5）", outlined = true).apply {
+            val approvalsBtn = makeActionButton(activity, "查看跨机待审批票据", outlined = true).apply {
                 setOnClickListener {
                     showFedApprovalsSheet(activity, scope)
                 }

@@ -6020,7 +6020,7 @@ class MainActivity : AppCompatActivity() {
         tsGroup.addView(etAuthKey)
 
         val directGroup = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val etDirectUrl = ThemeHelper.createStyledEditText(this, "例如 https://term.example.com 或 http://100.x.y.z:7681", editingHost?.directUrl.orEmpty())
+        val etDirectUrl = ThemeHelper.createStyledEditText(this, "例如 http://ip:7681 或 https://host", editingHost?.directUrl.orEmpty())
         directGroup.addView(ThemeHelper.createFieldLabel(this, "直连服务地址"))
         directGroup.addView(etDirectUrl)
 
@@ -6192,9 +6192,12 @@ class MainActivity : AppCompatActivity() {
         box.addView(ThemeHelper.createFieldLabel(this, "该主机默认启动 / 恢复命令"))
         box.addView(etDefaultCmd)
 
+        box.setPadding(box.paddingLeft, box.paddingTop, box.paddingRight, (12 * dp).toInt())
         val maxScrollH = (resources.displayMetrics.heightPixels * 0.60f).toInt()
         val scroll = MaxHeightScrollView(this, maxScrollH).apply {
-            isVerticalScrollBarEnabled = false
+            isVerticalScrollBarEnabled = true
+            isVerticalFadingEdgeEnabled = true
+            setFadingEdgeLength((16 * dp).toInt())
             addView(box)
         }
         root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
@@ -6202,11 +6205,19 @@ class MainActivity : AppCompatActivity() {
             tvFormError,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
+        root.addView(
+            View(this).apply {
+                setBackgroundColor(ContextCompat.getColor(this@MainActivity, R.color.border_subtle))
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (1 * dp).toInt().coerceAtLeast(1)).apply {
+                topMargin = (6 * dp).toInt()
+            }
+        )
 
         val bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, (12 * dp).toInt(), 0, 0)
+            setPadding(0, (10 * dp).toInt(), 0, 0)
         }
         val btnCancel = com.google.android.material.button.MaterialButton(
             this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle

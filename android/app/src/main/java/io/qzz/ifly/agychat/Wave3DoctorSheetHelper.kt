@@ -205,11 +205,28 @@ object Wave3DoctorSheetHelper {
             insetTop = 0
             insetBottom = 0
             setPadding((10 * dp).toInt(), 0, (10 * dp).toInt(), 0)
-            backgroundTintList = ColorStateList.valueOf(Color.parseColor("#2563EB"))
-            setTextColor(Color.WHITE)
-            isEnabled = false
-            alpha = 0.5f
         }
+        fun styleFixAllSafeButton(enabled: Boolean) {
+            btnFixAllSafe.isEnabled = enabled
+            btnFixAllSafe.alpha = 1f
+            if (enabled) {
+                btnFixAllSafe.backgroundTintList = ColorStateList.valueOf(Color.parseColor("#2563EB"))
+                btnFixAllSafe.setTextColor(Color.WHITE)
+                btnFixAllSafe.strokeWidth = 0
+            } else {
+                btnFixAllSafe.backgroundTintList = ColorStateList.valueOf(
+                    Color.parseColor(if (night) "#1E293B" else "#E2E8F0")
+                )
+                btnFixAllSafe.setTextColor(
+                    Color.parseColor(if (night) "#94A3B8" else "#475569")
+                )
+                btnFixAllSafe.strokeColor = ColorStateList.valueOf(
+                    ContextCompat.getColor(activity, R.color.border_subtle)
+                )
+                btnFixAllSafe.strokeWidth = (1 * dp).toInt().coerceAtLeast(1)
+            }
+        }
+        styleFixAllSafeButton(false)
         footerRow.addView(btnCopyBundle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (10 * dp).toInt() })
         footerRow.addView(btnFixAllSafe, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.1f))
         root.addView(footerRow)
@@ -243,8 +260,7 @@ object Wave3DoctorSheetHelper {
             )
             btnRefresh.isEnabled = false
             btnRefresh.alpha = 0.5f
-            btnFixAllSafe.isEnabled = false
-            btnFixAllSafe.alpha = 0.5f
+            styleFixAllSafeButton(false)
             setRowFixButtonsEnabled(false)
         }
 
@@ -309,8 +325,7 @@ object Wave3DoctorSheetHelper {
                 hasAnyIssue -> "无安全自动修复项"
                 else -> "安全项均健康"
             }
-            btnFixAllSafe.isEnabled = safeFixCount > 0
-            btnFixAllSafe.alpha = if (safeFixCount > 0) 1f else 0.5f
+            styleFixAllSafeButton(safeFixCount > 0)
 
             rowFixButtons.clear()
             checksContainer.removeAllViews()
@@ -347,6 +362,7 @@ object Wave3DoctorSheetHelper {
                     setImageDrawable(FedUiHelper.buildTintedIcon(activity, stIconRes, stFg, 20f))
                     importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                 }
+                val formattedSummary = Wave3AndroidLogic.formatDoctorSummary(item.summary, item.status)
                 val textCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
                 textCol.addView(TextView(activity).apply {
                     text = item.title.ifBlank { item.id }
@@ -355,11 +371,15 @@ object Wave3DoctorSheetHelper {
                     setTextColor(primaryFg)
                 })
                 textCol.addView(TextView(activity).apply {
-                    text = item.summary.ifBlank { if (item.status == "ok") "检测通过" else "需要关注" }
+                    text = formattedSummary
                     textSize = 12f
                     setTextColor(secFg)
                     maxLines = 2
                     ellipsize = TextUtils.TruncateAt.END
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                        breakStrategy = android.text.Layout.BREAK_STRATEGY_SIMPLE
+                        hyphenationFrequency = android.text.Layout.HYPHENATION_FREQUENCY_NONE
+                    }
                     setLineSpacing(0f, 1.24f)
                     setPadding(0, (2 * dp).toInt(), 0, 0)
                 })
@@ -385,7 +405,7 @@ object Wave3DoctorSheetHelper {
                         setPadding((2 * dp).toInt(), (4 * dp).toInt(), (6 * dp).toInt(), (4 * dp).toInt())
                         isClickable = true
                         isFocusable = true
-                        contentDescription = "${item.title}，${item.summary}，点击展开或收起技术详情"
+                        contentDescription = "${item.title}，$formattedSummary，点击展开或收起技术详情"
                         setOnClickListener {
                             if (expandedIds.contains(item.id)) {
                                 expandedIds.remove(item.id)
@@ -413,14 +433,14 @@ object Wave3DoctorSheetHelper {
                     val isConfirm = item.fixRisk != "safe"
                     val btnFill = if (isConfirm) Color.parseColor("#B45309") else Color.parseColor("#2563EB")
                     val btnFix = TextView(activity).apply {
-                        text = item.fixLabel.ifBlank { "一键修复" }
+                        text = Wave3AndroidLogic.compactDoctorFixLabel(item.fixActionId, item.fixLabel)
                         textSize = 12f
                         setTypeface(null, Typeface.BOLD)
                         setTextColor(Color.WHITE)
                         gravity = Gravity.CENTER
                         maxLines = 1
                         ellipsize = TextUtils.TruncateAt.END
-                        maxWidth = (128 * dp).toInt()
+                        maxWidth = (144 * dp).toInt()
                         minHeight = (44 * dp).toInt()
                         val insetV = (5 * dp).toInt()
                         background = InsetDrawable(rippleBg(btnFill, Color.TRANSPARENT, 8f), 0, insetV, 0, insetV)

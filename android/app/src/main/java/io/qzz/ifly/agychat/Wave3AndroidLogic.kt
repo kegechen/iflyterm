@@ -151,6 +151,46 @@ object Wave3AndroidLogic {
     fun countSafeFixable(report: DoctorReport): Int =
         report.checks.count { it.status != "ok" && it.fixable && it.fixRisk == "safe" && it.fixActionId.isNotBlank() }
 
+    private val DOCTOR_GATEWAY_IP_PREFIX_RE = Regex(
+        """(?<!\S)(?:\d{1,3}(?:[.-]\d{1,3}){3}(?:[-:]\d{2,5})?)/"""
+    )
+    private val DOCTOR_MULTI_DOTS_RE = Regex("""\.{4,}""")
+
+    /**
+     * Shortens verbose server fix action labels so Doctor row buttons fit cleanly on 360dp phones
+     * without mid-word ellipsis truncation (e.g. `通过系统服务重启守护` -> `重启守护服务`).
+     */
+    fun compactDoctorFixLabel(fixActionId: String, rawLabel: String): String {
+        val raw = rawLabel.trim()
+        val idLow = fixActionId.trim().lowercase(Locale.ROOT)
+        if (idLow.contains("restart") && idLow.contains("daemon")) {
+            return "重启守护服务"
+        }
+        if (raw.isEmpty()) return "一键修复"
+        if (raw.contains("通过系统服务重启守护")) return "重启守护服务"
+        if (raw.startsWith("通过系统服务") && raw.length > 6) {
+            return raw.removePrefix("通过系统服务").trim().ifEmpty { "重启守护服务" }
+        }
+        return raw
+    }
+
+    /**
+     * Formats Doctor check summary for mobile cards:
+     * - Strips raw IP/port gateway provider prefixes before `/` (e.g. `10-0-0-1-8300/model` -> `model`)
+     *   so long unbroken slugs do not split CJK words (`模 / 型`) or expose gateway IP segments.
+     * - Uses non-breaking space after `模型` to keep the word intact across line wraps.
+     */
+    fun formatDoctorSummary(rawSummary: String, status: String): String {
+        val trimmed = rawSummary.trim()
+        if (trimmed.isEmpty()) {
+            return if (status == "ok") "检测通过" else "需要关注"
+        }
+        var out = DOCTOR_GATEWAY_IP_PREFIX_RE.replace(trimmed, "")
+        out = out.replace("模型 ", "模型\u00A0")
+        out = DOCTOR_MULTI_DOTS_RE.replace(out, "…")
+        return out.trim()
+    }
+
     fun summarizeDoctorReport(report: DoctorReport): String {
         val total = report.checks.size
         val okCount = report.checks.count { it.status == "ok" }

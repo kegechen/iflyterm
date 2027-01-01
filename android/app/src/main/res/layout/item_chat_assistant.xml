@@ -119,6 +119,8 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
+            android:fadingEdgeLength="20dp"
+            android:requiresFadingEdge="horizontal"
             android:scrollbars="none"
             android:visibility="gone">
 
@@ -138,20 +140,12 @@
             android:orientation="vertical"
             android:visibility="gone" />
 
-        <HorizontalScrollView
-            android:id="@+id/scrollFileChips"
+        <io.qzz.ifly.agychat.FlowChipLayout
+            android:id="@+id/llFileChips"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
-            android:scrollbars="none"
-            android:visibility="gone">
-
-            <LinearLayout
-                android:id="@+id/llFileChips"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:orientation="horizontal" />
-        </HorizontalScrollView>
+            android:visibility="gone" />
 
         <!-- ChatGPT / DeepSeek subtle footer action bar -->
         <LinearLayout

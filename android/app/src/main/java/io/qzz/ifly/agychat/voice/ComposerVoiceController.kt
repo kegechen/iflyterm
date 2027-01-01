@@ -1053,16 +1053,21 @@ class ComposerVoiceController(
             setColor(cardBg)
             setStroke((1 * dp).toInt().coerceAtLeast(1), cardBorder)
         }
+        val stripeW = (3 * dp).toInt().coerceAtLeast(3)
+        val stripeInsetStart = (3 * dp).toInt().coerceAtLeast(2)
+        val stripeInsetV = (9 * dp).toInt().coerceAtLeast(6)
         val accentStripe = GradientDrawable().apply {
-            cornerRadii = floatArrayOf(10f * dp, 10f * dp, 0f, 0f, 0f, 0f, 10f * dp, 10f * dp)
+            cornerRadius = 2f * dp
             setColor(Color.parseColor(if (night) "#818CF8" else "#4F46E5"))
         }
-        val stripeW = (3 * dp).toInt().coerceAtLeast(3)
         barPolishPreview.background = LayerDrawable(arrayOf(baseCard, accentStripe)).apply {
             setLayerWidth(1, stripeW)
             setLayerGravity(1, Gravity.START or Gravity.FILL_VERTICAL)
+            setLayerInsetRelative(1, stripeInsetStart, stripeInsetV, 0, stripeInsetV)
         }
-        barPolishPreview.setPadding((12 * dp).toInt(), (6 * dp).toInt(), (8 * dp).toInt(), (6 * dp).toInt())
+        barPolishPreview.outlineProvider = android.view.ViewOutlineProvider.BACKGROUND
+        barPolishPreview.clipToOutline = true
+        barPolishPreview.setPaddingRelative((13 * dp).toInt(), (6 * dp).toInt(), (8 * dp).toInt(), (6 * dp).toInt())
 
         val topRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL

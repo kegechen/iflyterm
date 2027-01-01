@@ -11972,13 +11972,19 @@ class ChatMessageAdapter(
             if (contentChanged) {
                 b.llFileChips.removeAllViews()
                 if (chipRefs.isEmpty()) {
-                    b.scrollFileChips.visibility = View.GONE
+                    b.llFileChips.visibility = View.GONE
                 } else {
-                    b.scrollFileChips.visibility = View.VISIBLE
+                    b.llFileChips.visibility = View.VISIBLE
+                    b.llFileChips.horizontalSpacingPx = (6 * dp).toInt()
+                    b.llFileChips.verticalSpacingPx = (6 * dp).toInt()
                     for (ref in chipRefs) {
                         val chip = TextView(ctx).apply {
                             text = ref.label
                             textSize = 12f
+                            isSingleLine = true
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.MIDDLE
+                            gravity = Gravity.CENTER_VERTICAL
                             setTextColor(ContextCompat.getColor(ctx, R.color.accent_blue_text))
                             setBackgroundResource(R.drawable.bg_pill_ripple)
                             setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_download, 0, 0, 0)
@@ -11988,12 +11994,10 @@ class ChatMessageAdapter(
                             isFocusable = true
                             setOnClickListener { onRefClick(ref) }
                         }
-                        val lp = LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.WRAP_CONTENT,
-                            LinearLayout.LayoutParams.WRAP_CONTENT
-                        ).apply {
-                            marginEnd = (8 * dp).toInt()
-                        }
+                        val lp = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        )
                         b.llFileChips.addView(chip, lp)
                     }
                 }
