@@ -696,10 +696,11 @@ class AgyApiClient(
         limit: Int = 25,
         beforeSeq: Int = 0,
         includeSeq: Int = 0,
+        aroundSeq: Int = 0,
         hostTag: HostTag
     ): ChatSnapshot {
         val base = requireBaseUrl()
-        val qs = buildQuery(conversationId, wtPid, limit, beforeSeq, includeSeq)
+        val qs = buildQuery(conversationId, wtPid, limit, beforeSeq, includeSeq, aroundSeq)
         val req = newReq("$base/api/agy/chat?$qs", hostTag).get().build()
         client.newCall(req).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
@@ -709,11 +710,136 @@ class AgyApiClient(
             val snap = AgyJsonParser.parseChatSnapshot(body)
             val resolvedCid = snap.conversationId.ifBlank { conversationId }.trim()
             if (resolvedCid.isNotEmpty() && isHostTagCurrent(hostTag)) {
-                if (snap.hasResumeMetaFields || (beforeSeq == 0 && snap.type == "snapshot")) {
+                if (snap.hasResumeMetaFields || (beforeSeq == 0 && aroundSeq == 0 && snap.type == "snapshot")) {
                     putCachedResumeMeta(hostTag.hostId, resolvedCid, snap.resumeMeta())
                 }
             }
             return snap
+        }
+    }
+
+    private val sessionFilesClient: OkHttpClient by lazy {
+        client.newBuilder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
+            .callTimeout(18, TimeUnit.SECONDS)
+            .build()
+    }
+
+    /**
+     * Fetches paginated, category-filtered, full-history-searchable session files
+     * (`GET /api/agy/session-files`). Cancels underlying OkHttp Call immediately on coroutine
+     * cancellation and distinguishes legacy 404/501 PC servers from transient network errors.
+     */
+    suspend fun fetchSessionFiles(
+        conversationId: String,
+        wtPid: Long,
+        category: String = "all",
+        q: String = "",
+        offset: Int = 0,
+        limit: Int = 30,
+        hostTag: HostTag
+    ): SessionFilesFetchResult {
+        val base = try {
+            requireBaseUrl()
+        } catch (t: Throwable) {
+            return SessionFilesFetchResult.Error(t.message ?: "未连接主机")
+        }
+        val parts = mutableListOf<String>()
+        if (conversationId.isNotBlank()) {
+            parts.add("conversation_id=${URLEncoder.encode(conversationId.trim(), "UTF-8")}")
+        }
+        if (wtPid > 0L) {
+            parts.add("pid=$wtPid")
+        }
+        val normCat = category.trim().lowercase().takeIf { it in setOf("all", "image", "doc", "code", "other") } ?: "all"
+        parts.add("category=$normCat")
+        val cleanQ = q.trim().take(100)
+        if (cleanQ.isNotEmpty()) {
+            parts.add("q=${URLEncoder.encode(cleanQ, "UTF-8")}")
+        }
+        parts.add("offset=${offset.coerceAtLeast(0)}")
+        parts.add("limit=${limit.coerceIn(1, 100)}")
+
+        val req = newReq("$base/api/agy/session-files?${parts.joinToString("&")}", hostTag).get().build()
+        val call = sessionFilesClient.newCall(req)
+        return suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation {
+                runCatching { call.cancel() }
+            }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (!cont.isActive) return
+                    if (e is HostSwitchingException) {
+                        cont.resumeWithException(e)
+                        return
+                    }
+                    val res = if (e is java.io.InterruptedIOException) {
+                        SessionFilesFetchResult.Error("加载超时，请重试", isTimeout = true)
+                    } else {
+                        SessionFilesFetchResult.Error(e.message?.take(100) ?: "网络连接失败")
+                    }
+                    cont.resume(res)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val result = try {
+                        response.use { resp ->
+                            val body = resp.body?.string().orEmpty()
+                            val contentType = resp.header("Content-Type")
+                            if (isLegacySessionFilesNotFound(resp.code, contentType, body)) {
+                                SessionFilesFetchResult.UnsupportedLegacy
+                            } else if (!resp.isSuccessful) {
+                                val errMsg = runCatching {
+                                    JSONObject(body).optString("error", "").trim()
+                                }.getOrNull().orEmpty().ifBlank { "HTTP ${resp.code}" }
+                                SessionFilesFetchResult.Error(errMsg)
+                            } else {
+                                val parsed = AgyJsonParser.parseSessionFilesResponse(body)
+                                if (!parsed.ok) {
+                                    SessionFilesFetchResult.Error("服务端返回异常")
+                                } else {
+                                    SessionFilesFetchResult.Success(parsed)
+                                }
+                            }
+                        }
+                    } catch (hse: HostSwitchingException) {
+                        if (cont.isActive) {
+                            cont.resumeWithException(hse)
+                        }
+                        return
+                    } catch (t: Throwable) {
+                        SessionFilesFetchResult.Error(t.message?.take(100) ?: "解析文件列表失败")
+                    }
+                    if (cont.isActive) {
+                        cont.resume(result)
+                    }
+                }
+            })
+        }
+    }
+
+    internal companion object {
+        /**
+         * Distinguishes legacy PC servers (missing `/api/agy/session-files` route: HTTP 501 or Go's
+         * plain-text `404 page not found` / non-JSON 404) from new servers returning a structured
+         * JSON 404 business error (e.g. transcript missing on disk).
+         */
+        internal fun isLegacySessionFilesNotFound(
+            httpCode: Int,
+            contentType: String?,
+            body: String
+        ): Boolean {
+            if (httpCode == 501) return true
+            if (httpCode != 404) return false
+            val trimmed = body.trim()
+            if (trimmed.isEmpty()) return true
+            if (trimmed.contains("404 page not found", ignoreCase = true)) return true
+            val ct = contentType.orEmpty().lowercase()
+            if (ct.isNotEmpty() && !ct.contains("json")) return true
+            val keys = AgyJsonParser.parseJsonObjectKeysOrNull(trimmed) ?: return true
+            return !("error" in keys || "ok" in keys)
         }
     }
 
@@ -2093,7 +2219,8 @@ class AgyApiClient(
         wtPid: Long,
         limit: Int = 0,
         beforeSeq: Int = 0,
-        includeSeq: Int = 0
+        includeSeq: Int = 0,
+        aroundSeq: Int = 0
     ): String {
         val parts = mutableListOf<String>()
         if (conversationId.isNotBlank()) {
@@ -2107,8 +2234,9 @@ class AgyApiClient(
         }
         if (beforeSeq > 0) {
             parts.add("before_seq=$beforeSeq")
-        }
-        if (includeSeq > 0 && beforeSeq <= 0) {
+        } else if (aroundSeq > 0) {
+            parts.add("around_seq=$aroundSeq")
+        } else if (includeSeq > 0) {
             parts.add("include_seq=$includeSeq")
         }
         return parts.joinToString("&")

@@ -755,6 +755,65 @@ data class AgyPlanStep(
     val status: String // done | in_progress | pending | skipped | failed
 )
 
+data class SessionFileCounts(
+    val all: Int = 0,
+    val image: Int = 0,
+    val doc: Int = 0,
+    val code: Int = 0,
+    val other: Int = 0
+) {
+    fun countFor(category: String): Int = when (category) {
+        "image" -> image
+        "doc" -> doc
+        "code" -> code
+        "other" -> other
+        else -> all
+    }
+}
+
+data class SessionFileItem(
+    val id: String = "",
+    val path: String = "",
+    val displayPath: String = "",
+    val name: String = "",
+    val ext: String = "",
+    val category: String = "other", // image | doc | code | other
+    val mimeType: String = "",
+    val sizeBytes: Long = 0L,
+    val mtimeMs: Long = 0L,
+    val exists: Boolean = true,
+    val downloadable: Boolean = true,
+    val previewable: Boolean = false,
+    val sourceKind: String = "", // user_upload | tool_write | tool_read | tool_generated | message_ref | astudio_attachment
+    val toolName: String = "",
+    val latestSeq: Int = 0,
+    val latestMsgId: String = "",
+    val latestRole: String = "",
+    val latestAt: String = "",
+    val occurrenceCount: Int = 1,
+    val recentSeqs: List<Int> = emptyList()
+)
+
+data class SessionFilesResponse(
+    val ok: Boolean = true,
+    val conversationId: String = "",
+    val boundPid: Long = 0L,
+    val category: String = "all",
+    val query: String = "",
+    val counts: SessionFileCounts = SessionFileCounts(),
+    val total: Int = 0,
+    val offset: Int = 0,
+    val limit: Int = 30,
+    val hasMore: Boolean = false,
+    val items: List<SessionFileItem> = emptyList()
+)
+
+sealed class SessionFilesFetchResult {
+    data class Success(val response: SessionFilesResponse) : SessionFilesFetchResult()
+    object UnsupportedLegacy : SessionFilesFetchResult()
+    data class Error(val message: String, val isTimeout: Boolean = false) : SessionFilesFetchResult()
+}
+
 data class ChatSnapshot(
     val type: String, // snapshot | tail | page
     val conversationId: String,
@@ -768,6 +827,10 @@ data class ChatSnapshot(
     val lastSeq: Int,
     val totalCount: Int,
     val hasMore: Boolean,
+    val windowMode: String = "", // "" | "tail" | "around_seq"
+    val anchorSeq: Int = 0,
+    val hasMoreOlder: Boolean = false,
+    val hasMoreNewer: Boolean = false,
     val items: List<AgyChatItem>,
     val pendingQuestion: AgyPendingQuestion? = null,
     val pendingAuthPrompt: PendingAuthPrompt? = null,
@@ -1464,6 +1527,15 @@ object AgyJsonParser {
             pendingAuthPrompt != null
         }
 
+        val parsedHasMore = root.optBoolean("has_more", false)
+        val windowMeta = normalizeChatWindowMeta(
+            windowMode = root.optString("window_mode", ""),
+            anchorSeq = root.optInt("anchor_seq", 0),
+            hasMore = parsedHasMore,
+            hasMoreOlderField = if (root.has("has_more_older")) root.optBoolean("has_more_older", parsedHasMore) else null,
+            hasMoreNewer = root.optBoolean("has_more_newer", false)
+        )
+
         return ChatSnapshot(
             type = root.optString("type", "snapshot"),
             conversationId = root.optString("conversation_id", ""),
@@ -1476,7 +1548,11 @@ object AgyJsonParser {
             stateSeq = parsedStateSeq,
             lastSeq = parsedLastSeq,
             totalCount = root.optInt("total_count", items.size),
-            hasMore = root.optBoolean("has_more", false),
+            hasMore = parsedHasMore,
+            windowMode = windowMeta.windowMode,
+            anchorSeq = windowMeta.anchorSeq,
+            hasMoreOlder = windowMeta.hasMoreOlder,
+            hasMoreNewer = windowMeta.hasMoreNewer,
             items = items,
             pendingQuestion = pendingQuestion,
             pendingAuthPrompt = pendingAuthPrompt,
@@ -1515,6 +1591,328 @@ object AgyJsonParser {
             resumeCmdSource = parsedResumeMeta.resumeCmdSource,
             resumeLocked = parsedResumeMeta.resumeLocked
         )
+    }
+
+    internal data class ChatWindowMeta(
+        val windowMode: String = "",
+        val anchorSeq: Int = 0,
+        val hasMoreOlder: Boolean = false,
+        val hasMoreNewer: Boolean = false
+    )
+
+    internal fun normalizeChatWindowMeta(
+        windowMode: String?,
+        anchorSeq: Int,
+        hasMore: Boolean,
+        hasMoreOlderField: Boolean?,
+        hasMoreNewer: Boolean
+    ): ChatWindowMeta {
+        return ChatWindowMeta(
+            windowMode = windowMode.orEmpty().trim(),
+            anchorSeq = anchorSeq.coerceAtLeast(0),
+            hasMoreOlder = hasMoreOlderField ?: hasMore,
+            hasMoreNewer = hasMoreNewer
+        )
+    }
+
+    /**
+     * Pure-JVM helper for parsing `around_seq` window metadata directly from a `/api/agy/chat` JSON
+     * payload (shares `normalizeChatWindowMeta` with `parseChatSnapshot`).
+     */
+    internal fun parseChatWindowMetaFromJson(raw: String): ChatWindowMeta {
+        val root = PureJsonReader(raw).parseRootObject()
+        val hasMore = root.boolField("has_more", false)
+        val hasMoreOlderField = if (root.containsKey("has_more_older") && root["has_more_older"] != null) {
+            root.boolField("has_more_older", hasMore)
+        } else {
+            null
+        }
+        return normalizeChatWindowMeta(
+            windowMode = root.strField("window_mode", ""),
+            anchorSeq = root.intField("anchor_seq", 0),
+            hasMore = hasMore,
+            hasMoreOlderField = hasMoreOlderField,
+            hasMoreNewer = root.boolField("has_more_newer", false)
+        )
+    }
+
+    /**
+     * Pure-JVM JSON object key probe used by `AgyApiClient.isLegacySessionFilesNotFound` so HTTP 404
+     * legacy-route vs structured-JSON error detection is directly testable on pure JVM.
+     */
+    internal fun parseJsonObjectKeysOrNull(raw: String): Set<String>? {
+        return runCatching { PureJsonReader(raw).parseRootObject().keys }.getOrNull()
+    }
+
+    /**
+     * Pure-JVM RFC 8259 parser for `GET /api/agy/session-files` responses (no Android `org.json`
+     * stub dependency so unit tests execute the exact production parser directly).
+     */
+    fun parseSessionFilesResponse(raw: String): SessionFilesResponse {
+        val root = PureJsonReader(raw).parseRootObject()
+        val countsObj = root.objField("counts")
+        val counts = if (countsObj != null) {
+            SessionFileCounts(
+                all = countsObj.intField("all", 0),
+                image = countsObj.intField("image", 0),
+                doc = countsObj.intField("doc", 0),
+                code = countsObj.intField("code", 0),
+                other = countsObj.intField("other", 0)
+            )
+        } else {
+            SessionFileCounts()
+        }
+        val itemsArr = root.listField("items")
+        val items = ArrayList<SessionFileItem>(itemsArr.size)
+        for (entry in itemsArr) {
+            @Suppress("UNCHECKED_CAST")
+            val o = entry as? Map<String, Any?> ?: continue
+            val seqsArr = o.listField("recent_seqs")
+            val seqs = if (seqsArr.isNotEmpty()) {
+                ArrayList<Int>(seqsArr.size).apply {
+                    for (el in seqsArr) {
+                        val s = (el as? Number)?.toInt() ?: continue
+                        if (s > 0) add(s)
+                    }
+                }
+            } else {
+                emptyList()
+            }
+            val rawPath = o.strField("path", "").trim()
+            val rawDisplay = o.strField("display_path", "").trim()
+            val rawName = o.strField("name", "").trim()
+                .ifEmpty { rawDisplay.substringAfterLast('/').substringAfterLast('\\') }
+                .ifEmpty { rawPath.substringAfterLast('/').substringAfterLast('\\') }
+            items.add(
+                SessionFileItem(
+                    id = o.strField("id", "").trim(),
+                    path = rawPath,
+                    displayPath = rawDisplay.ifEmpty { rawPath },
+                    name = rawName,
+                    ext = o.strField("ext", "").trim().lowercase(),
+                    category = o.strField("category", "other").trim().lowercase()
+                        .takeIf { it in setOf("image", "doc", "code", "other") } ?: "other",
+                    mimeType = o.strField("mime_type", "").trim(),
+                    sizeBytes = o.longField("size_bytes", 0L).coerceAtLeast(0L),
+                    mtimeMs = o.longField("mtime_ms", 0L).coerceAtLeast(0L),
+                    exists = o.boolField("exists", true),
+                    downloadable = o.boolField("downloadable", true),
+                    previewable = o.boolField("previewable", false),
+                    sourceKind = o.strField("source_kind", "").trim(),
+                    toolName = o.strField("tool_name", "").trim(),
+                    latestSeq = o.intField("latest_seq", 0).coerceAtLeast(0),
+                    latestMsgId = o.strField("latest_msg_id", "").trim(),
+                    latestRole = o.strField("latest_role", "").trim(),
+                    latestAt = o.strField("latest_at", "").trim(),
+                    occurrenceCount = o.intField("occurrence_count", 1).coerceAtLeast(1),
+                    recentSeqs = seqs
+                )
+            )
+        }
+        return SessionFilesResponse(
+            ok = root.boolField("ok", true),
+            conversationId = root.strField("conversation_id", "").trim(),
+            boundPid = root.longField("bound_pid", 0L),
+            category = root.strField("category", "all").trim().lowercase().ifEmpty { "all" },
+            query = root.strField("query", ""),
+            counts = counts,
+            total = root.intField("total", items.size).coerceAtLeast(0),
+            offset = root.intField("offset", 0).coerceAtLeast(0),
+            limit = root.intField("limit", 30).coerceAtLeast(1),
+            hasMore = root.boolField("has_more", false),
+            items = items
+        )
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun Map<String, Any?>.objField(key: String): Map<String, Any?>? = this[key] as? Map<String, Any?>
+
+    @Suppress("UNCHECKED_CAST")
+    private fun Map<String, Any?>.listField(key: String): List<Any?> = (this[key] as? List<Any?>).orEmpty()
+
+    private fun Map<String, Any?>.strField(key: String, default: String): String = when (val v = this[key]) {
+        null -> default
+        is String -> v
+        else -> v.toString()
+    }
+
+    private fun Map<String, Any?>.intField(key: String, default: Int): Int = when (val v = this[key]) {
+        is Number -> v.toInt()
+        is String -> v.trim().toIntOrNull() ?: default
+        else -> default
+    }
+
+    private fun Map<String, Any?>.longField(key: String, default: Long): Long = when (val v = this[key]) {
+        is Number -> v.toLong()
+        is String -> v.trim().toLongOrNull() ?: default
+        else -> default
+    }
+
+    private fun Map<String, Any?>.boolField(key: String, default: Boolean): Boolean = when (val v = this[key]) {
+        is Boolean -> v
+        is String -> when (v.trim().lowercase()) {
+            "true" -> true
+            "false" -> false
+            else -> default
+        }
+        else -> default
+    }
+
+    private class PureJsonReader(private val src: String) {
+        private var pos = 0
+
+        fun parseRootObject(): Map<String, Any?> {
+            skipWs()
+            if (pos >= src.length || src[pos] != '{') {
+                throw IllegalArgumentException("Expected JSON object")
+            }
+            val obj = parseObject()
+            skipWs()
+            if (pos != src.length) {
+                throw IllegalArgumentException("Unexpected trailing JSON content at $pos")
+            }
+            return obj
+        }
+
+        private fun skipWs() {
+            while (pos < src.length && src[pos].isWhitespace()) pos++
+        }
+
+        private fun parseValue(): Any? {
+            skipWs()
+            if (pos >= src.length) throw IllegalArgumentException("Unexpected EOF in JSON")
+            return when (src[pos]) {
+                '{' -> parseObject()
+                '[' -> parseArray()
+                '"' -> parseString()
+                't' -> expectLiteral("true", true)
+                'f' -> expectLiteral("false", false)
+                'n' -> expectLiteral("null", null)
+                '-', in '0'..'9' -> parseNumber()
+                else -> throw IllegalArgumentException("Unexpected char '${src[pos]}' at $pos")
+            }
+        }
+
+        private fun expectLiteral(lit: String, value: Any?): Any? {
+            if (!src.startsWith(lit, pos)) {
+                throw IllegalArgumentException("Expected '$lit' at $pos")
+            }
+            pos += lit.length
+            return value
+        }
+
+        private fun parseObject(): Map<String, Any?> {
+            pos++ // '{'
+            val map = LinkedHashMap<String, Any?>()
+            skipWs()
+            if (pos < src.length && src[pos] == '}') {
+                pos++
+                return map
+            }
+            while (true) {
+                skipWs()
+                if (pos >= src.length || src[pos] != '"') {
+                    throw IllegalArgumentException("Expected string key at $pos")
+                }
+                val key = parseString()
+                skipWs()
+                if (pos >= src.length || src[pos] != ':') {
+                    throw IllegalArgumentException("Expected ':' at $pos")
+                }
+                pos++
+                map[key] = parseValue()
+                skipWs()
+                if (pos >= src.length) throw IllegalArgumentException("Unterminated JSON object")
+                when (src[pos]) {
+                    ',' -> pos++
+                    '}' -> {
+                        pos++
+                        return map
+                    }
+                    else -> throw IllegalArgumentException("Expected ',' or '}' at $pos")
+                }
+            }
+        }
+
+        private fun parseArray(): List<Any?> {
+            pos++ // '['
+            val list = ArrayList<Any?>()
+            skipWs()
+            if (pos < src.length && src[pos] == ']') {
+                pos++
+                return list
+            }
+            while (true) {
+                list.add(parseValue())
+                skipWs()
+                if (pos >= src.length) throw IllegalArgumentException("Unterminated JSON array")
+                when (src[pos]) {
+                    ',' -> pos++
+                    ']' -> {
+                        pos++
+                        return list
+                    }
+                    else -> throw IllegalArgumentException("Expected ',' or ']' at $pos")
+                }
+            }
+        }
+
+        private fun parseString(): String {
+            pos++ // '"'
+            val sb = StringBuilder()
+            while (pos < src.length) {
+                val c = src[pos++]
+                when (c) {
+                    '"' -> return sb.toString()
+                    '\\' -> {
+                        if (pos >= src.length) throw IllegalArgumentException("Unterminated escape")
+                        when (val e = src[pos++]) {
+                            '"' -> sb.append('"')
+                            '\\' -> sb.append('\\')
+                            '/' -> sb.append('/')
+                            'b' -> sb.append('\b')
+                            'f' -> sb.append('\u000C')
+                            'n' -> sb.append('\n')
+                            'r' -> sb.append('\r')
+                            't' -> sb.append('\t')
+                            'u' -> {
+                                if (pos + 4 > src.length) throw IllegalArgumentException("Invalid \\u escape")
+                                val hex = src.substring(pos, pos + 4)
+                                sb.append(hex.toInt(16).toChar())
+                                pos += 4
+                            }
+                            else -> sb.append(e)
+                        }
+                    }
+                    else -> sb.append(c)
+                }
+            }
+            throw IllegalArgumentException("Unterminated JSON string")
+        }
+
+        private fun parseNumber(): Number {
+            val start = pos
+            if (src[pos] == '-') pos++
+            while (pos < src.length && src[pos] in '0'..'9') pos++
+            var isFloat = false
+            if (pos < src.length && src[pos] == '.') {
+                isFloat = true
+                pos++
+                while (pos < src.length && src[pos] in '0'..'9') pos++
+            }
+            if (pos < src.length && (src[pos] == 'e' || src[pos] == 'E')) {
+                isFloat = true
+                pos++
+                if (pos < src.length && (src[pos] == '+' || src[pos] == '-')) pos++
+                while (pos < src.length && src[pos] in '0'..'9') pos++
+            }
+            val token = src.substring(start, pos)
+            return if (isFloat) {
+                token.toDouble()
+            } else {
+                token.toLongOrNull() ?: token.toDouble()
+            }
+        }
     }
 
     fun normalizePlanStepStatus(raw: String?): String {

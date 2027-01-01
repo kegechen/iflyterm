@@ -1019,6 +1019,10 @@ object ChatSessionStore {
         var activeFedTurn: FedActiveTurnSummary? = null
         var activeFedTurnSynced: Boolean = false
         var hasMore: Boolean = false
+        var historyWindowMode: String = "" // "" | "tail" | "around_seq"
+        var historyAnchorSeq: Int = 0
+        var historyHasMoreNewer: Boolean = false
+        var baselineStaleAfterHistoryExit: Boolean = false
         var initialized: Boolean = false
         var pendingQuestion: AgyPendingQuestion? = null
         var pendingAuthPrompt: PendingAuthPrompt? = null
@@ -2101,7 +2105,11 @@ object ChatSessionStore {
         text: String,
         steer: Boolean
     ): OptimisticPrompt {
-        val baselineKnown = session.initialized &&
+        // Never calibrate optimistic baseline against a deep-history around_seq slice;
+        // defer calibration until the authoritative tail snapshot lands.
+        val canTrustItems = !isViewingDeepHistory(session) && !session.baselineStaleAfterHistoryExit
+        val baselineKnown = canTrustItems &&
+            session.initialized &&
             (session.conversationId.isNotBlank() || session.items.isNotEmpty())
         val baselineSeq = if (baselineKnown) (session.items.maxOfOrNull { it.seq } ?: -1) else -1
         return OptimisticPrompt(
@@ -2603,6 +2611,41 @@ object ChatSessionStore {
         return toAdd.size
     }
 
+    fun isViewingDeepHistory(session: WarmSession): Boolean {
+        return session.historyWindowMode.equals("around_seq", ignoreCase = true) && session.historyHasMoreNewer
+    }
+
+    fun enterAroundSeqWindow(session: WarmSession, snap: ChatSnapshot) {
+        session.items.clear()
+        session.items.addAll(snap.items)
+        session.hasMore = snap.hasMoreOlder
+        session.historyWindowMode = snap.windowMode.ifBlank { "around_seq" }
+        session.historyAnchorSeq = snap.anchorSeq
+        session.historyHasMoreNewer = snap.hasMoreNewer
+        session.baselineStaleAfterHistoryExit = false
+        session.initialized = true
+    }
+
+    fun exitAroundSeqWindow(session: WarmSession, tailSnap: ChatSnapshot? = null) {
+        val hadHistoryItems = isViewingDeepHistory(session)
+        session.historyWindowMode = ""
+        session.historyAnchorSeq = 0
+        session.historyHasMoreNewer = false
+        if (tailSnap != null) {
+            session.baselineStaleAfterHistoryExit = false
+            // Force full tail replacement rather than merging deep-history items with tail items.
+            session.items.clear()
+            applySnapshot(session, tailSnap, authoritativeTailReset = true)
+        } else if (hadHistoryItems) {
+            // Leaving deep history without an immediate tail snapshot (e.g. sending a prompt):
+            // mark baseline stale so OptimisticPromptReconciler calibrates on the incoming authoritative
+            // tail snapshot, and clear deep-history items so stale WS tail frames cannot corrupt items.
+            session.baselineStaleAfterHistoryExit = true
+            session.items.clear()
+            session.hasMore = false
+        }
+    }
+
     private fun resolveActiveSession(session: WarmSession): WarmSession {
         var cur = session
         var hops = 0
@@ -2733,7 +2776,12 @@ object ChatSessionStore {
         }
     }
 
-    fun applySnapshot(session: WarmSession, snap: ChatSnapshot, fromReconcile: Boolean = false) {
+    fun applySnapshot(
+        session: WarmSession,
+        snap: ChatSnapshot,
+        fromReconcile: Boolean = false,
+        authoritativeTailReset: Boolean = false
+    ) {
         // Terminal closed/exited (boundPid == 0) is NEVER a /clear reset!
         // If this session already has a real conversationId and the server sends an unbound empty frame,
         // transition cleanly to read-only history (boundPid = 0) instead of wiping the chat white.
@@ -2796,6 +2844,10 @@ object ChatSessionStore {
             session.activeTasksLoaded = false
             session.planSteps = emptyList()
             session.planStepsCollapsed = false
+            session.historyWindowMode = ""
+            session.historyAnchorSeq = 0
+            session.historyHasMoreNewer = false
+            session.baselineStaleAfterHistoryExit = false
             closeWsInternal(session)
             if (listener != null) {
                 session.pendingReplacement = null
@@ -3130,15 +3182,36 @@ object ChatSessionStore {
             session.planSteps = emptyList()
         }
 
+        if (snapCleared || promotedFromBlank) {
+            session.historyWindowMode = ""
+            session.historyAnchorSeq = 0
+            session.historyHasMoreNewer = false
+            session.baselineStaleAfterHistoryExit = false
+        }
+        val preserveDeepHistory = isViewingDeepHistory(session) && !snapCleared && !promotedFromBlank
+        // While awaiting authoritative HTTP tail after exiting deep history (e.g. send-from-history),
+        // refuse ordinary WS/reconcile tail frames from overwriting items or prematurely clearing the
+        // stale-baseline guard; only an authoritative tail reset (or snapCleared/promotedFromBlank) unlocks it.
+        val awaitingAuthoritativeTail = session.baselineStaleAfterHistoryExit &&
+            !authoritativeTailReset &&
+            !snapCleared &&
+            !promotedFromBlank
         val incremental: Boolean
-        val canMergeReconnectSnapshot = session.initialized &&
+        val canMergeReconnectSnapshot = !preserveDeepHistory &&
+            !awaitingAuthoritativeTail &&
+            !authoritativeTailReset &&
+            session.initialized &&
             snap.type == "snapshot" &&
             !fromReconcile &&
             !promotedFromBlank &&
             !snapCleared &&
             session.items.isNotEmpty() &&
             snap.items.isNotEmpty()
-        if (canMergeReconnectSnapshot) {
+        if (preserveDeepHistory || awaitingAuthoritativeTail) {
+            // Deep history window (around_seq) or pending authoritative tail exit:
+            // keep metadata synced but do NOT let live WS/reconcile overwrite items or clear stale guard.
+            incremental = true
+        } else if (canMergeReconnectSnapshot) {
             // Preserve older paginated items ONLY when snap overlaps existing items (no offline gap).
             val firstSnapSeq = snap.items.first().seq
             val lastLocalSeq = session.items.last().seq
@@ -3160,7 +3233,10 @@ object ChatSessionStore {
                 session.hasMore = snap.hasMore
                 incremental = false
             }
-        } else if (!session.initialized || (snap.type == "snapshot" && !fromReconcile) || promotedFromBlank || snapCleared) {
+        } else if (authoritativeTailReset || !session.initialized || (snap.type == "snapshot" && !fromReconcile) || promotedFromBlank || snapCleared) {
+            if (authoritativeTailReset || promotedFromBlank || snapCleared) {
+                session.baselineStaleAfterHistoryExit = false
+            }
             session.items.clear()
             session.items.addAll(snap.items)
             session.hasMore = snap.hasMore
@@ -3230,6 +3306,7 @@ object ChatSessionStore {
         }
 
         if (session.initialized &&
+            !session.baselineStaleAfterHistoryExit &&
             (session.conversationId.isNotBlank() || session.items.isNotEmpty()) &&
             session.optimisticPrompts.isNotEmpty()
         ) {

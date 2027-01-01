@@ -245,6 +245,8 @@ class ChatActivity : AppCompatActivity() {
     private var activeRoleSheet: BottomSheetDialog? = null
     private var activeAliasSheet: BottomSheetDialog? = null
     private var activeBtwSheet: BottomSheetDialog? = null
+    private var activeSessionFilesSheet: BottomSheetDialog? = null
+    private var returnToLatestJob: Job? = null
 
     private data class FedAlertCardState(
         val info: FedUiHelper.RecoveryInfo,
@@ -893,6 +895,9 @@ class ChatActivity : AppCompatActivity() {
         binding.btnSwitchSideSession.setOnClickListener { openMonitorSheet(MonitorSheetHelper.TAB_SESSIONS) }
         binding.btnReturnMainSession.setOnClickListener { returnToMainSession() }
         binding.btnMoreActions.setOnClickListener { showControlsMenu() }
+        styleSessionFilesAndHistoryBar()
+        binding.btnChatSessionFiles.setOnClickListener { openSessionFilesSheet() }
+        binding.btnHistoryBackToLatest.setOnClickListener { returnToLatestFromHistoryWindow(silent = false) }
         binding.btnQuestionCancel.setOnClickListener {
             sendControl("esc", "已发送跳过 (Esc)")
             binding.cardPendingQuestion.visibility = View.GONE
@@ -1632,6 +1637,7 @@ class ChatActivity : AppCompatActivity() {
             negativeText = negativeText,
             onPositive = {
                 if (isTuiConfirmBlocking()) return@showConfirmSheet
+                exitDeepHistoryForSendIfNeeded()
                 ChatSessionStore.retryOptimistic(warmSession, opt.id)
             },
             onNeutral = {
@@ -1765,15 +1771,57 @@ class ChatActivity : AppCompatActivity() {
                     if (isFinishing || isDestroyed) return@post
                     val vh = binding.rvMessages.findViewHolderForAdapterPosition(targetPos)
                     val v = vh?.itemView ?: return@post
-                    v.animate().cancel()
-                    v.alpha = 0.4f
-                    v.animate().alpha(1f).setDuration(420L).start()
+                    pulseLocatedMessageView(v)
                 }
             }
             return true
         }
         startJumpBackfillIfNeeded()
         return false
+    }
+
+    private fun pulseLocatedMessageView(v: View) {
+        val prevAnim = v.getTag(R.id.barHistoryWindow) as? ValueAnimator
+        prevAnim?.cancel()
+        val prevOrigFg = v.getTag(R.id.tvHistoryWindowHint) as? android.graphics.drawable.Drawable
+        val origFg = if (prevAnim != null) prevOrigFg else v.foreground
+        v.setTag(R.id.tvHistoryWindowHint, origFg)
+
+        val dp = resources.displayMetrics.density
+        val night = ThemeHelper.isNightMode(this)
+        val fillColor = Color.parseColor(if (night) "#383B82F6" else "#242563EB")
+        val strokeColor = Color.parseColor(if (night) "#B360A5FA" else "#992563EB")
+        val pulseDrawable = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 10f * dp
+            setColor(fillColor)
+            setStroke((1.5f * dp).toInt().coerceAtLeast(1), strokeColor)
+            alpha = 255
+        }
+        v.foreground = pulseDrawable
+
+        val animator = ValueAnimator.ofInt(255, 255, 0).apply {
+            duration = 1300L
+            addUpdateListener { anim ->
+                pulseDrawable.alpha = anim.animatedValue as Int
+                v.invalidate()
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                private fun restore() {
+                    if (v.foreground === pulseDrawable) {
+                        v.foreground = origFg
+                    }
+                    if (v.getTag(R.id.barHistoryWindow) === this@apply) {
+                        v.setTag(R.id.barHistoryWindow, null)
+                        v.setTag(R.id.tvHistoryWindowHint, null)
+                    }
+                }
+                override fun onAnimationEnd(animation: android.animation.Animator) = restore()
+                override fun onAnimationCancel(animation: android.animation.Animator) = restore()
+            })
+        }
+        v.setTag(R.id.barHistoryWindow, animator)
+        animator.start()
     }
 
     private fun startJumpBackfillIfNeeded() {
@@ -1808,6 +1856,15 @@ class ChatActivity : AppCompatActivity() {
                     // on cold entry; applySnapshot triggers syncFromWarmSession -> tryExecutePendingJump().
                     ChatSessionStore.applySnapshot(targetSession, snap)
                     if (pendingJumpSeq != targetSeq) return@launch
+                } else if (ChatSessionStore.isViewingDeepHistory(targetSession)) {
+                    // Already anchored in an around_seq deep-history slice: NEVER merge a tail suffix
+                    // into the deep-history island (which would create a mid-history gap!). Only exit
+                    // deep history when the tail suffix actually contains targetSeq.
+                    if (snap.items.any { it.seq == targetSeq }) {
+                        ChatSessionStore.exitAroundSeqWindow(targetSession, snap)
+                        updateHistoryWindowBanner()
+                        if (tryExecutePendingJump()) return@launch
+                    }
                 } else {
                     ChatSessionStore.mergeHistoricalItems(targetSession, snap.items, snap.hasMore)
                     hasMoreHistory = targetSession.hasMore
@@ -1828,7 +1885,54 @@ class ChatActivity : AppCompatActivity() {
                     if (tryExecutePendingJump()) return@launch
                 }
 
-                // Step 2: Target is >300 items back; fetch up to 6 older contiguous pages (100/page).
+                // Step 2: Target is >300 items back; prefer single-roundtrip around_seq center window (<50ms).
+                val aroundSnap = runCatching {
+                    withContext(Dispatchers.IO) {
+                        AgyChatApp.instance.api.fetchChat(
+                            conversationId = targetConv,
+                            wtPid = targetPid,
+                            limit = 40,
+                            aroundSeq = targetSeq,
+                            hostTag = reqTag
+                        )
+                    }
+                }.getOrNull()
+                if (isFinishing || isDestroyed || warmSession !== targetSession ||
+                    AgyChatApp.instance.currentHostEpoch() != boundEpoch || pendingJumpSeq != targetSeq
+                ) return@launch
+
+                if (aroundSnap != null && aroundSnap.items.isNotEmpty()) {
+                    val isDeepCenter = aroundSnap.windowMode.equals("around_seq", ignoreCase = true) &&
+                        aroundSnap.hasMoreNewer
+                    val isServerTail = aroundSnap.windowMode.equals("tail", ignoreCase = true) ||
+                        (aroundSnap.windowMode.equals("around_seq", ignoreCase = true) && !aroundSnap.hasMoreNewer)
+                    if (isDeepCenter) {
+                        ChatSessionStore.enterAroundSeqWindow(targetSession, aroundSnap)
+                        hasMoreHistory = targetSession.hasMore
+                        val isRunning = (boundPid > 0L || activeSessionKind != "main") &&
+                            runState == "running" && targetSession.pendingQuestion == null
+                        val showFooter = isRunning || targetSession.planSteps.isNotEmpty()
+                        adapter.replaceAll(
+                            targetSession.items,
+                            targetSession.optimisticPrompts,
+                            hasMoreHistory,
+                            showFooter,
+                            isRunning,
+                            targetSession.planSteps,
+                            targetSession.planStepsCollapsed
+                        )
+                        firstLoadDone = true
+                        updateHistoryWindowBanner()
+                        updateChatStateOverlay()
+                        if (tryExecutePendingJump()) return@launch
+                    } else if (isServerTail) {
+                        ChatSessionStore.exitAroundSeqWindow(targetSession, aroundSnap)
+                        updateHistoryWindowBanner()
+                        if (tryExecutePendingJump()) return@launch
+                    }
+                }
+
+                // Fallback for legacy servers without around_seq: fetch up to 6 older contiguous pages (100/page).
                 var pagesFetched = 0
                 while (pagesFetched < 6 && hasMoreHistory && pendingJumpSeq == targetSeq) {
                     val oldestSeq = adapter.oldestSeq() ?: break
@@ -1965,13 +2069,22 @@ class ChatActivity : AppCompatActivity() {
             title = "选择发送方式",
             options = listOf(
                 ThemeHelper.SheetAction("立即引导发送 (Alt+M)", "在 AI 当前轮次中立即插话引导") {
-                    if (!isTuiConfirmBlocking()) sendWithOptionalImages(text, steer = true, enqueue = false)
+                    if (!isTuiConfirmBlocking()) {
+                        exitDeepHistoryForSendIfNeeded()
+                        sendWithOptionalImages(text, steer = true, enqueue = false)
+                    }
                 },
                 ThemeHelper.SheetAction("加入待发送队列", "等本轮执行结束后自动发送") {
-                    if (!isTuiConfirmBlocking()) sendWithOptionalImages(text, steer = false, enqueue = true)
+                    if (!isTuiConfirmBlocking()) {
+                        exitDeepHistoryForSendIfNeeded()
+                        sendWithOptionalImages(text, steer = false, enqueue = true)
+                    }
                 },
                 ThemeHelper.SheetAction("直接发送 (Enter)", "立即向终端回车发送") {
-                    if (!isTuiConfirmBlocking()) sendWithOptionalImages(text, steer = false, enqueue = false)
+                    if (!isTuiConfirmBlocking()) {
+                        exitDeepHistoryForSendIfNeeded()
+                        sendWithOptionalImages(text, steer = false, enqueue = false)
+                    }
                 }
             )
         )
@@ -2069,6 +2182,7 @@ class ChatActivity : AppCompatActivity() {
             return
         }
         if (!isSlashActionAllowed() || isTuiConfirmBlocking()) return
+        exitDeepHistoryForSendIfNeeded()
         if (ChatStateDecoupler.shouldAutoEnqueue(mainRunState, runState)) {
             enqueueText(cmd, clearInput = false)
         } else {
@@ -3053,6 +3167,7 @@ class ChatActivity : AppCompatActivity() {
         queueIfBusy: Boolean
     ) {
         if (isSending) return
+        exitDeepHistoryForSendIfNeeded()
         val reqTag = HostTag(boundHostId, boundEpoch)
         val targetDisplay = "@${cmd.hostHandle}/${cmd.targetSession}"
         isSending = true
@@ -4776,6 +4891,10 @@ class ChatActivity : AppCompatActivity() {
         activeAliasSheet = null
         runCatching { activeBtwSheet?.dismiss() }
         activeBtwSheet = null
+        runCatching { activeSessionFilesSheet?.dismiss() }
+        activeSessionFilesSheet = null
+        returnToLatestJob?.cancel()
+        returnToLatestJob = null
         resetFedTransientState()
         inlineVoiceComposerEditMode = false
         binding.barReturnToInlineVoice.visibility = View.GONE
@@ -4859,6 +4978,8 @@ class ChatActivity : AppCompatActivity() {
         } else if (nextSession.initialized) {
             syncFromWarmSession(isIncremental = false, restoringFromCache = true)
         } else {
+            updateHistoryWindowBanner()
+            syncChatChipsBarVisibility()
             updateModeBars()
             renderQueuePanel()
             updateChatStateOverlay()
@@ -4911,6 +5032,7 @@ class ChatActivity : AppCompatActivity() {
                     Toast.makeText(this, "当前对话未绑定活跃终端，已保留到输入框", Toast.LENGTH_SHORT).show()
                     return@ComposerVoiceController
                 }
+                exitDeepHistoryForSendIfNeeded()
                 if (ChatStateDecoupler.shouldAutoEnqueue(mainRunState, runState)) {
                     enqueueText(finalText, clearInput = true)
                 } else {
@@ -4984,6 +5106,10 @@ class ChatActivity : AppCompatActivity() {
         activeAliasSheet = null
         runCatching { activeBtwSheet?.dismiss() }
         activeBtwSheet = null
+        runCatching { activeSessionFilesSheet?.dismiss() }
+        activeSessionFilesSheet = null
+        returnToLatestJob?.cancel()
+        returnToLatestJob = null
         floatingNavDock?.destroy()
         floatingNavDock = null
         pendingOpenMentionSheet = false
@@ -5549,7 +5675,8 @@ class ChatActivity : AppCompatActivity() {
         stateSeq = warmSession.stateSeq
         hasMoreHistory = warmSession.hasMore
 
-        val shouldAutoScroll = pendingJumpSeq <= 0 && (!firstLoadDone || !userScrolledUp)
+        val viewingDeepHistory = ChatSessionStore.isViewingDeepHistory(warmSession)
+        val shouldAutoScroll = !viewingDeepHistory && pendingJumpSeq <= 0 && (!firstLoadDone || !userScrolledUp)
         val isRunning = (boundPid > 0L || activeSessionKind != "main") &&
             runState == "running" && warmSession.pendingQuestion == null
         val showFooter = isRunning || warmSession.planSteps.isNotEmpty()
@@ -5574,7 +5701,7 @@ class ChatActivity : AppCompatActivity() {
             } else if (shouldAutoScroll) {
                 scrollToBottom()
             }
-        } else {
+        } else if (!viewingDeepHistory) {
             adapter.mergeTail(
                 warmSession.items,
                 warmSession.optimisticPrompts,
@@ -5590,6 +5717,8 @@ class ChatActivity : AppCompatActivity() {
                 scrollToBottom()
             }
         }
+        updateHistoryWindowBanner()
+        syncChatChipsBarVisibility()
         renderPendingImagesPanel()
         updatePendingQuestionUi(warmSession.pendingQuestion)
         updatePendingAuthPromptUi(warmSession.pendingAuthPrompt)
@@ -5827,6 +5956,7 @@ class ChatActivity : AppCompatActivity() {
                 setPadding(iconPad, iconPad, iconPad, iconPad)
                 setOnClickListener { v ->
                     if (!v.isEnabled || isTuiConfirmBlocking()) return@setOnClickListener
+                    exitDeepHistoryForSendIfNeeded()
                     v.isEnabled = false
                     v.alpha = 0.45f
                     v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
@@ -6153,6 +6283,7 @@ class ChatActivity : AppCompatActivity() {
     private fun submitPendingQuestion() {
         val pq = currentPendingQuestion ?: return
         if (boundPid <= 0L) return
+        exitDeepHistoryForSendIfNeeded()
         val answers = questionStates.map { st ->
             AgyAnswerItem(
                 selectedIndices = st.selectedIndices.sorted(),
@@ -6340,6 +6471,7 @@ class ChatActivity : AppCompatActivity() {
             return
         }
         val reqTag = HostTag(boundHostId, boundEpoch)
+        exitDeepHistoryForSendIfNeeded()
         tuiConfirmSubmittingPromptId = prompt.promptId
         updatePendingAuthPromptUi(prompt, clearDismissed = false)
         scope.launch {
@@ -6544,6 +6676,10 @@ class ChatActivity : AppCompatActivity() {
         activeAliasSheet = null
         runCatching { activeBtwSheet?.dismiss() }
         activeBtwSheet = null
+        runCatching { activeSessionFilesSheet?.dismiss() }
+        activeSessionFilesSheet = null
+        returnToLatestJob?.cancel()
+        returnToLatestJob = null
         resetFedTransientState()
         inlineVoiceComposerEditMode = false
         binding.barReturnToInlineVoice.visibility = View.GONE
@@ -6604,7 +6740,12 @@ class ChatActivity : AppCompatActivity() {
         }
 
         warmSession = nextSession
+        runCatching { activeSessionFilesSheet?.dismiss() }
+        activeSessionFilesSheet = null
+        returnToLatestJob?.cancel()
+        returnToLatestJob = null
         updateTeamBadgeUi()
+        updateHistoryWindowBanner()
         binding.tvChatTitle.text = UiFormatHelper.cleanDisplayTitle(displayTitle).ifBlank { displayTitle }
         SessionNotifier.setActiveChat(boundHostId, conversationId, boundPid)
 
@@ -6654,6 +6795,8 @@ class ChatActivity : AppCompatActivity() {
         if (nextSession.initialized) {
             syncFromWarmSession(isIncremental = false, restoringFromCache = true)
         } else {
+            updateHistoryWindowBanner()
+            syncChatChipsBarVisibility()
             updateModeBars()
             renderQueuePanel()
             updateChatStateOverlay()
@@ -7137,6 +7280,10 @@ class ChatActivity : AppCompatActivity() {
         if (!::binding.isInitialized) return
         if (activeSessionKind != "main") {
             binding.hsvChatChips.visibility = View.GONE
+            binding.viewChatChipsFilesDivider.visibility = View.GONE
+            binding.btnChatSessionFiles.visibility = View.GONE
+            binding.llChatChipsBar.visibility = View.GONE
+            binding.viewChatChipsBottomHairline.visibility = View.GONE
             return
         }
         val anyChipVisible = binding.tvChatRoleBadge.visibility == View.VISIBLE ||
@@ -7145,7 +7292,247 @@ class ChatActivity : AppCompatActivity() {
             binding.tvChatTaskBadge.visibility == View.VISIBLE ||
             binding.tvChatTimerBadge.visibility == View.VISIBLE ||
             binding.tvChatTeamBadge.visibility == View.VISIBLE
-        binding.hsvChatChips.visibility = if (anyChipVisible) View.VISIBLE else View.GONE
+        val showFilesPill = conversationId.isNotBlank() ||
+            rootConversationId.isNotBlank() ||
+            boundPid > 0L ||
+            rootBoundPid > 0L
+        // Keep hsvChatChips INVISIBLE (retaining weight=1 spacer) when showFilesPill is true and
+        // left has 0 dynamic chips so #btnChatSessionFiles stays pinned cleanly to the RIGHT edge.
+        binding.hsvChatChips.visibility = when {
+            anyChipVisible -> View.VISIBLE
+            showFilesPill -> View.INVISIBLE
+            else -> View.GONE
+        }
+        binding.btnChatSessionFiles.visibility = if (showFilesPill) View.VISIBLE else View.GONE
+        binding.viewChatChipsFilesDivider.visibility = if (anyChipVisible && showFilesPill) View.VISIBLE else View.GONE
+        val barVis = if (anyChipVisible || showFilesPill) View.VISIBLE else View.GONE
+        binding.llChatChipsBar.visibility = barVis
+        binding.viewChatChipsBottomHairline.visibility = barVis
+    }
+
+    private fun styleSessionFilesAndHistoryBar() {
+        if (!::binding.isInitialized) return
+        val dp = resources.displayMetrics.density
+        fun px(v: Int): Int = (v * dp).toInt()
+        val night = ThemeHelper.isNightMode(this)
+
+        // Row 3 right fixed pill: visual 28dp pill inside 44dp touch area (InsetDrawable + post-setPadding).
+        val pillFg = Color.parseColor(if (night) "#60A5FA" else "#1D4ED8")
+        val pillBg = Color.parseColor(if (night) "#243B82F6" else "#EFF6FF")
+        val pillShape = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 999f * dp
+            setColor(pillBg)
+        }
+        val pillMask = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 999f * dp
+            setColor(Color.WHITE)
+        }
+        val pillRipple = RippleDrawable(
+            ColorStateList.valueOf(Color.argb(40, Color.red(pillFg), Color.green(pillFg), Color.blue(pillFg))),
+            pillShape,
+            pillMask
+        )
+        binding.btnChatSessionFiles.background = InsetDrawable(pillRipple, 0, px(8), 0, px(8))
+        binding.btnChatSessionFiles.setPadding(px(8), px(4), px(8), px(4))
+        binding.ivChatSessionFiles.setColorFilter(pillFg)
+        binding.tvChatSessionFiles.setTextColor(pillFg)
+
+        // around_seq deep history floating bar (WCAG AA: Light #1E3A8A/#DBEAFE 8.49:1, Dark #DBEAFE/#1E3A5F 9.43:1)
+        val histBg = Color.parseColor(if (night) "#1E3A5F" else "#DBEAFE")
+        val histFg = Color.parseColor(if (night) "#DBEAFE" else "#1E3A8A")
+        binding.barHistoryWindow.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 12f * dp
+            setColor(histBg)
+        }
+        binding.tvHistoryWindowHint.setTextColor(histFg)
+
+        val btnShape = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 999f * dp
+            setColor(Color.parseColor("#2563EB"))
+        }
+        val btnMask = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 999f * dp
+            setColor(Color.WHITE)
+        }
+        val btnRipple = RippleDrawable(
+            ColorStateList.valueOf(0x33FFFFFF),
+            btnShape,
+            btnMask
+        )
+        binding.btnHistoryBackToLatest.background = InsetDrawable(btnRipple, 0, px(6), 0, px(6))
+        binding.btnHistoryBackToLatest.setPadding(px(12), px(6), px(12), px(6))
+    }
+
+    private fun openSessionFilesSheet() {
+        if (isFinishing || isDestroyed) return
+        val isMain = activeSessionKind == "main"
+        val targetConvId = if (isMain) {
+            conversationId.ifBlank { rootConversationId }
+        } else {
+            conversationId
+        }
+        val targetPid = if (isMain) {
+            if (boundPid > 0L) boundPid else rootBoundPid
+        } else {
+            0L
+        }
+        if (targetConvId.isBlank() && targetPid <= 0L) {
+            Toast.makeText(this, "当前会话尚未就绪", Toast.LENGTH_SHORT).show()
+            return
+        }
+        runCatching { activeSessionFilesSheet?.dismiss() }
+        activeSessionFilesSheet = SessionFilesSheetHelper.show(
+            activity = this,
+            hostTag = HostTag(boundHostId, boundEpoch),
+            conversationId = targetConvId,
+            wtPid = targetPid,
+            onOpenFile = { item ->
+                if (CodeHighlighter.isAudio(item.name)) {
+                    runCatching { activeSessionFilesSheet?.dismiss() }
+                    Toast.makeText(this, "正在播放音频：${item.name}", Toast.LENGTH_SHORT).show()
+                }
+                confirmAndDownloadFile(item.path, item.mtimeMs.takeIf { it > 0L })
+            },
+            onOpenImageGallery = { item, galleryPaths ->
+                openInAppPreviewRemote(item.path, item.name, galleryPaths)
+            },
+            onLocateMessage = { seq ->
+                jumpToMessageSeq(seq)
+            }
+        )
+    }
+
+    private fun setHistoryBackButtonLoading(loading: Boolean, isRetry: Boolean = false) {
+        if (!::binding.isInitialized) return
+        binding.btnHistoryBackToLatest.isEnabled = !loading
+        binding.btnHistoryBackToLatest.alpha = if (loading) 0.72f else 1f
+        binding.btnHistoryBackToLatest.text = when {
+            loading -> "返回中…"
+            isRetry -> "重试同步"
+            else -> "回到最新"
+        }
+    }
+
+    private fun updateHistoryWindowBanner() {
+        if (!::binding.isInitialized || !::warmSession.isInitialized) return
+        val st = SessionFilesLogic.resolveHistoryWindowBanner(
+            windowMode = warmSession.historyWindowMode,
+            anchorSeq = warmSession.historyAnchorSeq,
+            hasMoreNewer = warmSession.historyHasMoreNewer
+        )
+        val loading = returnToLatestJob?.isActive == true
+        when {
+            st.visible -> {
+                binding.tvHistoryWindowHint.text = st.label
+                setHistoryBackButtonLoading(loading, isRetry = false)
+                binding.barHistoryWindow.visibility = View.VISIBLE
+            }
+            warmSession.baselineStaleAfterHistoryExit && !loading -> {
+                binding.tvHistoryWindowHint.text = "最新消息同步中断，请重试回到最新"
+                setHistoryBackButtonLoading(false, isRetry = true)
+                binding.barHistoryWindow.visibility = View.VISIBLE
+            }
+            else -> {
+                setHistoryBackButtonLoading(false, isRetry = false)
+                binding.barHistoryWindow.visibility = View.GONE
+            }
+        }
+    }
+
+    /**
+     * Immediately exits deep-history mode before sending any new prompt (text/image/steer/slash/voice/retry)
+     * so optimistic bubbles are never calibrated against stale historical seqs and WS/HTTP resumes tail seamlessly.
+     */
+    private fun exitDeepHistoryForSendIfNeeded() {
+        if (!::warmSession.isInitialized) return
+        if (!ChatSessionStore.isViewingDeepHistory(warmSession)) return
+        ChatSessionStore.exitAroundSeqWindow(warmSession, null)
+        userScrolledUp = false
+        returnToLatestFromHistoryWindow(silent = true)
+        updateHistoryWindowBanner()
+    }
+
+    private fun returnToLatestFromHistoryWindow(silent: Boolean) {
+        if (!::warmSession.isInitialized) return
+        if (!silent && returnToLatestJob?.isActive == true) return
+        val targetSession = warmSession
+        val isMain = activeSessionKind == "main"
+        val targetConv = if (isMain) conversationId.ifBlank { rootConversationId } else conversationId
+        val targetPid = if (isMain) boundPid else 0L
+        val reqTag = HostTag(boundHostId, boundEpoch)
+        cancelPendingJump()
+        returnToLatestJob?.cancel()
+        if (targetConv.isBlank() && targetPid <= 0L) {
+            ChatSessionStore.exitAroundSeqWindow(targetSession, null)
+            updateHistoryWindowBanner()
+            return
+        }
+        if (!silent) {
+            setHistoryBackButtonLoading(true)
+        }
+        val myJob = scope.launch {
+            try {
+                val maxAttempts = if (silent) 3 else 1
+                var lastErr: Throwable? = null
+                var tailSnap: ChatSnapshot? = null
+                for (attempt in 1..maxAttempts) {
+                    try {
+                        tailSnap = withContext(Dispatchers.IO) {
+                            AgyChatApp.instance.api.fetchChat(
+                                conversationId = targetConv,
+                                wtPid = targetPid,
+                                limit = pageSize,
+                                beforeSeq = 0,
+                                hostTag = reqTag
+                            )
+                        }
+                        break
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (hse: HostSwitchingException) {
+                        return@launch
+                    } catch (t: Throwable) {
+                        lastErr = t
+                        if (attempt < maxAttempts) {
+                            delay(if (attempt == 1) 1200L else 2500L)
+                            if (isFinishing || isDestroyed || warmSession !== targetSession ||
+                                AgyChatApp.instance.currentHostEpoch() != boundEpoch
+                            ) return@launch
+                        }
+                    }
+                }
+                if (isFinishing || isDestroyed || warmSession !== targetSession ||
+                    AgyChatApp.instance.currentHostEpoch() != boundEpoch
+                ) return@launch
+                if (tailSnap != null) {
+                    userScrolledUp = false
+                    ChatSessionStore.exitAroundSeqWindow(targetSession, tailSnap)
+                    scrollToBottom()
+                } else if (lastErr != null) {
+                    val hint = if (silent) {
+                        "同步最新消息失败，请点击浮条重试"
+                    } else {
+                        "回到最新失败：${lastErr.message?.take(60) ?: "网络异常"}"
+                    }
+                    Toast.makeText(this@ChatActivity, hint, Toast.LENGTH_SHORT).show()
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                if (returnToLatestJob === coroutineContext[Job]) {
+                    returnToLatestJob = null
+                }
+                if (!isFinishing && !isDestroyed && warmSession === targetSession) {
+                    updateHistoryWindowBanner()
+                }
+            }
+        }
+        returnToLatestJob = myJob
     }
 
     private fun updateRoleBadgeUi() {
@@ -7248,7 +7635,7 @@ class ChatActivity : AppCompatActivity() {
             binding.tvChatTaskBadge.visibility = View.GONE
             binding.tvChatTimerBadge.visibility = View.GONE
             binding.tvChatTeamBadge.visibility = View.GONE
-            binding.hsvChatChips.visibility = View.GONE
+            syncChatChipsBarVisibility()
             syncHeaderBadgeTicker(false)
             return
         }
@@ -7647,6 +8034,7 @@ class ChatActivity : AppCompatActivity() {
                     lastSendOrStopActionAtMs = android.os.SystemClock.elapsedRealtime()
                     binding.btnSend.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                     hideSlashSuggestions()
+                    exitDeepHistoryForSendIfNeeded()
                     sendDirectCrossHostMessage(directFed, queueIfBusy = false)
                     return
                 }
@@ -7657,6 +8045,7 @@ class ChatActivity : AppCompatActivity() {
             return
         }
         if (isTuiConfirmBlocking()) return
+        exitDeepHistoryForSendIfNeeded()
         lastSendOrStopActionAtMs = android.os.SystemClock.elapsedRealtime()
         binding.btnSend.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
         if (!warmSession.wsConnected && !hasImages) {
@@ -7696,6 +8085,7 @@ class ChatActivity : AppCompatActivity() {
         }
         if ((text.isEmpty() && pendingImageUris.isEmpty()) || boundPid <= 0L || isSending) return
         if (isTuiConfirmBlocking()) return
+        exitDeepHistoryForSendIfNeeded()
         lastSendOrStopActionAtMs = android.os.SystemClock.elapsedRealtime()
         binding.btnSteerSend.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
         sendWithOptionalImages(text, steer = true, enqueue = false)
@@ -7704,6 +8094,7 @@ class ChatActivity : AppCompatActivity() {
     private fun sendWithOptionalImages(text: String, steer: Boolean, enqueue: Boolean) {
         if (isSending || inFlightPastedImages > 0) return
         if (isTuiConfirmBlocking()) return
+        exitDeepHistoryForSendIfNeeded()
         if (pendingImageUris.isEmpty()) {
             if (text.isEmpty()) return
             val finalPrompt = ChatQuoteHelper.buildQuotedPrompt(warmSession.pendingQuote, text)
@@ -9173,6 +9564,14 @@ class ChatActivity : AppCompatActivity() {
                 subtitle = "按关键词检索并快速定位到对应消息"
             ) { openChatSearch() }
         )
+        if (conversationId.isNotBlank() || rootConversationId.isNotBlank() || boundPid > 0L || rootBoundPid > 0L) {
+            sessionItems.add(
+                GlobalMoreSheetHelper.MenuItem.Action(
+                    title = "会话文件",
+                    subtitle = "按图片 / 文档 / 代码分类汇总与全量搜索本会话文件"
+                ) { openSessionFilesSheet() }
+            )
+        }
         val curAlias = resolveCurrentSessionAlias()
         if (activeSessionKind == "main" && (conversationId.isNotBlank() || boundPid > 0L)) {
             val isPinned = resolveCurrentSessionPinned()
