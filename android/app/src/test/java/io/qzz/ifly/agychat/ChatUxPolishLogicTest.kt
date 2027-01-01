@@ -297,4 +297,93 @@ class ChatUxPolishLogicTest {
         assertFalse(detector.isArmed())
         assertFalse(detector.onActionMove(100f, 260f, slop, canScrollUp = false, firstVisiblePosition = 0, hasMoreHistory = true, isLoadingMore = false, firstLoadDone = true))
     }
+
+    // =========================================================================
+    // 5. AND-P1-3: 10s WS->HTTP fallback late send_ack & markOptimisticFailed terminal guard
+    // =========================================================================
+
+    @Test
+    fun wsHttpFallback_lateSendAckPromotesAndPreventsHttpFailureFromRestoringDraft() {
+        val state = WsHttpFallbackGuard.DualChannelState()
+        // 10s timeout triggers HTTP fallback while preserving pending entry
+        assertTrue(WsHttpFallbackGuard.onHttpFallbackTriggered(state))
+        // Re-trigger is idempotent (prevents duplicate HTTP dispatch on WS disconnect)
+        assertFalse(WsHttpFallbackGuard.onHttpFallbackTriggered(state))
+
+        // Late WS send_ack arrives before HTTP finishes -> promotes to "sent"
+        assertEquals(WsHttpFallbackGuard.Outcome.MARK_SENT, WsHttpFallbackGuard.onLateWsSendAck(state))
+        assertEquals("sent", state.optimisticStatus)
+
+        // HTTP fallback later fails -> terminal guard MUST drop failure (no onError / no draft restore)
+        assertEquals(WsHttpFallbackGuard.Outcome.NONE, WsHttpFallbackGuard.onHttpFailure(state))
+        assertEquals("sent", state.optimisticStatus)
+        assertFalse(WsHttpFallbackGuard.canMarkFailed("sent"))
+        assertFalse(WsHttpFallbackGuard.canMarkFailed("failed"))
+        assertFalse(WsHttpFallbackGuard.canMarkFailed(null))
+        assertTrue(WsHttpFallbackGuard.canMarkFailed("sending"))
+    }
+
+    @Test
+    fun wsHttpFallback_defersWsSendErrorWhileHttpInFlightAndFailsOnlyWhenBothFail() {
+        val state = WsHttpFallbackGuard.DualChannelState()
+        assertTrue(WsHttpFallbackGuard.onHttpFallbackTriggered(state))
+
+        // WS send_error arrives while HTTP fallback is still in-flight -> defer failure
+        assertEquals(WsHttpFallbackGuard.Outcome.NONE, WsHttpFallbackGuard.onWsSendError(state))
+        assertEquals("sending", state.optimisticStatus)
+
+        // Case A: HTTP succeeds -> marks sent cleanly
+        val stateOk = state.copy()
+        assertEquals(WsHttpFallbackGuard.Outcome.MARK_SENT, WsHttpFallbackGuard.onHttpSuccess(stateOk))
+        assertEquals("sent", stateOk.optimisticStatus)
+
+        // Case B: HTTP also fails -> now both channels failed, marks failed once
+        assertEquals(WsHttpFallbackGuard.Outcome.MARK_FAILED, WsHttpFallbackGuard.onHttpFailure(state))
+        assertEquals("failed", state.optimisticStatus)
+        // Subsequent duplicate failures are suppressed by terminal guard
+        assertEquals(WsHttpFallbackGuard.Outcome.NONE, WsHttpFallbackGuard.onHttpFailure(state))
+    }
+
+    // =========================================================================
+    // 6. AND-P1-4: prependOlder sparse-seq friendly window continuity guard
+    // =========================================================================
+
+    @Test
+    fun historyPrependGuard_acceptsSparseStepIndexAndRejectsShiftedWindowOrOutOfOrderSlice() {
+        // Real sparse backend StepIndex (folded tool/thinking steps skipped 69): MUST succeed
+        assertTrue(
+            HistoryPrependGuard.canPrependOlder(
+                currentOldestSeq = 70,
+                expectedBeforeSeq = 70,
+                olderSeqs = listOf(50, 60, 68)
+            )
+        )
+        // Dense contiguous or overlapping older slice with matching window anchor -> accepted
+        assertTrue(
+            HistoryPrependGuard.canPrependOlder(
+                currentOldestSeq = 100,
+                expectedBeforeSeq = 100,
+                olderSeqs = listOf(90, 95, 100)
+            )
+        )
+        // Window shifted (e.g. returned to tail oldest=500 while request was for around_seq oldest=100) -> rejected!
+        assertFalse(
+            HistoryPrependGuard.canPrependOlder(
+                currentOldestSeq = 500,
+                expectedBeforeSeq = 100,
+                olderSeqs = listOf(60, 80, 99)
+            )
+        )
+        // Out-of-order slice containing seq newer than currentOldestSeq -> rejected!
+        assertFalse(
+            HistoryPrependGuard.canPrependOlder(
+                currentOldestSeq = 100,
+                expectedBeforeSeq = 100,
+                olderSeqs = listOf(80, 120)
+            )
+        )
+        // Empty existing or empty incoming -> safe no-op
+        assertTrue(HistoryPrependGuard.canPrependOlder(currentOldestSeq = null, expectedBeforeSeq = 100, olderSeqs = listOf(1, 2)))
+        assertTrue(HistoryPrependGuard.canPrependOlder(currentOldestSeq = 100, expectedBeforeSeq = 100, olderSeqs = emptyList()))
+    }
 }

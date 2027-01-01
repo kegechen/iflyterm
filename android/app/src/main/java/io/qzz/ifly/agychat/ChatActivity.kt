@@ -202,6 +202,8 @@ class ChatActivity : AppCompatActivity() {
     private var pendingJumpSeq: Int = -1
     private var pendingInitialSearchQuery: String = ""
     private var jumpBackfillJob: Job? = null
+    private var loadOlderJob: Job? = null
+    private var historyWindowGen: Long = 0L
     private var slashCatalog: List<AgySlashCommand> = emptyList()
     private var slashCatalogKey: String = ""
     private var slashCatalogJob: Job? = null
@@ -1892,9 +1894,24 @@ class ChatActivity : AppCompatActivity() {
         animator.start()
     }
 
+    private fun bumpHistoryWindowGenAndCancelLoadOlder() {
+        historyWindowGen++
+        val prev = loadOlderJob
+        loadOlderJob = null
+        if (prev != null) {
+            prev.cancel()
+            isLoadingMore = false
+            if (::adapter.isInitialized) {
+                adapter.setLoadMoreState(hasMoreHistory, false)
+            }
+        }
+    }
+
     private fun startJumpBackfillIfNeeded() {
         val targetSeq = pendingJumpSeq
-        if (targetSeq <= 0 || conversationId.isBlank() || jumpBackfillJob != null || isLoadingMore) return
+        if (targetSeq <= 0 || conversationId.isBlank() || jumpBackfillJob != null) return
+        bumpHistoryWindowGenAndCancelLoadOlder()
+        if (isLoadingMore) return
         val targetSession = warmSession
         val targetConv = conversationId
         val targetPid = boundPid
@@ -1929,6 +1946,7 @@ class ChatActivity : AppCompatActivity() {
                     // into the deep-history island (which would create a mid-history gap!). Only exit
                     // deep history when the tail suffix actually contains targetSeq.
                     if (snap.items.any { it.seq == targetSeq }) {
+                        bumpHistoryWindowGenAndCancelLoadOlder()
                         ChatSessionStore.exitAroundSeqWindow(targetSession, snap)
                         updateHistoryWindowBanner()
                         if (tryExecutePendingJump()) return@launch
@@ -1975,6 +1993,7 @@ class ChatActivity : AppCompatActivity() {
                     val isServerTail = aroundSnap.windowMode.equals("tail", ignoreCase = true) ||
                         (aroundSnap.windowMode.equals("around_seq", ignoreCase = true) && !aroundSnap.hasMoreNewer)
                     if (isDeepCenter) {
+                        bumpHistoryWindowGenAndCancelLoadOlder()
                         ChatSessionStore.enterAroundSeqWindow(targetSession, aroundSnap)
                         hasMoreHistory = targetSession.hasMore
                         val isRunning = (boundPid > 0L || activeSessionKind != "main") &&
@@ -1994,6 +2013,7 @@ class ChatActivity : AppCompatActivity() {
                         updateChatStateOverlay()
                         if (tryExecutePendingJump()) return@launch
                     } else if (isServerTail) {
+                        bumpHistoryWindowGenAndCancelLoadOlder()
                         ChatSessionStore.exitAroundSeqWindow(targetSession, aroundSnap)
                         updateHistoryWindowBanner()
                         if (tryExecutePendingJump()) return@launch
@@ -2019,9 +2039,21 @@ class ChatActivity : AppCompatActivity() {
                     ) return@launch
 
                     pagesFetched++
-                    hasMoreHistory = page.hasMore
-                    val addedStore = ChatSessionStore.prependOlder(targetSession, page.items, page.hasMore)
-                    adapter.prependOlder(page.items, hasMoreHistory)
+                    val addedStore = ChatSessionStore.prependOlder(
+                        session = targetSession,
+                        older = page.items,
+                        hasMore = page.hasMore,
+                        expectedOldestSeq = oldestSeq
+                    )
+                    if (addedStore > 0) {
+                        hasMoreHistory = page.hasMore
+                        adapter.prependOlder(page.items, hasMoreHistory)
+                    } else if (page.items.isEmpty()) {
+                        hasMoreHistory = page.hasMore
+                        adapter.setLoadMoreState(hasMoreHistory, false)
+                    } else {
+                        break
+                    }
                     if (tryExecutePendingJump()) return@launch
                     if (addedStore == 0 || page.items.isEmpty()) break
                 }
@@ -2861,12 +2893,23 @@ class ChatActivity : AppCompatActivity() {
             }
         }
         activeMentionSheetUpdater = updater
+        val mentionLifecycleObserver = object : androidx.lifecycle.DefaultLifecycleObserver {
+            override fun onDestroy(owner: androidx.lifecycle.LifecycleOwner) {
+                if (activeMentionSheetUpdater === updater) {
+                    activeMentionSheetUpdater = null
+                }
+                if (sheet.isShowing) runCatching { sheet.dismiss() }
+            }
+        }
+        lifecycle.addObserver(mentionLifecycleObserver)
         sheet.setOnDismissListener {
+            lifecycle.removeObserver(mentionLifecycleObserver)
             if (activeMentionSheetUpdater === updater) {
                 activeMentionSheetUpdater = null
             }
         }
         if (!ThemeHelper.safeShowSheet(this, sheet)) {
+            lifecycle.removeObserver(mentionLifecycleObserver)
             if (activeMentionSheetUpdater === updater) {
                 activeMentionSheetUpdater = null
             }
@@ -4999,6 +5042,9 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun startInlineVoiceCallForCurrentSession() {
+        // Mutual exclusion (AND-P1-1): stop any active offline press-and-hold dictation before
+        // starting VoiceSessionService so AudioRecord is released cleanly.
+        composerVoiceController?.onPauseOrStop()
         // Flush any unsent main-session input draft to PC server immediately so the voice assistant can read it.
         if (activeSessionKind == "main") {
             ChatSessionStore.saveDraft(warmSession, binding.etMessage.text?.toString().orEmpty(), immediateSync = true)
@@ -5115,6 +5161,7 @@ class ChatActivity : AppCompatActivity() {
         activeSessionFilesSheet = null
         returnToLatestJob?.cancel()
         returnToLatestJob = null
+        bumpHistoryWindowGenAndCancelLoadOlder()
         resetFedTransientState()
         inlineVoiceComposerEditMode = false
         binding.barReturnToInlineVoice.visibility = View.GONE
@@ -5329,6 +5376,7 @@ class ChatActivity : AppCompatActivity() {
         activeSessionFilesSheet = null
         returnToLatestJob?.cancel()
         returnToLatestJob = null
+        bumpHistoryWindowGenAndCancelLoadOlder()
         floatingNavDock?.destroy()
         floatingNavDock = null
         pendingOpenMentionSheet = false
@@ -5801,30 +5849,55 @@ class ChatActivity : AppCompatActivity() {
 
     private fun loadOlderMessages() {
         val oldestSeq = adapter.oldestSeq() ?: return
-        if (conversationId.isBlank() || isLoadingMore || jumpBackfillJob != null || !hasMoreHistory) return
+        if (conversationId.isBlank() || isLoadingMore || jumpBackfillJob != null || returnToLatestJob?.isActive == true || !hasMoreHistory) return
         val targetSession = warmSession
+        if (targetSession.baselineStaleAfterHistoryExit) return
         val targetConv = conversationId
         val targetPid = boundPid
+        val myGen = historyWindowGen
+        val expectedOldestSeq = oldestSeq
         isLoadingMore = true
         adapter.setLoadMoreState(hasMoreHistory, true)
 
         val reqTag = HostTag(boundHostId, boundEpoch)
-        scope.launch {
+        var myJob: Job? = null
+        myJob = scope.launch {
             try {
                 val page = withContext(Dispatchers.IO) {
                     AgyChatApp.instance.api.fetchChat(
                         conversationId = targetConv,
                         wtPid = targetPid,
                         limit = pageSize,
-                        beforeSeq = oldestSeq,
+                        beforeSeq = expectedOldestSeq,
                         hostTag = reqTag
                     )
                 }
                 if (isFinishing || isDestroyed || warmSession !== targetSession ||
-                    AgyChatApp.instance.currentHostEpoch() != boundEpoch
+                    AgyChatApp.instance.currentHostEpoch() != boundEpoch ||
+                    myGen != historyWindowGen ||
+                    targetSession.baselineStaleAfterHistoryExit ||
+                    adapter.oldestSeq() != expectedOldestSeq
                 ) return@launch
+                if (!HistoryPrependGuard.canPrependOlder(
+                        currentOldestSeq = adapter.oldestSeq(),
+                        expectedBeforeSeq = expectedOldestSeq,
+                        olderSeqs = page.items.map { it.seq }
+                    )
+                ) {
+                    adapter.setLoadMoreState(hasMoreHistory, false)
+                    return@launch
+                }
+                val storedAdded = ChatSessionStore.prependOlder(
+                    session = targetSession,
+                    older = page.items,
+                    hasMore = page.hasMore,
+                    expectedOldestSeq = expectedOldestSeq
+                )
+                if (page.items.isNotEmpty() && storedAdded == 0 && targetSession.items.firstOrNull()?.seq != expectedOldestSeq) {
+                    adapter.setLoadMoreState(hasMoreHistory, false)
+                    return@launch
+                }
                 hasMoreHistory = page.hasMore
-                ChatSessionStore.prependOlder(targetSession, page.items, page.hasMore)
                 val lm = binding.rvMessages.layoutManager as LinearLayoutManager
                 val firstPos = lm.findFirstVisibleItemPosition()
                 val topOffset = lm.findViewByPosition(firstPos)?.top ?: 0
@@ -5838,14 +5911,19 @@ class ChatActivity : AppCompatActivity() {
                 throw e
             } catch (_: Throwable) {
                 if (!isFinishing && !isDestroyed && warmSession === targetSession &&
-                    AgyChatApp.instance.currentHostEpoch() == boundEpoch
+                    AgyChatApp.instance.currentHostEpoch() == boundEpoch &&
+                    myGen == historyWindowGen
                 ) {
                     adapter.setLoadMoreState(hasMoreHistory, false)
                 }
             } finally {
-                isLoadingMore = false
+                if (loadOlderJob === myJob) {
+                    loadOlderJob = null
+                    isLoadingMore = false
+                }
             }
         }
+        loadOlderJob = myJob
     }
 
     private fun syncFromWarmSession(isIncremental: Boolean, restoringFromCache: Boolean = false) {
@@ -5901,6 +5979,9 @@ class ChatActivity : AppCompatActivity() {
             runState == "running" && warmSession.pendingQuestion == null
         val showFooter = isRunning || warmSession.planSteps.isNotEmpty()
         if (!firstLoadDone || !isIncremental) {
+            if (!isIncremental) {
+                bumpHistoryWindowGenAndCancelLoadOlder()
+            }
             adapter.replaceAll(
                 warmSession.items,
                 warmSession.optimisticPrompts,
@@ -6900,6 +6981,7 @@ class ChatActivity : AppCompatActivity() {
         activeSessionFilesSheet = null
         returnToLatestJob?.cancel()
         returnToLatestJob = null
+        bumpHistoryWindowGenAndCancelLoadOlder()
         resetFedTransientState()
         inlineVoiceComposerEditMode = false
         binding.barReturnToInlineVoice.visibility = View.GONE
@@ -6965,6 +7047,7 @@ class ChatActivity : AppCompatActivity() {
         activeSessionFilesSheet = null
         returnToLatestJob?.cancel()
         returnToLatestJob = null
+        bumpHistoryWindowGenAndCancelLoadOlder()
         updateTeamBadgeUi()
         updateHistoryWindowBanner()
         binding.tvChatTitle.text = UiFormatHelper.cleanDisplayTitle(displayTitle).ifBlank { displayTitle }
@@ -7672,6 +7755,7 @@ class ChatActivity : AppCompatActivity() {
     private fun exitDeepHistoryForSendIfNeeded() {
         if (!::warmSession.isInitialized) return
         if (!ChatSessionStore.isViewingDeepHistory(warmSession)) return
+        bumpHistoryWindowGenAndCancelLoadOlder()
         ChatSessionStore.exitAroundSeqWindow(warmSession, null)
         userScrolledUp = false
         returnToLatestFromHistoryWindow(silent = true)
@@ -7687,6 +7771,7 @@ class ChatActivity : AppCompatActivity() {
         val targetPid = if (isMain) boundPid else 0L
         val reqTag = HostTag(boundHostId, boundEpoch)
         cancelPendingJump()
+        bumpHistoryWindowGenAndCancelLoadOlder()
         returnToLatestJob?.cancel()
         if (targetConv.isBlank() && targetPid <= 0L) {
             ChatSessionStore.exitAroundSeqWindow(targetSession, null)
@@ -7731,6 +7816,7 @@ class ChatActivity : AppCompatActivity() {
                     AgyChatApp.instance.currentHostEpoch() != boundEpoch
                 ) return@launch
                 if (tailSnap != null) {
+                    bumpHistoryWindowGenAndCancelLoadOlder()
                     userScrolledUp = false
                     ChatSessionStore.exitAroundSeqWindow(targetSession, tailSnap)
                     scrollToBottom()

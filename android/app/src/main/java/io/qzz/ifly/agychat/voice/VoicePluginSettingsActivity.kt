@@ -1672,6 +1672,10 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     }
 
     private fun openVoiceprintEnrollSheet(startInVerifyMode: Boolean) {
+        if (VoiceSessionService.isRunning()) {
+            Toast.makeText(this, "请先挂断通话后再录入或试测声纹", Toast.LENGTH_SHORT).show()
+            return
+        }
         pendingEnrollVerifyMode = startInVerifyMode
         if (!isActivityAlive()) return
         dismissActiveSheet()

@@ -859,7 +859,23 @@ class AgyApiClient(
             if (mode.isNotBlank()) put("mode", mode)
             if (clientMsgId.isNotBlank()) put("client_msg_id", clientMsgId)
         }
-        postJson("$base/api/agy/send", payload, hostTag)
+        val req = newReq("$base/api/agy/send", hostTag)
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                val parsed = runCatching { JSONObject(raw) }.getOrNull()
+                if (resp.code == 409 || (parsed != null && (parsed.has("code") || parsed.has("error")))) {
+                    val code = parsed?.optString("code", "")?.trim().orEmpty()
+                    val err = parsed?.optString("error", "")?.trim().orEmpty()
+                    if (code.isNotEmpty() || err.isNotEmpty()) {
+                        throw IOException(io.qzz.ifly.agychat.ChatStateDecoupler.formatSendErrorMessage(code, err))
+                    }
+                }
+                throw IOException("HTTP ${resp.code}: ${raw.take(200)}")
+            }
+        }
     }
 
     /**

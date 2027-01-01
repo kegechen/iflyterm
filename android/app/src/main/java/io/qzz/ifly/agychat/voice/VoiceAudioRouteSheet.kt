@@ -529,7 +529,7 @@ object VoiceAudioRouteSheet {
                     setTextColor(0xFFE2E8F0.toInt())
                 })
                 infoCol.addView(TextView(context).apply {
-                    text = if (modelReady) "模型已就绪 · 去录入 3~5 句本人声纹（通话不断线）" else "按需下载 28 MB 声纹模型后可过滤车内导航"
+                    text = if (modelReady) "模型已就绪 · 挂断通话后可录入 3~5 句本人声纹" else "可先下载 28 MB 声纹模型（通话不断线），挂断后录入"
                     textSize = 11.5f
                     setTextColor(0xFF94A3B8.toInt())
                     setPadding(0, dp(2), 0, 0)

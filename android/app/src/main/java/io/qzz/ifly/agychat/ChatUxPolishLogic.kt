@@ -265,3 +265,98 @@ class TopPullLoadMoreDetector {
         triggeredInGesture = false
     }
 }
+
+/**
+ * Pure-JVM state transition rules for 10s WS->HTTP fallback reconciliation (AND-P1-3).
+ * Ensures:
+ * - A 10s HTTP fallback keeps the pending WS entry mapped so a late `send_ack` can still promote
+ *   the optimistic prompt to `"sent"`.
+ * - Terminal guard: `markOptimisticFailed` NEVER overwrites `"sent"` or reconciled/missing prompts,
+ *   nor triggers draft-restore `onError` after delivery succeeded on either channel.
+ * - While HTTP fallback is still in-flight, a WS `send_error` defers failure until HTTP resolves.
+ */
+object WsHttpFallbackGuard {
+    data class DualChannelState(
+        var optimisticStatus: String = "sending", // "sending" | "sent" | "failed" | "reconciled"
+        var httpFallbackDispatched: Boolean = false,
+        var httpFailed: Boolean = false
+    )
+
+    enum class Outcome {
+        NONE,
+        MARK_SENT,
+        MARK_FAILED
+    }
+
+    /** Terminal guard for `markOptimisticFailed`: only `"sending"` prompts may transition to `"failed"`. */
+    fun canMarkFailed(currentStatus: String?): Boolean = currentStatus == "sending"
+
+    /** Only `"sending"` prompts need to transition to `"sent"` (idempotent on duplicate acks). */
+    fun canMarkSent(currentStatus: String?): Boolean = currentStatus == "sending"
+
+    fun onHttpFallbackTriggered(state: DualChannelState): Boolean {
+        if (state.httpFallbackDispatched || state.optimisticStatus != "sending") return false
+        state.httpFallbackDispatched = true
+        return true
+    }
+
+    fun onLateWsSendAck(state: DualChannelState): Outcome {
+        if (!canMarkSent(state.optimisticStatus)) return Outcome.NONE
+        state.optimisticStatus = "sent"
+        return Outcome.MARK_SENT
+    }
+
+    fun onWsSendError(state: DualChannelState): Outcome {
+        if (!canMarkFailed(state.optimisticStatus)) return Outcome.NONE
+        if (state.httpFallbackDispatched && !state.httpFailed) {
+            return Outcome.NONE
+        }
+        state.optimisticStatus = "failed"
+        return Outcome.MARK_FAILED
+    }
+
+    fun onHttpSuccess(state: DualChannelState): Outcome {
+        if (!canMarkSent(state.optimisticStatus)) return Outcome.NONE
+        state.optimisticStatus = "sent"
+        return Outcome.MARK_SENT
+    }
+
+    fun onHttpFailure(state: DualChannelState): Outcome {
+        state.httpFailed = true
+        if (!canMarkFailed(state.optimisticStatus)) return Outcome.NONE
+        state.optimisticStatus = "failed"
+        return Outcome.MARK_FAILED
+    }
+}
+
+/**
+ * Pure-JVM window continuity guard for `ChatSessionStore.prependOlder` (AND-P1-4).
+ *
+ * NOTE: Backend `AgyChatItem.seq` comes from sparse `StepIndex` (folded tool outputs, pure thinking,
+ * and hidden system steps advance `StepIndex` without emitting visible items), so legitimate older
+ * pages naturally have `max(older.seq) < currentOldestSeq - 1`. Continuity is therefore guarded by:
+ * 1) Exact window anchor match (`expectedBeforeSeq == currentOldestSeq`) so an older page fetched
+ *    for a previous `around_seq` / tail window can never be spliced after the window shifted;
+ * 2) Monotonic upper bound (`max(older.seq) <= currentOldestSeq`) so newer slices can never be
+ *    prepended ahead of older items.
+ */
+object HistoryPrependGuard {
+    fun canPrependOlder(
+        currentOldestSeq: Int?,
+        expectedBeforeSeq: Int?,
+        olderSeqs: Collection<Int>
+    ): Boolean {
+        if (olderSeqs.isEmpty()) return true
+        if (expectedBeforeSeq != null && currentOldestSeq != null && currentOldestSeq != expectedBeforeSeq) {
+            return false
+        }
+        if (currentOldestSeq != null) {
+            val maxOlderSeq = olderSeqs.maxOrNull() ?: return true
+            if (maxOlderSeq > currentOldestSeq) {
+                return false
+            }
+        }
+        return true
+    }
+}
+

@@ -995,7 +995,9 @@ object ChatSessionStore {
         val convId: String,
         val tag: HostTag,
         val onError: ((String) -> Unit)? = null,
-        var timeoutRunnable: Runnable? = null
+        var timeoutRunnable: Runnable? = null,
+        var httpFallbackDispatched: Boolean = false,
+        var httpFailed: Boolean = false
     )
 
     class WarmSession(val hostId: String, @Volatile var key: String) {
@@ -2176,13 +2178,19 @@ object ChatSessionStore {
             )
             val fallbackRunnable = Runnable {
                 val active = resolveActiveSession(session)
-                val removed = active.pendingWsSends.remove(clientMsgId) ?: session.pendingWsSends.remove(clientMsgId)
-                if (removed != null) {
-                    removed.timeoutRunnable = null
-                    // Fail-safe against duplicate execution on legacy servers (no send_ack):
-                    // only fall back to HTTP if the optimistic prompt is STILL in "sending" state.
-                    if (active.optimisticPrompts.any { it.id == removed.optId && it.status == "sending" }) {
-                        dispatchViaHttpFallback(active, removed)
+                val pendingRef = active.pendingWsSends[clientMsgId] ?: session.pendingWsSends[clientMsgId]
+                if (pendingRef != null) {
+                    pendingRef.timeoutRunnable = null
+                    // Keep pendingRef in pendingWsSends while HTTP fallback is in-flight so a late
+                    // WS send_ack can still promote the prompt to "sent" even if HTTP later fails (AND-P1-3).
+                    if (!pendingRef.httpFallbackDispatched &&
+                        active.optimisticPrompts.any { it.id == pendingRef.optId && it.status == "sending" }
+                    ) {
+                        pendingRef.httpFallbackDispatched = true
+                        dispatchViaHttpFallback(active, pendingRef)
+                    } else if (active.optimisticPrompts.none { it.id == pendingRef.optId && it.status == "sending" }) {
+                        active.pendingWsSends.remove(clientMsgId)
+                        session.pendingWsSends.remove(clientMsgId)
                     }
                 }
             }
@@ -2235,12 +2243,21 @@ object ChatSessionStore {
                     hostTag = pending.tag
                 )
                 mainHandler.post {
-                    markOptimisticSent(session, pending.optId)
+                    val active = resolveActiveSession(session)
+                    active.pendingWsSends.remove(pending.clientMsgId)
+                    session.pendingWsSends.remove(pending.clientMsgId)
+                    markOptimisticSent(active, pending.optId)
                 }
             } catch (t: Throwable) {
                 val msg = t.message ?: "发送失败"
                 mainHandler.post {
-                    markOptimisticFailed(session, pending.optId, msg, pending.onError)
+                    pending.httpFailed = true
+                    val active = resolveActiveSession(session)
+                    active.pendingWsSends.remove(pending.clientMsgId)
+                    session.pendingWsSends.remove(pending.clientMsgId)
+                    // Terminal guard: if a late WS send_ack or reconciliation already promoted the prompt
+                    // out of "sending", silently drop this HTTP error so we never show failure or restore draft.
+                    markOptimisticFailed(active, pending.optId, msg, pending.onError)
                 }
             }
         }
@@ -2249,6 +2266,7 @@ object ChatSessionStore {
     private fun markOptimisticSent(session: WarmSession, optId: String) {
         val active = resolveActiveSession(session)
         val opt = active.optimisticPrompts.firstOrNull { it.id == optId } ?: return
+        if (!io.qzz.ifly.agychat.WsHttpFallbackGuard.canMarkSent(opt.status)) return
         val now = System.currentTimeMillis()
         opt.status = "sent"
         opt.sentAt = now
@@ -2265,11 +2283,10 @@ object ChatSessionStore {
         onError: ((String) -> Unit)?
     ) {
         val active = resolveActiveSession(session)
-        val opt = active.optimisticPrompts.firstOrNull { it.id == optId }
-        if (opt != null) {
-            opt.status = "failed"
-            opt.errorMsg = msg
-        }
+        val opt = active.optimisticPrompts.firstOrNull { it.id == optId } ?: return
+        if (!io.qzz.ifly.agychat.WsHttpFallbackGuard.canMarkFailed(opt.status)) return
+        opt.status = "failed"
+        opt.errorMsg = msg
         if (active.optimisticRunning &&
             active.optimisticPrompts.none { it.status == "sending" || it.status == "sent" }
         ) {
@@ -2291,17 +2308,28 @@ object ChatSessionStore {
         val errMsg = obj.optString("error", "").trim()
         mainHandler.post {
             val active = resolveActiveSession(session)
-            val pending = if (clientMsgId.isNotEmpty()) {
-                active.pendingWsSends.remove(clientMsgId) ?: session.pendingWsSends.remove(clientMsgId)
-            } else null
-            pending?.timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
             if (type == "send_ack") {
+                val pending = if (clientMsgId.isNotEmpty()) {
+                    active.pendingWsSends.remove(clientMsgId) ?: session.pendingWsSends.remove(clientMsgId)
+                } else null
+                pending?.timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
                 if (pending != null) {
                     markOptimisticSent(active, pending.optId)
                 }
             } else {
-                val formatted = io.qzz.ifly.agychat.ChatStateDecoupler.formatSendErrorMessage(errCode, errMsg)
+                val pending = if (clientMsgId.isNotEmpty()) {
+                    active.pendingWsSends[clientMsgId] ?: session.pendingWsSends[clientMsgId]
+                } else null
                 if (pending != null) {
+                    pending.timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                    pending.timeoutRunnable = null
+                    // If HTTP fallback is already in-flight and has not failed yet, wait for HTTP outcome.
+                    if (pending.httpFallbackDispatched && !pending.httpFailed) {
+                        return@post
+                    }
+                    active.pendingWsSends.remove(clientMsgId)
+                    session.pendingWsSends.remove(clientMsgId)
+                    val formatted = io.qzz.ifly.agychat.ChatStateDecoupler.formatSendErrorMessage(errCode, errMsg)
                     markOptimisticFailed(active, pending.optId, formatted, pending.onError)
                 }
             }
@@ -2317,7 +2345,10 @@ object ChatSessionStore {
             val pending = session.pendingWsSends.remove(k) ?: continue
             pending.timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
             pending.timeoutRunnable = null
-            if (active.optimisticPrompts.any { it.id == pending.optId && it.status == "sending" }) {
+            if (!pending.httpFallbackDispatched &&
+                active.optimisticPrompts.any { it.id == pending.optId && it.status == "sending" }
+            ) {
+                pending.httpFallbackDispatched = true
                 dispatchViaHttpFallback(active, pending)
             }
         }
@@ -2569,7 +2600,23 @@ object ChatSessionStore {
         ensureConnected(session, pageSize)
     }
 
-    fun prependOlder(session: WarmSession, older: List<AgyChatItem>, hasMore: Boolean): Int {
+    fun prependOlder(
+        session: WarmSession,
+        older: List<AgyChatItem>,
+        hasMore: Boolean,
+        expectedOldestSeq: Int? = null
+    ): Int {
+        // Window anchor & monotonicity guard (AND-P1-4): compatible with sparse backend StepIndex
+        // while rejecting stale pages fetched before an around_seq / tail window shift.
+        val prevOldestSeq = session.items.firstOrNull()?.seq
+        if (!io.qzz.ifly.agychat.HistoryPrependGuard.canPrependOlder(
+                currentOldestSeq = prevOldestSeq,
+                expectedBeforeSeq = expectedOldestSeq,
+                olderSeqs = older.map { it.seq }
+            )
+        ) {
+            return 0
+        }
         val existingIds = session.items.map { it.id }.toHashSet()
         val toInsert = older.filter { existingIds.add(it.id) }
         session.hasMore = hasMore

@@ -822,6 +822,14 @@ class ComposerVoiceController(
     }
 
     private fun ensureMicPermissionAndStartOfflineHold() {
+        if (VoiceSessionService.isRunning()) {
+            holdRecordingActive = false
+            dictationCancelArmed = false
+            etMessage.parent?.requestDisallowInterceptTouchEvent(false)
+            btnVoiceDictate.parent?.requestDisallowInterceptTouchEvent(false)
+            Toast.makeText(activity, "语音通话进行中，请先挂断或直接说话", Toast.LENGTH_SHORT).show()
+            return
+        }
         val granted = ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
         if (!granted) {
@@ -835,6 +843,14 @@ class ComposerVoiceController(
 
     private fun startOfflineDictationNow() {
         if (engine.isRunning()) return
+        if (VoiceSessionService.isRunning()) {
+            holdRecordingActive = false
+            dictationCancelArmed = false
+            etMessage.parent?.requestDisallowInterceptTouchEvent(false)
+            btnVoiceDictate.parent?.requestDisallowInterceptTouchEvent(false)
+            Toast.makeText(activity, "语音通话进行中，请先挂断或直接说话", Toast.LENGTH_SHORT).show()
+            return
+        }
         // Mutual exclusion with polish preview and stale draft-undo banner
         barPolishPreview.visibility = View.GONE
         dismissDraftUndoState()

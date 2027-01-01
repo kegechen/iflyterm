@@ -63,6 +63,10 @@ object VoiceprintEnrollSheetHelper {
         onProfileChanged: () -> Unit = {}
     ): BottomSheetDialog? {
         if (activity.isFinishing || activity.isDestroyed) return null
+        if (VoiceSessionService.isRunning()) {
+            Toast.makeText(activity, "请先挂断通话后再录入或试测声纹", Toast.LENGTH_SHORT).show()
+            return null
+        }
         val dp = activity.resources.displayMetrics.density
         fun px(v: Int): Int = (v * dp).toInt()
         val night = ThemeHelper.isNightMode(activity)
@@ -425,6 +429,10 @@ object VoiceprintEnrollSheetHelper {
 
             fun beginEnrollRecording() {
                 if (analyzing || controller.isRecording()) return
+                if (VoiceSessionService.isRunning()) {
+                    Toast.makeText(activity, "请先挂断通话后再录入或试测声纹", Toast.LENGTH_SHORT).show()
+                    return
+                }
                 closeConfirmPending = false
                 autoAdvanceRunnable?.let { mainHandler.removeCallbacks(it) }
                 tvFeedback.visibility = View.GONE
@@ -735,6 +743,10 @@ object VoiceprintEnrollSheetHelper {
 
             fun beginVerifyRecording() {
                 if (analyzing || controller.isRecording()) return
+                if (VoiceSessionService.isRunning()) {
+                    Toast.makeText(activity, "请先挂断通话后再录入或试测声纹", Toast.LENGTH_SHORT).show()
+                    return
+                }
                 btnTest.text = "试测录音中 0.0s（松手或再点结束）"
                 btnTest.background = rippleBg(Color.parseColor("#047857"), Color.TRANSPARENT, 24f)
                 controller.startVerifyTestCapture(

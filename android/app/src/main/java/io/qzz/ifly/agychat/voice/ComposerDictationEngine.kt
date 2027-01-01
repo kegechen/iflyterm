@@ -242,8 +242,7 @@ class ComposerDictationEngine(
             val engine = VoicePluginProvider.createEngine()
             var audioRecord: AudioRecord? = null
             try {
-                val packId = VoiceModelPluginStore.getActivePackId(context)
-                val baseFiles = VoiceModelPluginStore.resolveInstalledFiles(context, packId)
+                val baseFiles = VoiceModelPluginStore.resolveActiveOrFallbackInstalledFiles(context)
                     ?: throw IllegalStateException("离线语音模型未就绪")
                 val cachedHw = VoiceModelPluginStore.getCachedHotwordsFile(context, hostId)
                 engine.initialize(baseFiles.copy(hotwordsFile = cachedHw), 16000)

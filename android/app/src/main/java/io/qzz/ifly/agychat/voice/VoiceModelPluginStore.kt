@@ -1157,9 +1157,22 @@ object VoiceModelPluginStore {
     }
 
     fun hasAnyInstalledPack(context: Context): Boolean {
+        return resolveActiveOrFallbackInstalledFiles(context) != null
+    }
+
+    /**
+     * Resolves the active installed offline ASR pack, falling back to any installed built-in pack
+     * so dictation engine startup stays 100% consistent with [hasAnyInstalledPack].
+     */
+    fun resolveActiveOrFallbackInstalledFiles(context: Context): VoicePluginEngine.InstalledModelFiles? {
         val active = getActivePackId(context)
-        if (active.isNotBlank() && resolveInstalledFiles(context, active) != null) return true
-        return BUILTIN_PACKS.any { resolveInstalledFiles(context, it.id) != null }
+        if (active.isNotBlank()) {
+            resolveInstalledFiles(context, active)?.let { return it }
+        }
+        for (pack in BUILTIN_PACKS) {
+            resolveInstalledFiles(context, pack.id)?.let { return it }
+        }
+        return null
     }
 
     fun installedPackIds(context: Context): Set<String> {
