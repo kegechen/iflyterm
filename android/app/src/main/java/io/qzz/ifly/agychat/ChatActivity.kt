@@ -111,6 +111,7 @@ import io.qzz.ifly.agychat.data.SessionNotifier
 import io.qzz.ifly.agychat.data.SessionRoleSummary
 import io.qzz.ifly.agychat.data.SessionStateHelper
 import io.qzz.ifly.agychat.data.SessionTeamInfo
+import io.qzz.ifly.agychat.data.TabRoundtableState
 import io.qzz.ifly.agychat.databinding.ActivityChatBinding
 import io.qzz.ifly.agychat.databinding.ItemChatAssistantBinding
 import io.qzz.ifly.agychat.databinding.ItemChatToolBinding
@@ -277,6 +278,9 @@ class ChatActivity : AppCompatActivity() {
     private var activeBtwSheet: BottomSheetDialog? = null
     private var activeSessionFilesSheet: BottomSheetDialog? = null
     private var returnToLatestJob: Job? = null
+    private var chatRoundtableChip: TextView? = null
+    private var openingRoundtableId: String = ""
+    private var openRoundtableJob: Job? = null
 
     private data class FedAlertCardState(
         val info: FedUiHelper.RecoveryInfo,
@@ -677,6 +681,7 @@ class ChatActivity : AppCompatActivity() {
             hostTagProvider = { HostTag(boundHostId, boundEpoch) },
             expandedToolIds = warmSession.expandedToolIds,
             expandedThinkingIds = warmSession.expandedThinkingIds,
+            expandedRoundtableMsgIds = warmSession.expandedRoundtableMsgIds,
             inlineAudioPlayer = inlineAudioPlayer,
             selectionController = selectionController,
             onSaveAudioFile = { remotePath, fileName -> showAudioDownloadSheet(remotePath, fileName) },
@@ -697,7 +702,8 @@ class ChatActivity : AppCompatActivity() {
             onUserLongPress = { item -> showUserMessageMenu(item) },
             onOptimisticClick = { opt -> handleOptimisticTap(opt) },
             onLoadMoreClick = { loadOlderMessages() },
-            protocolParseContextProvider = { buildAgentProtocolParseContext() }
+            protocolParseContextProvider = { buildAgentProtocolParseContext() },
+            onEnterRoundtable = { rtId, onNotFound -> openRoundtableRoomById(rtId, onNotFound) }
         ).apply {
             onTogglePlanSteps = {
                 if (!isFinishing && !isDestroyed && ::warmSession.isInitialized) {
@@ -1728,8 +1734,14 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun showUserMessageMenu(item: AgyChatItem) {
+        val isRoundtable = item.roundtableMeta != null || AgentProtocolParser.looksLikeLegacyRoundtableText(item.content)
         val parsed = ChatQuoteHelper.extractAll(item.content)
-        val copyText = parsed.bodyText.ifBlank { if (parsed.isVoice) "" else item.content }
+        val rawCopyText = parsed.bodyText.ifBlank { if (parsed.isVoice) "" else item.content }
+        val copyText = if (isRoundtable) {
+            AgentProtocolParser.sanitizeRoundtableText(item.content).ifBlank { rawCopyText }
+        } else {
+            rawCopyText
+        }
         val opts = mutableListOf(
             ThemeHelper.SheetAction("复制内容") { copyToClipboard(copyText) },
             ThemeHelper.SheetAction("自由选字 / 分享卡片", "划选任意片段或生成分享卡片") {
@@ -1743,9 +1755,23 @@ class ChatActivity : AppCompatActivity() {
                 )
             }
         )
+        if (isRoundtable) {
+            val rtParsed = AgentProtocolParser.parse(
+                AgentProtocolMessageInput(role = item.role, text = item.content, roundtableMeta = item.roundtableMeta),
+                buildAgentProtocolParseContext()
+            )
+            val rtId = rtParsed?.roundtableId.orEmpty()
+            if (rtId.isNotBlank()) {
+                opts.add(0, ThemeHelper.SheetAction("进入圆桌会议室", "查看完整讨论进度、投票明细与结论卡") {
+                    openRoundtableRoomById(rtId)
+                })
+            }
+        }
         if (activeSessionKind == "main" && boundPid > 0L) {
             opts.add(ThemeHelper.SheetAction("引用回复") { quoteChatItem(item) })
-            opts.add(ThemeHelper.SheetAction("放回输入框重新编辑") { restoreMessageToInput(item.content) })
+            if (!isRoundtable) {
+                opts.add(ThemeHelper.SheetAction("放回输入框重新编辑") { restoreMessageToInput(item.content) })
+            }
         }
         ThemeHelper.showActionSheet(
             context = this,
@@ -5245,6 +5271,9 @@ class ChatActivity : AppCompatActivity() {
         activeSessionFilesSheet = null
         returnToLatestJob?.cancel()
         returnToLatestJob = null
+        openRoundtableJob?.cancel()
+        openRoundtableJob = null
+        openingRoundtableId = ""
         bumpHistoryWindowGenAndCancelLoadOlder()
         resetFedTransientState()
         inlineVoiceComposerEditMode = false
@@ -5329,7 +5358,11 @@ class ChatActivity : AppCompatActivity() {
         updatePendingAuthPromptUi(null)
         ensureSlashCatalogLoaded(forceRefresh = false)
         updateSlashSuggestions()
-        adapter.rebindSessionSets(nextSession.expandedToolIds, nextSession.expandedThinkingIds)
+        adapter.rebindSessionSets(
+            nextSession.expandedToolIds,
+            nextSession.expandedThinkingIds,
+            nextSession.expandedRoundtableMsgIds
+        )
         adapter.replaceAll(emptyList(), emptyList(), hasMore = false, typing = false)
 
         ChatSessionStore.attach(nextSession, pageSize, sessionListener)
@@ -5482,6 +5515,9 @@ class ChatActivity : AppCompatActivity() {
         activeSessionFilesSheet = null
         returnToLatestJob?.cancel()
         returnToLatestJob = null
+        openRoundtableJob?.cancel()
+        openRoundtableJob = null
+        openingRoundtableId = ""
         bumpHistoryWindowGenAndCancelLoadOlder()
         floatingNavDock?.destroy()
         floatingNavDock = null
@@ -7105,6 +7141,9 @@ class ChatActivity : AppCompatActivity() {
         activeSessionFilesSheet = null
         returnToLatestJob?.cancel()
         returnToLatestJob = null
+        openRoundtableJob?.cancel()
+        openRoundtableJob = null
+        openingRoundtableId = ""
         bumpHistoryWindowGenAndCancelLoadOlder()
         resetFedTransientState()
         inlineVoiceComposerEditMode = false
@@ -7171,6 +7210,9 @@ class ChatActivity : AppCompatActivity() {
         activeSessionFilesSheet = null
         returnToLatestJob?.cancel()
         returnToLatestJob = null
+        openRoundtableJob?.cancel()
+        openRoundtableJob = null
+        openingRoundtableId = ""
         bumpHistoryWindowGenAndCancelLoadOlder()
         updateTeamBadgeUi()
         updateHistoryWindowBanner()
@@ -7220,7 +7262,11 @@ class ChatActivity : AppCompatActivity() {
         updatePendingAuthPromptUi(null)
         ensureSlashCatalogLoaded(forceRefresh = false)
         updateSlashSuggestions()
-        adapter.rebindSessionSets(nextSession.expandedToolIds, nextSession.expandedThinkingIds)
+        adapter.rebindSessionSets(
+            nextSession.expandedToolIds,
+            nextSession.expandedThinkingIds,
+            nextSession.expandedRoundtableMsgIds
+        )
         adapter.replaceAll(emptyList(), emptyList(), hasMore = false, typing = false)
 
         ChatSessionStore.attach(nextSession, pageSize, sessionListener)
@@ -8053,7 +8099,8 @@ class ChatActivity : AppCompatActivity() {
             binding.viewChatChipsBottomHairline.visibility = View.GONE
             return
         }
-        val anyChipVisible = binding.tvChatRoleBadge.visibility == View.VISIBLE ||
+        val anyChipVisible = chatRoundtableChip?.visibility == View.VISIBLE ||
+            binding.tvChatRoleBadge.visibility == View.VISIBLE ||
             binding.llChatAliasChip.visibility == View.VISIBLE ||
             binding.tvChatFedBadge.visibility == View.VISIBLE ||
             binding.tvChatTaskBadge.visibility == View.VISIBLE ||
@@ -8394,12 +8441,209 @@ class ChatActivity : AppCompatActivity() {
         syncChatChipsBarVisibility()
     }
 
+    private fun resolveCurrentRoundtableState(): TabRoundtableState {
+        if (activeSessionKind != "main") return TabRoundtableState(inRoundtable = false)
+        if (::warmSession.isInitialized && (warmSession.roundtableStateSynced || (warmSession.inRoundtable && warmSession.activeRoundtableId.isNotBlank()))) {
+            val active = warmSession.inRoundtable && warmSession.activeRoundtableId.isNotBlank()
+            return TabRoundtableState(
+                inRoundtable = active,
+                activeRoundtableId = if (active) warmSession.activeRoundtableId else "",
+                activeRoundtableCount = if (active) warmSession.activeRoundtableCount.coerceAtLeast(1) else 0,
+                roundtableTopic = if (active) warmSession.roundtableTopic else "",
+                roundtableRound = if (active) warmSession.roundtableRound else 0,
+                roundtableMaxRounds = if (active) warmSession.roundtableMaxRounds else 0,
+                roundtablePhase = if (active) warmSession.roundtablePhase else "",
+                roundtableSeatState = if (active) warmSession.roundtableSeatState else ""
+            )
+        }
+        val cached = ChatSessionStore.getCachedConversations(boundHostId) ?: return TabRoundtableState(inRoundtable = false)
+        val cid = rootConversationId.trim().ifBlank { conversationId.trim() }
+        val pid = if (boundPid > 0L) boundPid else rootBoundPid
+        if (cid.isNotEmpty() || pid > 0L) {
+            val matchedTab = cached.tabs.firstOrNull { t ->
+                (cid.isNotEmpty() && t.conversationId == cid) || (pid > 0L && t.wtPid == pid)
+            }
+            if (matchedTab != null) return matchedTab.roundtableState()
+        }
+        if (cid.isNotEmpty()) {
+            val matchedConv = cached.conversations.firstOrNull { it.conversationId == cid }
+            if (matchedConv != null) return matchedConv.roundtableState()
+        }
+        return TabRoundtableState(inRoundtable = false)
+    }
+
+    private fun ensureChatRoundtableChip(): TextView? {
+        chatRoundtableChip?.let { return it }
+        if (!::binding.isInitialized) return null
+        val chipsRow = binding.hsvChatChips.getChildAt(0) as? LinearLayout ?: return null
+        val dp = resources.displayMetrics.density
+        val night = ThemeHelper.isNightMode(this)
+        val fgColor = Color.parseColor(if (night) "#A5B4FC" else "#4338CA")
+        val bgColor = Color.parseColor(if (night) "#1E1B4B" else "#EEF2FF")
+        val borderColor = Color.parseColor(if (night) "#4338CA" else "#C7D2FE")
+        val rippleColor = Color.argb(if (night) 48 else 32, Color.red(fgColor), Color.green(fgColor), Color.blue(fgColor))
+        val pillShape = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 999f * dp
+            setColor(bgColor)
+            setStroke((1 * dp).toInt().coerceAtLeast(1), borderColor)
+        }
+        val pillMask = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 999f * dp
+            setColor(Color.WHITE)
+        }
+        val pillRipple = RippleDrawable(ColorStateList.valueOf(rippleColor), pillShape, pillMask)
+        val insetV = (10 * dp).toInt()
+        val tv = TextView(this).apply {
+            textSize = 10.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(fgColor)
+            includeFontPadding = false
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = (44 * dp).toInt()
+            // InsetDrawable before setPadding preserves 44dp touch target without inflating Row 3 height
+            background = InsetDrawable(pillRipple, 0, insetV, 0, insetV)
+            setPadding((8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt())
+            isClickable = true
+            isFocusable = true
+            visibility = View.GONE
+            UiFormatHelper.applyTintedChipStartIcon(
+                this,
+                R.drawable.ic_roundtable,
+                fgColor,
+                sizeDp = 12f,
+                gapDp = 4f
+            )
+        }
+        chipsRow.addView(
+            tv,
+            0,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = (6 * dp).toInt()
+            }
+        )
+        chatRoundtableChip = tv
+        return tv
+    }
+
+    private fun updateRoundtableChipUi() {
+        if (!::binding.isInitialized) return
+        val rtState = resolveCurrentRoundtableState()
+        if (!rtState.inRoundtable || rtState.activeRoundtableId.isBlank()) {
+            chatRoundtableChip?.visibility = View.GONE
+            return
+        }
+        val chip = ensureChatRoundtableChip() ?: return
+        val roundPart = if (rtState.roundtableRound > 0) {
+            val maxR = rtState.roundtableMaxRounds.coerceAtLeast(rtState.roundtableRound)
+            "第 ${rtState.roundtableRound}/$maxR 轮"
+        } else {
+            "回圆桌"
+        }
+        val extraPart = if (rtState.activeRoundtableCount > 1) " +${rtState.activeRoundtableCount - 1}" else ""
+        chip.text = "会议中 · $roundPart$extraPart ›"
+        val cleanTopic = AgentProtocolParser.sanitizeRoundtableText(rtState.roundtableTopic)
+        chip.contentDescription = if (cleanTopic.isNotBlank()) {
+            "当前会话正在参与圆桌会议「$cleanTopic」，点击进入圆桌"
+        } else {
+            "当前会话正在参与圆桌会议，点击进入圆桌"
+        }
+        val targetRtId = rtState.activeRoundtableId
+        chip.setOnClickListener { openRoundtableRoomById(targetRtId) }
+        chip.visibility = View.VISIBLE
+    }
+
+    private fun applyAdoptedRoundtableConsensus(text: String) {
+        if (isFinishing || isDestroyed) return
+        val clean = AgentProtocolParser.sanitizeRoundtableText(text).ifBlank { text.trim() }
+        if (clean.isBlank()) return
+        val canFillInput = activeSessionKind == "main" &&
+            (boundPid > 0L || isCurrentAStudioSession()) &&
+            ::binding.isInitialized &&
+            binding.etMessage.isEnabled
+        if (canFillInput) {
+            binding.etMessage.setText(clean)
+            binding.etMessage.setSelection(clean.length)
+            binding.etMessage.requestFocus()
+            Toast.makeText(this, "已将圆桌共识填入输入框", Toast.LENGTH_SHORT).show()
+        } else {
+            copyToClipboard(clean)
+            Toast.makeText(this, "当前会话不可直接输入，已复制圆桌共识到剪贴板", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun openRoundtableRoomById(roundtableId: String, onNotFoundFallback: (() -> Unit)? = null) {
+        if (isFinishing || isDestroyed) return
+        val rtId = roundtableId.trim()
+        if (rtId.isEmpty()) {
+            Toast.makeText(this, "未找到关联的圆桌记录", Toast.LENGTH_SHORT).show()
+            onNotFoundFallback?.invoke()
+            return
+        }
+        if (openingRoundtableId == rtId && openRoundtableJob?.isActive == true) return
+        val app = AgyChatApp.instance
+        if (app.getActiveHostId() != boundHostId || app.currentHostEpoch() != boundEpoch) return
+        val reqTag = HostTag(boundHostId, boundEpoch)
+        openingRoundtableId = rtId
+        openRoundtableJob?.cancel()
+        openRoundtableJob = scope.launch {
+            try {
+                val record = withContext(Dispatchers.IO) {
+                    app.api.getRoundtable(rtId, hostTag = reqTag)
+                }
+                if (isFinishing || isDestroyed ||
+                    app.getActiveHostId() != reqTag.hostId ||
+                    app.currentHostEpoch() != reqTag.epoch
+                ) {
+                    return@launch
+                }
+                Wave3RoundtableSheetHelper.showRoundtableRoomSheet(
+                    activity = this@ChatActivity,
+                    scope = scope,
+                    initial = record,
+                    onAdoptConsensus = { consensusText -> applyAdoptedRoundtableConsensus(consensusText) }
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                if (t is HostSwitchingException) return@launch
+                if (isFinishing || isDestroyed ||
+                    app.getActiveHostId() != reqTag.hostId ||
+                    app.currentHostEpoch() != reqTag.epoch
+                ) {
+                    return@launch
+                }
+                val errMsg = t.message.orEmpty()
+                val isNotFound = errMsg.contains("404") ||
+                    errMsg.contains("not found", ignoreCase = true) ||
+                    errMsg.contains("不存在")
+                if (isNotFound) {
+                    Toast.makeText(this@ChatActivity, "该圆桌记录已归档或不存在，已在当前会话展开内容", Toast.LENGTH_SHORT).show()
+                    onNotFoundFallback?.invoke()
+                } else {
+                    Toast.makeText(this@ChatActivity, "打开圆桌失败：${errMsg.ifBlank { "网络异常" }}", Toast.LENGTH_SHORT).show()
+                }
+            } finally {
+                if (openingRoundtableId == rtId) {
+                    openingRoundtableId = ""
+                }
+            }
+        }
+    }
+
     private fun updateTeamBadgeUi() {
         if (!::binding.isInitialized) return
         updateRoleBadgeUi()
         updateAliasBadgeUi()
         if (activeSessionKind != "main") {
             currentTeamInfo = null
+            chatRoundtableChip?.visibility = View.GONE
             binding.tvChatFedBadge.visibility = View.GONE
             binding.llFedTurnBanner.visibility = View.GONE
             binding.tvChatTaskBadge.visibility = View.GONE
@@ -8409,6 +8653,7 @@ class ChatActivity : AppCompatActivity() {
             syncHeaderBadgeTicker(false)
             return
         }
+        updateRoundtableChipUi()
         updateFedHeaderUi()
         val activeTasks = resolveActiveTasksForHeader()
         if (activeTasks.isNotEmpty()) {
@@ -10661,6 +10906,7 @@ class ChatMessageAdapter(
     private val hostTagProvider: () -> HostTag,
     private var expandedToolIds: MutableSet<String>,
     private var expandedThinkingIds: MutableSet<String>,
+    private var expandedRoundtableMsgIds: MutableSet<String> = mutableSetOf(),
     private val inlineAudioPlayer: ChatInlineAudioPlayer,
     private val selectionController: SelectionActionController,
     private val onSaveAudioFile: (String, String) -> Unit,
@@ -10676,7 +10922,8 @@ class ChatMessageAdapter(
     private val onUserLongPress: (AgyChatItem) -> Unit,
     private val onOptimisticClick: (OptimisticPrompt) -> Unit,
     private val onLoadMoreClick: () -> Unit,
-    private val protocolParseContextProvider: () -> AgentProtocolParseContext = { AgentProtocolParseContext() }
+    private val protocolParseContextProvider: () -> AgentProtocolParseContext = { AgentProtocolParseContext() },
+    private val onEnterRoundtable: (String, () -> Unit) -> Unit = { _, _ -> }
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
     private var canQuote: Boolean = false
@@ -10762,10 +11009,12 @@ class ChatMessageAdapter(
 
     fun rebindSessionSets(
         toolIds: MutableSet<String>,
-        thinkingIds: MutableSet<String>
+        thinkingIds: MutableSet<String>,
+        roundtableIds: MutableSet<String> = mutableSetOf()
     ) {
         expandedToolIds = toolIds
         expandedThinkingIds = thinkingIds
+        expandedRoundtableMsgIds = roundtableIds
         expandedProtocolIds.clear()
         seqCardStates.clear()
     }
@@ -10808,6 +11057,9 @@ class ChatMessageAdapter(
         }
     }
 
+    private fun roundtableExpandKey(item: AgyChatItem): String =
+        item.id.ifBlank { "rt_seq:${item.seq}:${item.role}" }
+
     private fun parseProtocolText(
         role: String,
         rawContent: String,
@@ -10827,8 +11079,29 @@ class ChatMessageAdapter(
         return AgentProtocolParser.parse(input, ctx)
     }
 
-    private fun parseProtocolItem(item: AgyChatItem, ctx: AgentProtocolParseContext): ParsedAgentProtocolMessage? =
-        parseProtocolText(item.role, item.content, ctx)
+    private fun parseProtocolItem(item: AgyChatItem, ctx: AgentProtocolParseContext): ParsedAgentProtocolMessage? {
+        if (item.roundtableMeta != null) {
+            return AgentProtocolParser.parse(
+                AgentProtocolMessageInput(
+                    role = item.role,
+                    text = item.content,
+                    roundtableMeta = item.roundtableMeta
+                ),
+                ctx
+            )
+        }
+        if (item.role.equals("assistant", ignoreCase = true)) {
+            if (!AgentProtocolParser.looksLikeLegacyRoundtableText(item.content)) return null
+            return AgentProtocolParser.parse(
+                AgentProtocolMessageInput(
+                    role = item.role,
+                    text = item.content
+                ),
+                ctx
+            )
+        }
+        return parseProtocolText(item.role, item.content, ctx)
+    }
 
     fun computeRealUserAdapterPositions(): List<Int> {
         val out = ArrayList<Int>()
@@ -10837,7 +11110,9 @@ class ChatMessageAdapter(
         for (i in displayRows.indices) {
             val row = displayRows[i]
             if (row is DisplayRow.Single && row.item.role == "user") {
-                if (parseProtocolItem(row.item, ctx) == null) {
+                if (!RoundtableV2Logic.isRoundtablePromptChatItem(row.item) &&
+                    parseProtocolItem(row.item, ctx) == null
+                ) {
                     out.add(headerOffset + i)
                 }
             }
@@ -10862,7 +11137,14 @@ class ChatMessageAdapter(
         val row = displayRows[rowIdx] as? DisplayRow.Single ?: return false
         val item = row.item
         val ctx = protocolParseContextProvider()
-        if (parseProtocolItem(item, ctx) == null) return false
+        val parsed = parseProtocolItem(item, ctx) ?: return false
+        if (parsed.isRoundtable) {
+            val rtKey = roundtableExpandKey(item)
+            if (expandedRoundtableMsgIds.contains(rtKey)) return false
+            expandedRoundtableMsgIds.add(rtKey)
+            notifyItemChanged(adapterPos)
+            return true
+        }
         val protoKey = "${item.id}:${item.content.hashCode()}"
         if (expandedProtocolIds[protoKey] == true) return false
         setProtocolExpanded(protoKey, true)
@@ -10946,6 +11228,9 @@ class ChatMessageAdapter(
         fun itemMatches(it: AgyChatItem): Boolean {
             if (containsAll(it.content)) return true
             if (containsAll(it.thinking)) return true
+            it.roundtableMeta?.let { meta ->
+                if (containsAll(meta.topic) || containsAll(meta.summary)) return true
+            }
             for (t in it.tools) {
                 val combined = buildString {
                     if (t.name.isNotEmpty()) append(t.name).append(' ')
@@ -11422,14 +11707,39 @@ class ChatMessageAdapter(
                         is UserVH -> {
                             val protoCtx = protocolParseContextProvider()
                             val protoMsg = parseProtocolItem(item, protoCtx)
+                            val isRoundtableCard = protoMsg?.isRoundtable == true
+                            val rtKey = if (isRoundtableCard) roundtableExpandKey(item) else ""
                             val protoKey = "${item.id}:${item.content.hashCode()}"
+                            val isExpanded = when {
+                                protoMsg == null -> false
+                                isRoundtableCard -> expandedRoundtableMsgIds.contains(rtKey)
+                                else -> expandedProtocolIds[protoKey] == true
+                            }
                             holder.bindReal(
                                 item = item,
                                 scope = scope,
                                 hostTag = hostTagProvider(),
                                 protocolMessage = protoMsg,
-                                protocolExpanded = protoMsg != null && expandedProtocolIds[protoKey] == true,
-                                onProtocolToggleExpanded = { exp -> setProtocolExpanded(protoKey, exp) },
+                                protocolExpanded = isExpanded,
+                                onProtocolToggleExpanded = { exp ->
+                                    if (isRoundtableCard) {
+                                        if (exp) expandedRoundtableMsgIds.add(rtKey) else expandedRoundtableMsgIds.remove(rtKey)
+                                    } else {
+                                        setProtocolExpanded(protoKey, exp)
+                                    }
+                                },
+                                onEnterRoundtable = if (isRoundtableCard) {
+                                    { rtId ->
+                                        onEnterRoundtable(rtId) {
+                                            if (expandedRoundtableMsgIds.add(rtKey)) {
+                                                val pos = holder.bindingAdapterPosition
+                                                if (pos != RecyclerView.NO_POSITION) notifyItemChanged(pos)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    null
+                                },
                                 onCopyRawText = onCopyText,
                                 onPreviewImage = onPreviewImage,
                                 onOpenUrl = onOpenUrl,
@@ -11438,30 +11748,58 @@ class ChatMessageAdapter(
                                 onUserLongPress = onUserLongPress
                             )
                         }
-                        is AssistantVH -> holder.bind(
-                            item = item,
-                            markwon = markwon,
-                            segmentSplitter = ::cachedSplitSegments,
-                            markdownApplier = ::applyCachedMarkdown,
-                            seqDiagramParser = ::cachedParseSequenceDiagram,
-                            seqCardStateProvider = ::getOrCreateSeqCardState,
-                            scope = scope,
-                            hostTag = hostTagProvider(),
-                            expandedSet = expandedThinkingIds,
-                            canQuote = canQuote,
-                            selectionController = selectionController,
-                            onDownloadFile = onDownloadFile,
-                            onPreviewImage = onPreviewImage,
-                            onOpenUrl = onOpenUrl,
-                            onCopyText = onCopyText,
-                            onFreeSelectText = onFreeSelectText,
-                            onQuoteItem = onQuoteItem,
-                            onShareReply = onShareReply,
-                            inlineAudioPlayer = inlineAudioPlayer,
-                            onSaveAudioFile = onSaveAudioFile,
-                            fileCardsVersion = fileCardsVersion,
-                            onFileCardBound = { boundFileCardSeen = true }
-                        )
+                        is AssistantVH -> {
+                            val rtMsg = parseProtocolItem(item, protocolParseContextProvider())
+                                ?.takeIf { it.isRoundtable }
+                            if (rtMsg != null) {
+                                val rtKey = roundtableExpandKey(item)
+                                holder.bindRoundtable(
+                                    item = item,
+                                    roundtableMessage = rtMsg,
+                                    expanded = expandedRoundtableMsgIds.contains(rtKey),
+                                    markdownApplier = ::applyCachedMarkdown,
+                                    selectionController = selectionController,
+                                    onToggleExpanded = { exp ->
+                                        if (exp) expandedRoundtableMsgIds.add(rtKey) else expandedRoundtableMsgIds.remove(rtKey)
+                                    },
+                                    onEnterRoundtable = { rtId ->
+                                        onEnterRoundtable(rtId) {
+                                            if (expandedRoundtableMsgIds.add(rtKey)) {
+                                                val pos = holder.bindingAdapterPosition
+                                                if (pos != RecyclerView.NO_POSITION) notifyItemChanged(pos)
+                                            }
+                                        }
+                                    },
+                                    onOpenUrl = onOpenUrl,
+                                    onCopyText = onCopyText
+                                )
+                            } else {
+                                holder.bind(
+                                    item = item,
+                                    markwon = markwon,
+                                    segmentSplitter = ::cachedSplitSegments,
+                                    markdownApplier = ::applyCachedMarkdown,
+                                    seqDiagramParser = ::cachedParseSequenceDiagram,
+                                    seqCardStateProvider = ::getOrCreateSeqCardState,
+                                    scope = scope,
+                                    hostTag = hostTagProvider(),
+                                    expandedSet = expandedThinkingIds,
+                                    canQuote = canQuote,
+                                    selectionController = selectionController,
+                                    onDownloadFile = onDownloadFile,
+                                    onPreviewImage = onPreviewImage,
+                                    onOpenUrl = onOpenUrl,
+                                    onCopyText = onCopyText,
+                                    onFreeSelectText = onFreeSelectText,
+                                    onQuoteItem = onQuoteItem,
+                                    onShareReply = onShareReply,
+                                    inlineAudioPlayer = inlineAudioPlayer,
+                                    onSaveAudioFile = onSaveAudioFile,
+                                    fileCardsVersion = fileCardsVersion,
+                                    onFileCardBound = { boundFileCardSeen = true }
+                                )
+                            }
+                        }
                         is ToolVH -> holder.bind(item, expandedToolIds, onCopyText) { t, txt ->
                             onFreeSelectText(t, txt, 0L, "", false, "", null)
                         }
@@ -11785,6 +12123,7 @@ class ChatMessageAdapter(
             protocolMessage: ParsedAgentProtocolMessage? = null,
             protocolExpanded: Boolean = false,
             onProtocolToggleExpanded: ((Boolean) -> Unit)? = null,
+            onEnterRoundtable: ((String) -> Unit)? = null,
             onCopyRawText: ((String) -> Unit)? = null,
             onPreviewImage: (String, List<String>) -> Unit,
             onOpenUrl: (String) -> Unit,
@@ -11797,7 +12136,7 @@ class ChatMessageAdapter(
                 val isDark = ThemeHelper.isNightMode(ctx)
                 b.llUserBubbleGroup.visibility = View.GONE
                 b.boxUserProtocolCard.visibility = View.VISIBLE
-                val renderKey = "${item.id}:${item.content.hashCode()}:${protocolMessage.title}:${protocolMessage.badgeLabel}:$isDark:$protocolExpanded"
+                val renderKey = "${item.id}:${item.content.hashCode()}:${protocolMessage.isRoundtable}:${protocolMessage.roundtableId}:${protocolMessage.title}:${protocolMessage.badgeLabel}:${protocolMessage.roundtablePhaseLabel}:$isDark:$protocolExpanded"
                 if (boundProtocolKey != renderKey || b.boxUserProtocolCard.childCount == 0) {
                     boundProtocolKey = renderKey
                     b.boxUserProtocolCard.removeAllViews()
@@ -11806,7 +12145,7 @@ class ChatMessageAdapter(
                         parsed = protocolMessage,
                         initiallyExpanded = protocolExpanded,
                         onToggleExpanded = { exp ->
-                            boundProtocolKey = "${item.id}:${item.content.hashCode()}:${protocolMessage.title}:${protocolMessage.badgeLabel}:$isDark:$exp"
+                            boundProtocolKey = "${item.id}:${item.content.hashCode()}:${protocolMessage.isRoundtable}:${protocolMessage.roundtableId}:${protocolMessage.title}:${protocolMessage.badgeLabel}:${protocolMessage.roundtablePhaseLabel}:$isDark:$exp"
                             onProtocolToggleExpanded?.invoke(exp)
                         },
                         onPathClick = { path ->
@@ -11824,20 +12163,26 @@ class ChatMessageAdapter(
                             }
                         },
                         onCopyRaw = { raw ->
-                            if (onCopyRawText != null) onCopyRawText(item.content)
+                            val toCopy = if (protocolMessage.isRoundtable) protocolMessage.bodyText else item.content
+                            if (onCopyRawText != null) onCopyRawText(toCopy)
                             else {
                                 val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                cm?.setPrimaryClip(ClipData.newPlainText("Agent Protocol", raw))
-                                Toast.makeText(ctx, "已复制原始协议文本", Toast.LENGTH_SHORT).show()
+                                cm?.setPrimaryClip(ClipData.newPlainText("Agent Protocol", if (protocolMessage.isRoundtable) toCopy else raw))
+                                Toast.makeText(ctx, "已复制文本", Toast.LENGTH_SHORT).show()
                             }
-                        }
+                        },
+                        onEnterRoundtable = onEnterRoundtable
                     )
                     val longClick = View.OnLongClickListener {
                         onUserLongPress(item)
                         true
                     }
                     cardView.setOnLongClickListener(longClick)
-                    (cardView as? ViewGroup)?.getChildAt(0)?.setOnLongClickListener(longClick)
+                    val vg = cardView as? ViewGroup
+                    vg?.getChildAt(0)?.setOnLongClickListener(longClick)
+                    if (protocolMessage.isRoundtable) {
+                        vg?.getChildAt(1)?.setOnLongClickListener(longClick)
+                    }
                     b.boxUserProtocolCard.addView(
                         cardView,
                         FrameLayout.LayoutParams(
@@ -12035,6 +12380,9 @@ class ChatMessageAdapter(
         private var boundCardRefs: List<ChatFileExtractor.FileRef> = emptyList()
         private var boundMessageImagePaths: List<String> = emptyList()
         private var pendingContentBind: (() -> Unit)? = null
+        private val assistantBubbleView: View? = b.root.getChildAt(0)
+        private var roundtableCardHost: FrameLayout? = null
+        private var boundRoundtableKey: String = ""
 
         private fun viewTreeHasSelection(v: View): Boolean {
             if (v is TextView && v.hasSelection()) return true
@@ -12066,6 +12414,104 @@ class ChatMessageAdapter(
             pendingContentBind = null
             boundItemId = ""
             boundContentKey = ""
+            boundRoundtableKey = ""
+            roundtableCardHost?.removeAllViews()
+            roundtableCardHost?.visibility = View.GONE
+            assistantBubbleView?.visibility = View.VISIBLE
+            controller.detach(b.tvAssistantContent)
+            controller.detach(b.tvThinkingBody)
+            detachSelectionViewsInTree(b.llAssistantBlocks, controller)
+        }
+
+        fun bindRoundtable(
+            item: AgyChatItem,
+            roundtableMessage: ParsedAgentProtocolMessage,
+            expanded: Boolean,
+            markdownApplier: (TextView, String) -> Unit,
+            selectionController: SelectionActionController,
+            onToggleExpanded: (Boolean) -> Unit,
+            onEnterRoundtable: (String) -> Unit,
+            onOpenUrl: (String) -> Unit,
+            onCopyText: (String) -> Unit
+        ) {
+            val ctx = b.root.context
+            val isDark = ThemeHelper.isNightMode(ctx)
+            val renderKey = "${item.id}:${item.content.hashCode()}:${roundtableMessage.roundtableId}:${roundtableMessage.title}:${roundtableMessage.roundtablePhaseLabel}:$isDark:$expanded"
+            if (boundItemId != item.id) {
+                pendingContentBind = null
+                boundContentKey = ""
+                controllerDetachAll(selectionController)
+                boundItemId = item.id
+            }
+            assistantBubbleView?.visibility = View.GONE
+            val host = roundtableCardHost ?: FrameLayout(ctx).also { frame ->
+                b.root.addView(
+                    frame,
+                    0,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                )
+                roundtableCardHost = frame
+            }
+            host.visibility = View.VISIBLE
+            if (boundRoundtableKey == renderKey && host.childCount > 0) {
+                return
+            }
+            boundRoundtableKey = renderKey
+            host.removeAllViews()
+            val cleanBody = roundtableMessage.bodyText
+            val cardView = AgentProtocolCardViewHelper.createProtocolCardView(
+                context = ctx,
+                parsed = roundtableMessage,
+                initiallyExpanded = expanded,
+                onToggleExpanded = { exp ->
+                    boundRoundtableKey = "${item.id}:${item.content.hashCode()}:${roundtableMessage.roundtableId}:${roundtableMessage.title}:${roundtableMessage.roundtablePhaseLabel}:$isDark:$exp"
+                    onToggleExpanded(exp)
+                },
+                onPathClick = { path ->
+                    val trimmedPath = path.trim()
+                    if (AgentProtocolParser.isAbsoluteClickablePath(trimmedPath)) {
+                        onOpenUrl(trimmedPath)
+                    } else {
+                        onCopyText(trimmedPath)
+                    }
+                },
+                onEnterRoundtable = onEnterRoundtable,
+                expandedContentViewProvider = {
+                    SelectionAwareTextView(ctx).apply {
+                        setTextColor(ContextCompat.getColor(ctx, R.color.text_primary))
+                        highlightColor = ContextCompat.getColor(ctx, R.color.text_highlight)
+                        textSize = 14f
+                        setLineSpacing(0f, 1.3f)
+                        setTextIsSelectable(true)
+                        markdownApplier(this, cleanBody)
+                        UiFormatHelper.applyAliasMentionSpans(this, onUserBubble = false)
+                        SelectableLinkMovementMethod.applyTo(this, onOpenUrl)
+                    }
+                }
+            )
+            val copyCleanLongClick = View.OnLongClickListener {
+                if (cleanBody.isNotBlank()) {
+                    onCopyText(cleanBody)
+                }
+                true
+            }
+            cardView.setOnLongClickListener(copyCleanLongClick)
+            val vg = cardView as? ViewGroup
+            vg?.getChildAt(0)?.setOnLongClickListener(copyCleanLongClick)
+            vg?.getChildAt(1)?.setOnLongClickListener(copyCleanLongClick)
+            host.addView(
+                cardView,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+
+        private fun controllerDetachAll(controller: SelectionActionController) {
             controller.detach(b.tvAssistantContent)
             controller.detach(b.tvThinkingBody)
             detachSelectionViewsInTree(b.llAssistantBlocks, controller)
@@ -12245,6 +12691,12 @@ class ChatMessageAdapter(
             fileCardsVersion: Long = 0L,
             onFileCardBound: () -> Unit = {}
         ) {
+            if (boundRoundtableKey.isNotEmpty() || (roundtableCardHost?.childCount ?: 0) > 0) {
+                boundRoundtableKey = ""
+                roundtableCardHost?.removeAllViews()
+                roundtableCardHost?.visibility = View.GONE
+            }
+            assistantBubbleView?.visibility = View.VISIBLE
             // Defer streaming re-bind on the same message while user has an active selection
             if (boundItemId == item.id && hasActiveSelection()) {
                 pendingContentBind = {

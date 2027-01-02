@@ -362,6 +362,29 @@ data class ResumeMetaView(
     }
 }
 
+data class TabRoundtableState(
+    val inRoundtable: Boolean = false,
+    val activeRoundtableId: String = "",
+    val activeRoundtableCount: Int = 0,
+    val roundtableTopic: String = "",
+    val roundtableRound: Int = 0,
+    val roundtableMaxRounds: Int = 0,
+    val roundtablePhase: String = "",
+    val roundtableSeatState: String = ""
+)
+
+data class RoundtableChatMeta(
+    val roundtableId: String = "",
+    val topic: String = "",
+    val round: Int = 0,
+    val maxRounds: Int = 0,
+    val phaseLabel: String = "",
+    val seatId: String = "",
+    val kind: String = "", // "prompt" | "reply"
+    val summary: String = "",
+    val collapsedByDefault: Boolean = true
+)
+
 data class AgyTabSummary(
     val wtPid: Long,
     val agyPid: Long,
@@ -401,9 +424,28 @@ data class AgyTabSummary(
     val resumeArgs: String = "",
     val resumeArgsList: List<String> = emptyList(),
     val resumeCmdSource: String = "",
-    val resumeLocked: Boolean = false
+    val resumeLocked: Boolean = false,
+    val inRoundtable: Boolean = false,
+    val activeRoundtableId: String = "",
+    val activeRoundtableCount: Int = 0,
+    val roundtableTopic: String = "",
+    val roundtableRound: Int = 0,
+    val roundtableMaxRounds: Int = 0,
+    val roundtablePhase: String = "",
+    val roundtableSeatState: String = ""
 ) {
     fun effectiveMainRunState(): String = mainRunState.ifBlank { runState.ifBlank { "idle" } }
+
+    fun roundtableState(): TabRoundtableState = TabRoundtableState(
+        inRoundtable = inRoundtable,
+        activeRoundtableId = activeRoundtableId,
+        activeRoundtableCount = activeRoundtableCount,
+        roundtableTopic = roundtableTopic,
+        roundtableRound = roundtableRound,
+        roundtableMaxRounds = roundtableMaxRounds,
+        roundtablePhase = roundtablePhase,
+        roundtableSeatState = roundtableSeatState
+    )
 
     fun resumeMeta(): ResumeMetaView = ResumeMetaView(
         resumeCwd = resumeCwd,
@@ -448,8 +490,27 @@ data class AgyConversationSummary(
     val resumeArgs: String = "",
     val resumeArgsList: List<String> = emptyList(),
     val resumeCmdSource: String = "",
-    val resumeLocked: Boolean = false
+    val resumeLocked: Boolean = false,
+    val inRoundtable: Boolean = false,
+    val activeRoundtableId: String = "",
+    val activeRoundtableCount: Int = 0,
+    val roundtableTopic: String = "",
+    val roundtableRound: Int = 0,
+    val roundtableMaxRounds: Int = 0,
+    val roundtablePhase: String = "",
+    val roundtableSeatState: String = ""
 ) {
+    fun roundtableState(): TabRoundtableState = TabRoundtableState(
+        inRoundtable = inRoundtable,
+        activeRoundtableId = activeRoundtableId,
+        activeRoundtableCount = activeRoundtableCount,
+        roundtableTopic = roundtableTopic,
+        roundtableRound = roundtableRound,
+        roundtableMaxRounds = roundtableMaxRounds,
+        roundtablePhase = roundtablePhase,
+        roundtableSeatState = roundtableSeatState
+    )
+
     fun resumeMeta(): ResumeMetaView = ResumeMetaView(
         resumeCwd = resumeCwd,
         resumeCwdSource = resumeCwdSource,
@@ -583,7 +644,8 @@ data class ConversationsPayload(
     val lkgVersion: String = "",
     val frozenVersions: List<String> = emptyList(),
     val lastRollback: ServerRollbackInfo? = null,
-    val astudioAvailable: Boolean = false
+    val astudioAvailable: Boolean = false,
+    val activeRoundtables: List<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableOverview> = emptyList()
 )
 
 data class AStudioDesktopDevice(
@@ -708,7 +770,8 @@ data class AgyChatItem(
     val status: String,
     val createdAt: String,
     val model: String,
-    val tools: List<AgyChatTool>
+    val tools: List<AgyChatTool>,
+    val roundtableMeta: RoundtableChatMeta? = null
 )
 
 data class AgyQuestion(
@@ -1047,9 +1110,29 @@ data class ChatSnapshot(
     val resumeArgs: String = "",
     val resumeArgsList: List<String> = emptyList(),
     val resumeCmdSource: String = "",
-    val resumeLocked: Boolean = false
+    val resumeLocked: Boolean = false,
+    val hasRoundtableStateField: Boolean = false,
+    val inRoundtable: Boolean = false,
+    val activeRoundtableId: String = "",
+    val activeRoundtableCount: Int = 0,
+    val roundtableTopic: String = "",
+    val roundtableRound: Int = 0,
+    val roundtableMaxRounds: Int = 0,
+    val roundtablePhase: String = "",
+    val roundtableSeatState: String = ""
 ) {
     fun effectiveMainRunState(): String = mainRunState.ifBlank { runState.ifBlank { "idle" } }
+
+    fun roundtableState(): TabRoundtableState = TabRoundtableState(
+        inRoundtable = inRoundtable,
+        activeRoundtableId = activeRoundtableId,
+        activeRoundtableCount = activeRoundtableCount,
+        roundtableTopic = roundtableTopic,
+        roundtableRound = roundtableRound,
+        roundtableMaxRounds = roundtableMaxRounds,
+        roundtablePhase = roundtablePhase,
+        roundtableSeatState = roundtableSeatState
+    )
 
     fun resumeMeta(): ResumeMetaView = ResumeMetaView(
         resumeCwd = resumeCwd,
@@ -1180,7 +1263,15 @@ object AgyJsonParser {
                     resumeArgs = rMeta.resumeArgs,
                     resumeArgsList = rMeta.resumeArgsList,
                     resumeCmdSource = rMeta.resumeCmdSource,
-                    resumeLocked = rMeta.resumeLocked
+                    resumeLocked = rMeta.resumeLocked,
+                    inRoundtable = o.optBoolean("in_roundtable", false),
+                    activeRoundtableId = o.optString("active_roundtable_id", "").trim(),
+                    activeRoundtableCount = o.optInt("active_roundtable_count", 0).coerceAtLeast(0),
+                    roundtableTopic = o.optString("roundtable_topic", "").trim(),
+                    roundtableRound = o.optInt("roundtable_round", 0).coerceAtLeast(0),
+                    roundtableMaxRounds = o.optInt("roundtable_max_rounds", 0).coerceAtLeast(0),
+                    roundtablePhase = o.optString("roundtable_phase", "").trim(),
+                    roundtableSeatState = o.optString("roundtable_seat_state", "").trim()
                 )
             )
         }
@@ -1226,7 +1317,15 @@ object AgyJsonParser {
                     resumeArgs = rMeta.resumeArgs,
                     resumeArgsList = rMeta.resumeArgsList,
                     resumeCmdSource = rMeta.resumeCmdSource,
-                    resumeLocked = rMeta.resumeLocked
+                    resumeLocked = rMeta.resumeLocked,
+                    inRoundtable = o.optBoolean("in_roundtable", false),
+                    activeRoundtableId = o.optString("active_roundtable_id", "").trim(),
+                    activeRoundtableCount = o.optInt("active_roundtable_count", 0).coerceAtLeast(0),
+                    roundtableTopic = o.optString("roundtable_topic", "").trim(),
+                    roundtableRound = o.optInt("roundtable_round", 0).coerceAtLeast(0),
+                    roundtableMaxRounds = o.optInt("roundtable_max_rounds", 0).coerceAtLeast(0),
+                    roundtablePhase = o.optString("roundtable_phase", "").trim(),
+                    roundtableSeatState = o.optString("roundtable_seat_state", "").trim()
                 )
             )
         }
@@ -1251,6 +1350,7 @@ object AgyJsonParser {
                 )
             } else null
         }
+        val activeRoundtables = parseRoundtableOverviewJsonArray(root.optJSONArray("active_roundtables"))
         return ConversationsPayload(
             tabs = tabs,
             conversations = convs,
@@ -1267,7 +1367,60 @@ object AgyJsonParser {
             lkgVersion = root.optString("lkg_version", ""),
             frozenVersions = frozenList,
             lastRollback = lastRollback,
-            astudioAvailable = root.optBoolean("astudio_available", false)
+            astudioAvailable = root.optBoolean("astudio_available", false),
+            activeRoundtables = activeRoundtables
+        )
+    }
+
+    private fun parseRoundtableOverviewJsonArray(
+        arr: JSONArray?
+    ): List<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableOverview> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val out = ArrayList<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableOverview>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val id = o.optString("roundtable_id", "").trim()
+            if (id.isEmpty()) continue
+            val maxR = o.optInt("max_rounds", o.optInt("total_rounds", io.qzz.ifly.agychat.Wave3AndroidLogic.ROUNDTABLE_DEFAULT_ROUNDS))
+                .coerceAtLeast(1)
+            out.add(
+                io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableOverview(
+                    roundtableId = id,
+                    topic = o.optString("topic", "").trim(),
+                    status = o.optString("status", "RUNNING").trim().ifEmpty { "RUNNING" },
+                    currentRound = o.optInt("current_round", 1).coerceAtLeast(1),
+                    maxRounds = maxR,
+                    roundPhase = o.optString("round_phase", "").trim(),
+                    speakingAlias = o.optString("speaking_alias", "").trim(),
+                    queuedCount = o.optInt("queued_count", 0).coerceAtLeast(0),
+                    thinkingCount = o.optInt("thinking_count", 0).coerceAtLeast(0),
+                    seatCount = o.optInt("seat_count", 0).coerceAtLeast(0),
+                    agreedCount = o.optInt("agreed_count", 0).coerceAtLeast(0),
+                    disputedCount = o.optInt("disputed_count", 0).coerceAtLeast(0),
+                    updatedAtMs = o.optLong("updated_at_ms", 0L).coerceAtLeast(0L)
+                )
+            )
+        }
+        return out
+    }
+
+    private fun parseRoundtableChatMetaJson(o: JSONObject?): RoundtableChatMeta? {
+        if (o == null) return null
+        val rtId = o.optString("roundtable_id", "").trim()
+        val topic = o.optString("topic", "").trim()
+        val kind = o.optString("kind", "").trim()
+        val summary = o.optString("summary", "").trim()
+        if (rtId.isEmpty() && topic.isEmpty() && kind.isEmpty() && summary.isEmpty()) return null
+        return RoundtableChatMeta(
+            roundtableId = rtId,
+            topic = topic,
+            round = o.optInt("round", 0).coerceAtLeast(0),
+            maxRounds = o.optInt("max_rounds", 0).coerceAtLeast(0),
+            phaseLabel = o.optString("phase_label", "").trim(),
+            seatId = o.optString("seat_id", "").trim(),
+            kind = kind,
+            summary = summary,
+            collapsedByDefault = o.optBoolean("collapsed_by_default", true)
         )
     }
 
@@ -1629,7 +1782,8 @@ object AgyJsonParser {
                     status = o.optString("status", "done"),
                     createdAt = o.optString("created_at", ""),
                     model = o.optString("model", ""),
-                    tools = tools
+                    tools = tools,
+                    roundtableMeta = parseRoundtableChatMetaJson(o.optJSONObject("roundtable_meta"))
                 )
             )
         }
@@ -1706,6 +1860,16 @@ object AgyJsonParser {
         }
         val hasResumeMetaFields = resumeMetaObj != null
         val parsedResumeMeta = parseResumeMeta(resumeMetaObj)
+
+        val hasRoundtableStateField = root.has("in_roundtable") || root.has("active_roundtable_id")
+        val parsedInRoundtable = if (hasRoundtableStateField) root.optBoolean("in_roundtable", false) else false
+        val parsedActiveRtId = if (parsedInRoundtable) root.optString("active_roundtable_id", "").trim() else ""
+        val parsedActiveRtCount = if (parsedInRoundtable) root.optInt("active_roundtable_count", 0).coerceAtLeast(0) else 0
+        val parsedRtTopic = if (parsedInRoundtable) root.optString("roundtable_topic", "").trim() else ""
+        val parsedRtRound = if (parsedInRoundtable) root.optInt("roundtable_round", 0).coerceAtLeast(0) else 0
+        val parsedRtMaxRounds = if (parsedInRoundtable) root.optInt("roundtable_max_rounds", 0).coerceAtLeast(0) else 0
+        val parsedRtPhase = if (parsedInRoundtable) root.optString("roundtable_phase", "").trim() else ""
+        val parsedRtSeatState = if (parsedInRoundtable) root.optString("roundtable_seat_state", "").trim() else ""
 
         val parsedRunState = root.optString("run_state", "idle")
         val parsedMainRunState = root.optString("main_run_state", "").trim().ifEmpty { parsedRunState }
@@ -1796,7 +1960,16 @@ object AgyJsonParser {
             resumeArgs = parsedResumeMeta.resumeArgs,
             resumeArgsList = parsedResumeMeta.resumeArgsList,
             resumeCmdSource = parsedResumeMeta.resumeCmdSource,
-            resumeLocked = parsedResumeMeta.resumeLocked
+            resumeLocked = parsedResumeMeta.resumeLocked,
+            hasRoundtableStateField = hasRoundtableStateField,
+            inRoundtable = parsedInRoundtable,
+            activeRoundtableId = parsedActiveRtId,
+            activeRoundtableCount = parsedActiveRtCount,
+            roundtableTopic = parsedRtTopic,
+            roundtableRound = parsedRtRound,
+            roundtableMaxRounds = parsedRtMaxRounds,
+            roundtablePhase = parsedRtPhase,
+            roundtableSeatState = parsedRtSeatState
         )
     }
 
@@ -1893,9 +2066,10 @@ object AgyJsonParser {
     }
 
     /**
-     * Pure-JVM RFC 8259 parser for Roundtable 2.0 record payloads (zero `org.json` dependency so
-     * unit tests verify the exact production parser across 7-state seats, 5-state round_phase,
-     * `structured_sections`, `summary_card.dissents`, `event_seq` & legacy server compatibility).
+     * Pure-JVM RFC 8259 parser for Roundtable 2.0 / 3.0 record payloads (zero `org.json` dependency
+     * so unit tests verify the exact production parser across 9+1 seat states, 7 round_phase values,
+     * speak queue, R2 stances/final_thought, R3 votes/vote_tally/agreed/disputed/rejected,
+     * `event_seq` & legacy v2 server compatibility).
      */
     fun parseRoundtableRecordFromJson(raw: String): io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableRecord {
         val root = PureJsonReader(raw).parseRootObject()
@@ -1903,7 +2077,7 @@ object AgyJsonParser {
         return parseRoundtableRecordMap(target)
     }
 
-    fun parseRoundtableListFromJson(raw: String): List<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableRecord> {
+    fun parseRoundtableListPayloadFromJson(raw: String): io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableListPayload {
         val root = PureJsonReader(raw).parseRootObject()
         val arr = if (root.containsKey("roundtables")) root.listField("roundtables") else root.listField("items")
         val out = ArrayList<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableRecord>(arr.size)
@@ -1912,7 +2086,142 @@ object AgyJsonParser {
             val m = entry as? Map<String, Any?> ?: continue
             out.add(parseRoundtableRecordMap(m))
         }
+        val derivedActive = out.count {
+            it.status.equals("RUNNING", ignoreCase = true) || it.status.equals("CONVERGING", ignoreCase = true)
+        }
+        val derivedHistory = out.size - derivedActive
+        return io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableListPayload(
+            ok = root.boolField("ok", true),
+            roundtables = out,
+            total = root.intField("total", out.size).coerceAtLeast(0),
+            activeCount = root.intField("active_count", derivedActive).coerceAtLeast(0),
+            historyCount = root.intField("history_count", derivedHistory).coerceAtLeast(0),
+            hasMore = root.boolField("has_more", false)
+        )
+    }
+
+    fun parseRoundtableListFromJson(raw: String): List<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableRecord> {
+        return parseRoundtableListPayloadFromJson(raw).roundtables
+    }
+
+    fun parseRoundtableOverviewListFromJson(raw: String): List<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableOverview> {
+        val root = PureJsonReader(raw).parseRootObject()
+        val arr = root.listField("active_roundtables")
+        val out = ArrayList<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableOverview>(arr.size)
+        for (entry in arr) {
+            @Suppress("UNCHECKED_CAST")
+            val m = entry as? Map<String, Any?> ?: continue
+            parseRoundtableOverviewMap(m)?.let { out.add(it) }
+        }
         return out
+    }
+
+    /**
+     * Pure-JVM helper parsing `active_roundtables[]` and per-tab roundtable state from a
+     * `GET /api/agy/conversations` JSON payload (zero `org.json` dependency for unit testing).
+     */
+    internal fun parseConversationsRoundtableFieldsFromJson(
+        raw: String
+    ): Pair<List<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableOverview>, Map<Long, TabRoundtableState>> {
+        val root = PureJsonReader(raw).parseRootObject()
+        val overviews = ArrayList<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableOverview>()
+        for (entry in root.listField("active_roundtables")) {
+            @Suppress("UNCHECKED_CAST")
+            val m = entry as? Map<String, Any?> ?: continue
+            parseRoundtableOverviewMap(m)?.let { overviews.add(it) }
+        }
+        val tabStates = LinkedHashMap<Long, TabRoundtableState>()
+        for (entry in root.listField("tabs")) {
+            @Suppress("UNCHECKED_CAST")
+            val t = entry as? Map<String, Any?> ?: continue
+            val pid = t.longField("wt_pid", 0L)
+            val inRt = t.boolField("in_roundtable", false)
+            tabStates[pid] = TabRoundtableState(
+                inRoundtable = inRt,
+                activeRoundtableId = if (inRt) t.strField("active_roundtable_id", "").trim() else "",
+                activeRoundtableCount = if (inRt) t.intField("active_roundtable_count", 0).coerceAtLeast(0) else 0,
+                roundtableTopic = if (inRt) t.strField("roundtable_topic", "").trim() else "",
+                roundtableRound = if (inRt) t.intField("roundtable_round", 0).coerceAtLeast(0) else 0,
+                roundtableMaxRounds = if (inRt) t.intField("roundtable_max_rounds", 0).coerceAtLeast(0) else 0,
+                roundtablePhase = if (inRt) t.strField("roundtable_phase", "").trim() else "",
+                roundtableSeatState = if (inRt) t.strField("roundtable_seat_state", "").trim() else ""
+            )
+        }
+        return overviews to tabStates
+    }
+
+    /**
+     * Pure-JVM helper parsing `roundtable_meta` from a single chat item JSON object.
+     */
+    fun parseChatItemRoundtableMetaFromJson(raw: String): RoundtableChatMeta? {
+        val root = runCatching { PureJsonReader(raw).parseRootObject() }.getOrNull() ?: return null
+        val target = root.objField("roundtable_meta") ?: root
+        return parseRoundtableChatMetaMap(target)
+    }
+
+    /**
+     * Pure-JVM helper parsing `hasRoundtableStateField` + `TabRoundtableState` from a chat snapshot/WS JSON frame.
+     */
+    internal fun parseChatSnapshotRoundtableStateFromJson(raw: String): Pair<Boolean, TabRoundtableState> {
+        val root = PureJsonReader(raw).parseRootObject()
+        val hasField = root.containsKey("in_roundtable") || root.containsKey("active_roundtable_id")
+        if (!hasField) return false to TabRoundtableState()
+        val inRt = root.boolField("in_roundtable", false)
+        if (!inRt) return true to TabRoundtableState(inRoundtable = false)
+        return true to TabRoundtableState(
+            inRoundtable = true,
+            activeRoundtableId = root.strField("active_roundtable_id", "").trim(),
+            activeRoundtableCount = root.intField("active_roundtable_count", 0).coerceAtLeast(0),
+            roundtableTopic = root.strField("roundtable_topic", "").trim(),
+            roundtableRound = root.intField("roundtable_round", 0).coerceAtLeast(0),
+            roundtableMaxRounds = root.intField("roundtable_max_rounds", 0).coerceAtLeast(0),
+            roundtablePhase = root.strField("roundtable_phase", "").trim(),
+            roundtableSeatState = root.strField("roundtable_seat_state", "").trim()
+        )
+    }
+
+    private fun parseRoundtableOverviewMap(m: Map<String, Any?>): io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableOverview? {
+        val id = m.strField("roundtable_id", "").trim()
+        if (id.isEmpty()) return null
+        val maxR = when {
+            m.containsKey("max_rounds") && m["max_rounds"] != null -> m.intField("max_rounds", io.qzz.ifly.agychat.Wave3AndroidLogic.ROUNDTABLE_DEFAULT_ROUNDS)
+            m.containsKey("total_rounds") && m["total_rounds"] != null -> m.intField("total_rounds", io.qzz.ifly.agychat.Wave3AndroidLogic.ROUNDTABLE_DEFAULT_ROUNDS)
+            else -> io.qzz.ifly.agychat.Wave3AndroidLogic.ROUNDTABLE_DEFAULT_ROUNDS
+        }.coerceAtLeast(1)
+        return io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableOverview(
+            roundtableId = id,
+            topic = m.strField("topic", "").trim(),
+            status = m.strField("status", "RUNNING").trim().ifEmpty { "RUNNING" },
+            currentRound = m.intField("current_round", 1).coerceAtLeast(1),
+            maxRounds = maxR,
+            roundPhase = m.strField("round_phase", "").trim(),
+            speakingAlias = m.strField("speaking_alias", "").trim(),
+            queuedCount = m.intField("queued_count", 0).coerceAtLeast(0),
+            thinkingCount = m.intField("thinking_count", 0).coerceAtLeast(0),
+            seatCount = m.intField("seat_count", 0).coerceAtLeast(0),
+            agreedCount = m.intField("agreed_count", 0).coerceAtLeast(0),
+            disputedCount = m.intField("disputed_count", 0).coerceAtLeast(0),
+            updatedAtMs = m.longField("updated_at_ms", 0L).coerceAtLeast(0L)
+        )
+    }
+
+    private fun parseRoundtableChatMetaMap(m: Map<String, Any?>): RoundtableChatMeta? {
+        val rtId = m.strField("roundtable_id", "").trim()
+        val topic = m.strField("topic", "").trim()
+        val kind = m.strField("kind", "").trim()
+        val summary = m.strField("summary", "").trim()
+        if (rtId.isEmpty() && topic.isEmpty() && kind.isEmpty() && summary.isEmpty()) return null
+        return RoundtableChatMeta(
+            roundtableId = rtId,
+            topic = topic,
+            round = m.intField("round", 0).coerceAtLeast(0),
+            maxRounds = m.intField("max_rounds", 0).coerceAtLeast(0),
+            phaseLabel = m.strField("phase_label", "").trim(),
+            seatId = m.strField("seat_id", "").trim(),
+            kind = kind,
+            summary = summary,
+            collapsedByDefault = m.boolField("collapsed_by_default", true)
+        )
     }
 
     fun parseRoundtableInterjectResultFromJson(raw: String): io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableInterjectResult {
@@ -1939,6 +2248,13 @@ object AgyJsonParser {
         }
         val latestMsg = root.objField("latest_message")?.let { parseRoundtableMessageMap(it) }
         val summaryCard = root.objField("summary_card")?.let { parseRoundtableSummaryMap(it) }
+        val hasSpeakQueue = root.containsKey("speak_queue")
+        val speakQueue = if (hasSpeakQueue) parseRoundtableStringList(root.listField("speak_queue")) else emptyList()
+        val hasActiveSpeaker = root.containsKey("active_speaker_seat_id")
+        val activeSpeaker = if (hasActiveSpeaker) root.strField("active_speaker_seat_id", "").trim() else ""
+        val hasVoteProposals = root.containsKey("vote_proposals")
+        val voteProposals = if (hasVoteProposals) parseRoundtableVoteProposalList(root.listField("vote_proposals")) else emptyList()
+        val schemaVer = root.intField("schema_version", root.intField("protocol_version", 0)).coerceAtLeast(0)
         return io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableUpdateEvent(
             roundtableId = rtId,
             eventSeq = root.longField("event_seq", 0L).coerceAtLeast(0L),
@@ -1951,7 +2267,16 @@ object AgyJsonParser {
             seats = seats,
             latestMsgId = root.strField("latest_msg_id", "").trim(),
             latestMessage = latestMsg,
-            summaryCard = summaryCard
+            summaryCard = summaryCard,
+            schemaVersion = schemaVer,
+            hasSpeakQueue = hasSpeakQueue,
+            speakQueue = speakQueue,
+            hasActiveSpeakerSeatId = hasActiveSpeaker,
+            activeSpeakerSeatId = activeSpeaker,
+            hasVoteProposals = hasVoteProposals,
+            voteProposals = voteProposals,
+            updatedAtMs = root.longField("updated_at_ms", 0L).coerceAtLeast(0L),
+            topic = root.strField("topic", "").trim()
         )
     }
 
@@ -1974,7 +2299,14 @@ object AgyJsonParser {
                     state = io.qzz.ifly.agychat.RoundtableV2Logic.normalizeSeatState(s.strField("state", "pending")),
                     errorReason = s.strField("error_reason", ""),
                     lastReqId = s.strField("last_req_id", ""),
-                    replyCount = s.intField("reply_count", 0)
+                    replyCount = s.intField("reply_count", 0),
+                    retryCount = s.intField("retry_count", 0).coerceAtLeast(0),
+                    queuePosition = s.intField("queue_position", 0).coerceAtLeast(0),
+                    thinkingStartedAtMs = s.longField("thinking_started_at_ms", 0L).coerceAtLeast(0L),
+                    thoughtCompletedAtMs = s.longField("thought_completed_at_ms", 0L).coerceAtLeast(0L),
+                    spokenAtMs = s.longField("spoken_at_ms", 0L).coerceAtLeast(0L),
+                    thinkingDurationMs = s.longField("thinking_duration_ms", 0L).coerceAtLeast(0L),
+                    speakOrder = s.intField("speak_order", 0).coerceAtLeast(0)
                 )
             )
         }
@@ -1990,6 +2322,201 @@ object AgyJsonParser {
         return out
     }
 
+    private fun parseRoundtableVoteProposalList(
+        arr: List<Any?>
+    ): List<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableVoteProposal> {
+        val out = ArrayList<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableVoteProposal>(arr.size)
+        for (entry in arr) {
+            when (entry) {
+                is Map<*, *> -> {
+                    @Suppress("UNCHECKED_CAST")
+                    val p = entry as Map<String, Any?>
+                    val pid = p.strField("proposal_id", p.strField("id", "")).trim()
+                    val title = p.strField("title", p.strField("topic", "")).trim()
+                    val summary = p.strField("summary", p.strField("description", "")).trim()
+                    if (pid.isNotEmpty() || title.isNotEmpty()) {
+                        out.add(
+                            io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableVoteProposal(
+                                proposalId = pid,
+                                title = title,
+                                summary = summary
+                            )
+                        )
+                    }
+                }
+                is String -> {
+                    val clean = entry.trim()
+                    if (clean.isNotEmpty()) {
+                        out.add(
+                            io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableVoteProposal(
+                                proposalId = "p_${out.size + 1}",
+                                title = clean
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    private fun normalizeWireVoteChoice(raw: String): String {
+        val clean = raw.trim().lowercase(java.util.Locale.ROOT)
+        return when {
+            clean == "approve" || clean == "agree" || clean == "support" || clean == "yes" ||
+                clean.contains("赞成") || clean.contains("同意") || clean.contains("支持") -> "approve"
+            clean == "reject" || clean == "oppose" || clean == "disagree" || clean == "no" ||
+                clean.contains("反对") || clean.contains("不同意") || clean.contains("否决") -> "reject"
+            clean == "reserve" || clean == "abstain" || clean == "neutral" ||
+                clean.contains("保留") || clean.contains("弃权") -> "reserve"
+            clean.isNotEmpty() -> "reserve"
+            else -> ""
+        }
+    }
+
+    private fun parseRoundtableStanceList(
+        arr: List<Any?>
+    ): List<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableStance> {
+        val out = ArrayList<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableStance>(arr.size)
+        for (entry in arr) {
+            @Suppress("UNCHECKED_CAST")
+            val st = entry as? Map<String, Any?> ?: continue
+            val target = st.strField("target_seat", st.strField("target", "")).trim()
+            val posRaw = st.strField("position", st.strField("stance", "")).trim().lowercase(java.util.Locale.ROOT)
+            val pos = when {
+                posRaw == "support" || posRaw == "agree" || posRaw.contains("支持") || posRaw.contains("认同") -> "support"
+                posRaw == "oppose" || posRaw == "disagree" || posRaw.contains("反驳") || posRaw.contains("反对") -> "oppose"
+                posRaw.isNotEmpty() -> "reserve"
+                else -> ""
+            }
+            val reason = st.strField("reason", "").trim()
+            if (target.isNotEmpty() || pos.isNotEmpty() || reason.isNotEmpty()) {
+                out.add(
+                    io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableStance(
+                        targetSeat = target,
+                        position = pos.ifEmpty { "reserve" },
+                        reason = reason
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    private fun parseRoundtableVoteList(
+        arr: List<Any?>
+    ): List<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableVote> {
+        val out = ArrayList<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableVote>(arr.size)
+        for (entry in arr) {
+            @Suppress("UNCHECKED_CAST")
+            val v = entry as? Map<String, Any?> ?: continue
+            val pid = v.strField("proposal_id", "").trim()
+            val title = v.strField("title", v.strField("proposal_title", v.strField("topic", ""))).trim()
+            val rawChoice = v.strField("choice", v.strField("ballot", "")).trim()
+            val rawStance = v.strField("raw_stance", "").trim()
+            val choice = normalizeWireVoteChoice(rawChoice.ifEmpty { rawStance })
+            val reason = v.strField("reason", "").trim()
+            if (pid.isNotEmpty() || title.isNotEmpty() || choice.isNotEmpty()) {
+                out.add(
+                    io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableVote(
+                        proposalId = pid,
+                        title = title,
+                        choice = choice.ifEmpty { "reserve" },
+                        rawStance = rawStance,
+                        reason = reason
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    private fun parseRoundtableVoteTallyList(
+        arr: List<Any?>,
+        defaultOutcome: String = ""
+    ): List<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableVoteTally> {
+        val out = ArrayList<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableVoteTally>(arr.size)
+        for (entry in arr) {
+            when (entry) {
+                is String -> {
+                    val clean = entry.trim()
+                    if (clean.isNotEmpty()) {
+                        out.add(
+                            io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableVoteTally(
+                                topic = clean,
+                                outcome = defaultOutcome
+                            )
+                        )
+                    }
+                }
+                is Map<*, *> -> {
+                    @Suppress("UNCHECKED_CAST")
+                    val t = entry as Map<String, Any?>
+                    val votersArr = if (t.containsKey("voters")) t.listField("voters") else t.listField("ballots")
+                    val voters = ArrayList<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableVoterBallot>(votersArr.size)
+                    for (vEntry in votersArr) {
+                        @Suppress("UNCHECKED_CAST")
+                        val vb = vEntry as? Map<String, Any?> ?: continue
+                        val seatId = vb.strField("seat_id", "").trim()
+                        val alias = vb.strField("alias", vb.strField("seat", "")).trim()
+                        val choice = normalizeWireVoteChoice(vb.strField("choice", vb.strField("ballot", "")))
+                        if (seatId.isNotEmpty() || alias.isNotEmpty() || choice.isNotEmpty()) {
+                            voters.add(
+                                io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableVoterBallot(
+                                    seatId = seatId,
+                                    alias = alias,
+                                    colorSlot = vb.strField("color_slot", "slate").ifBlank { "slate" },
+                                    choice = choice.ifEmpty { "reserve" },
+                                    reason = vb.strField("reason", "").trim()
+                                )
+                            )
+                        }
+                    }
+                    val positions = mutableListOf<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtablePosition>()
+                    for (pEntry in t.listField("positions")) {
+                        @Suppress("UNCHECKED_CAST")
+                        val p = pEntry as? Map<String, Any?> ?: continue
+                        positions.add(
+                            io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtablePosition(
+                                seat = p.strField("seat", p.strField("alias", "")),
+                                colorSlot = p.strField("color_slot", "slate").ifBlank { "slate" },
+                                stance = p.strField("stance", p.strField("reason", ""))
+                            )
+                        )
+                    }
+                    val approve = t.intField("approve_count", 0).coerceAtLeast(0)
+                    val reject = t.intField("reject_count", 0).coerceAtLeast(0)
+                    val reserve = if (t.containsKey("reserve_count")) {
+                        t.intField("reserve_count", 0)
+                    } else {
+                        t.intField("abstain_count", 0)
+                    }.coerceAtLeast(0)
+                    val totalVoters = t.intField("total_voters", approve + reject + reserve).coerceAtLeast(0)
+                    val topic = t.strField("topic", t.strField("title", "")).trim()
+                    val pid = t.strField("proposal_id", "").trim()
+                    if (topic.isEmpty() && pid.isEmpty() && totalVoters == 0 && voters.isEmpty()) continue
+                    out.add(
+                        io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableVoteTally(
+                            proposalId = pid,
+                            topic = topic,
+                            approveCount = approve,
+                            rejectCount = reject,
+                            reserveCount = reserve,
+                            totalVoters = totalVoters,
+                            unvotedSeats = parseRoundtableStringList(t.listField("unvoted_seats")),
+                            outcome = t.strField("outcome", defaultOutcome).trim().ifEmpty { defaultOutcome },
+                            outcomeReason = t.strField("outcome_reason", "").trim(),
+                            decisionPrompt = t.strField("decision_prompt", t.strField("decision_note", "")).trim(),
+                            voters = voters,
+                            positions = positions
+                        )
+                    )
+                }
+            }
+        }
+        return out
+    }
+
     private fun parseRoundtableMessageMap(m: Map<String, Any?>): io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableMessage {
         val secObj = m.objField("structured_sections")
         val sections = secObj?.let {
@@ -2000,6 +2527,8 @@ object AgyJsonParser {
             )
             if (parsed.isEmpty) null else parsed
         }
+        val finalThought = m.strField("final_thought", "").trim()
+            .ifEmpty { m.strField("final_view", "").trim() }
         return io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableMessage(
             msgId = m.strField("msg_id", ""),
             round = m.intField("round", 1).coerceAtLeast(1),
@@ -2012,7 +2541,14 @@ object AgyJsonParser {
             reqId = m.strField("req_id", ""),
             createdAtMs = m.longField("created_at_ms", 0L),
             structuredSections = sections,
-            stance = m.strField("stance", "").trim()
+            stance = m.strField("stance", "").trim(),
+            speakOrder = m.intField("speak_order", 0).coerceAtLeast(0),
+            thoughtCompletedAtMs = m.longField("thought_completed_at_ms", 0L).coerceAtLeast(0L),
+            spokenAtMs = m.longField("spoken_at_ms", 0L).coerceAtLeast(0L),
+            thinkingDurationMs = m.longField("thinking_duration_ms", 0L).coerceAtLeast(0L),
+            stances = parseRoundtableStanceList(m.listField("stances")),
+            finalThought = finalThought,
+            votes = parseRoundtableVoteList(m.listField("votes"))
         )
     }
 
@@ -2057,13 +2593,21 @@ object AgyJsonParser {
                 )
             )
         }
+        val voteTally = parseRoundtableVoteTallyList(sc.listField("vote_tally"))
+        val agreedItems = parseRoundtableVoteTallyList(sc.listField("agreed_items"), defaultOutcome = "agreed")
+        val disputedItems = parseRoundtableVoteTallyList(sc.listField("disputed_items"), defaultOutcome = "disputed")
+        val rejectedItems = parseRoundtableVoteTallyList(sc.listField("rejected_items"), defaultOutcome = "rejected")
         return io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableSummaryCard(
             consensus = consensus,
             divergences = divs,
             dissents = dissents,
             decisionsNeeded = decisions,
             recommendedNextAction = sc.strField("recommended_next_action", ""),
-            generatedBy = sc.strField("generated_by", "")
+            generatedBy = sc.strField("generated_by", ""),
+            voteTally = voteTally,
+            agreedItems = agreedItems,
+            disputedItems = disputedItems,
+            rejectedItems = rejectedItems
         )
     }
 
@@ -2082,6 +2626,12 @@ object AgyJsonParser {
         } else {
             autoAdv
         }
+        val schemaVer = obj.intField("schema_version", obj.intField("protocol_version", 0)).coerceAtLeast(0)
+        val defaultMaxR = if (schemaVer >= io.qzz.ifly.agychat.Wave3AndroidLogic.ROUNDTABLE_SCHEMA_VERSION_V3) {
+            io.qzz.ifly.agychat.Wave3AndroidLogic.ROUNDTABLE_DEFAULT_ROUNDS
+        } else {
+            2
+        }
         return io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableRecord(
             roundtableId = obj.strField("roundtable_id", ""),
             topic = obj.strField("topic", ""),
@@ -2089,7 +2639,7 @@ object AgyJsonParser {
             status = obj.strField("status", "RUNNING").ifBlank { "RUNNING" },
             roundPhase = obj.strField("round_phase", "").trim(),
             currentRound = obj.intField("current_round", 1).coerceAtLeast(1),
-            maxRounds = obj.intField("max_rounds", 2).coerceAtLeast(1),
+            maxRounds = obj.intField("max_rounds", defaultMaxR).coerceAtLeast(1),
             autoAdvance = autoAdv,
             autoConverge = autoConv,
             interjectCount = obj.intField("interject_count", 0).coerceAtLeast(0),
@@ -2100,7 +2650,15 @@ object AgyJsonParser {
             updatedAtMs = obj.longField("updated_at_ms", 0L),
             seats = seats,
             messages = messages,
-            summaryCard = summaryCard
+            summaryCard = summaryCard,
+            schemaVersion = schemaVer,
+            speakQueue = parseRoundtableStringList(obj.listField("speak_queue")),
+            activeSpeakerSeatId = obj.strField("active_speaker_seat_id", "").trim(),
+            speakPacingMs = obj.longField("speak_pacing_ms", 0L).coerceAtLeast(0L),
+            voteProposals = parseRoundtableVoteProposalList(obj.listField("vote_proposals")),
+            messageCount = obj.intField("message_count", messages.size).coerceAtLeast(0),
+            latestMessagePreview = obj.strField("latest_message_preview", "").trim(),
+            noteInterjectCount = obj.intField("note_interject_count", 0).coerceAtLeast(0)
         )
     }
 

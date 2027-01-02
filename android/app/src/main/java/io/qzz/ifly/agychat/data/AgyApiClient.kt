@@ -898,6 +898,7 @@ class AgyApiClient(
                 code == "not_found" -> "未找到圆桌会话"
                 code == "seat_not_found" -> "未找到目标席位"
                 code == "round_in_progress" -> "本轮尚有席位发言中，请稍候或先点提前总结再追问"
+                code == "proposal_preparing" -> "正在提炼第 3 轮投票议案，请稍候"
                 code == "already_converging" -> "正在汇总结论，请稍候再发送"
                 code == "forbidden_in_temp_web" -> "公网临时网页会话不支持触发新一轮并发派发"
                 code == "invalid_state" -> "当前圆桌状态不支持此操作"
@@ -3997,7 +3998,7 @@ class AgyApiClient(
     }
 
     // =========================================================================
-    // Wave 3: CollabRoundtable v1 (W3-C)
+    // Wave 3: CollabRoundtable v1 / v2 / v3 (W3-C)
     // =========================================================================
 
     fun listRoundtables(
@@ -4005,20 +4006,53 @@ class AgyApiClient(
         limit: Int = 20,
         hostTag: HostTag = hostTagProvider()
     ): List<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableRecord> {
+        val status = if (activeOnly) "active" else "all"
+        return listRoundtablesPage(
+            status = status,
+            offset = 0,
+            limit = limit,
+            includeMessages = false,
+            activeOnlyCompat = activeOnly,
+            hostTag = hostTag
+        ).roundtables
+    }
+
+    /**
+     * Roundtable 3.0 paginated list endpoint:
+     * `GET /api/collab/roundtables?status=active|history|all&offset=0&limit=30[&include_messages=1]`
+     * Default omits `messages` body for fast polling; full messages are fetched on-demand via [getRoundtable].
+     */
+    fun listRoundtablesPage(
+        status: String = "all",
+        offset: Int = 0,
+        limit: Int = 30,
+        includeMessages: Boolean = false,
+        activeOnlyCompat: Boolean = false,
+        hostTag: HostTag = hostTagProvider()
+    ): io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableListPayload {
         val base = requireBaseUrl()
+        val normStatus = when (status.trim().lowercase(java.util.Locale.ROOT)) {
+            "active", "history", "all" -> status.trim().lowercase(java.util.Locale.ROOT)
+            else -> "all"
+        }
         val qs = buildString {
-            append("?limit=").append(limit.coerceIn(1, 50))
-            if (activeOnly) append("&active=1")
+            append("?status=").append(normStatus)
+            append("&offset=").append(offset.coerceAtLeast(0))
+            append("&limit=").append(limit.coerceIn(1, 100))
+            if (activeOnlyCompat || normStatus == "active") append("&active=1")
+            if (includeMessages) append("&include_messages=1")
         }
         val req = newReq("$base/api/collab/roundtables$qs", hostTag).get().build()
         client.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
-            if (resp.code == 404 || resp.code == 405) return emptyList()
+            if (resp.code == 404 || resp.code == 405) {
+                return io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableListPayload()
+            }
             if (!resp.isSuccessful) {
                 val obj = runCatching { JSONObject(raw) }.getOrNull()
                 throw IOException(obj?.optString("error", "").orEmpty().ifBlank { "HTTP ${resp.code}" })
             }
-            return AgyJsonParser.parseRoundtableListFromJson(raw)
+            return AgyJsonParser.parseRoundtableListPayloadFromJson(raw)
         }
     }
 
@@ -4043,7 +4077,7 @@ class AgyApiClient(
         topic: String,
         selectors: List<String>,
         mode: String = "review",
-        maxRounds: Int = 2,
+        maxRounds: Int = io.qzz.ifly.agychat.Wave3AndroidLogic.ROUNDTABLE_DEFAULT_ROUNDS,
         autoAdvance: Boolean = true,
         autoConverge: Boolean = true,
         roundTimeoutSec: Int = 180,
@@ -4056,7 +4090,7 @@ class AgyApiClient(
             put("topic", topic.trim())
             put("selectors", selArr)
             put("mode", if (mode == "brainstorm") "brainstorm" else "review")
-            put("max_rounds", maxRounds.coerceIn(1, 3))
+            put("max_rounds", maxRounds.coerceIn(1, io.qzz.ifly.agychat.Wave3AndroidLogic.ROUNDTABLE_V3_CREATE_MAX_ROUNDS))
             put("auto_advance", autoAdvance)
             put("auto_converge", autoConverge)
             put("round_timeout_sec", roundTimeoutSec.coerceIn(60, 300))

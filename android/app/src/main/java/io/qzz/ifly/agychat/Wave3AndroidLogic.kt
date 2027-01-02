@@ -206,16 +206,47 @@ object Wave3AndroidLogic {
     }
 
     // =========================================================================
-    // W3-C: CollabRoundtable v1 (Controlled Multi-Model Single-Room Voices)
+    // W3-C: CollabRoundtable v1 / v2 / v3 (Controlled Multi-Model Meeting Room)
     // =========================================================================
 
     const val ROUNDTABLE_MIN_SEATS = 2
     const val ROUNDTABLE_MAX_SEATS = 5
     const val ROUNDTABLE_MIN_ROUNDS = 1
     const val ROUNDTABLE_MAX_ROUNDS = 3
-    const val ROUNDTABLE_DEFAULT_ROUNDS = 2
+    const val ROUNDTABLE_V3_CREATE_MAX_ROUNDS = 4
+    const val ROUNDTABLE_DEFAULT_ROUNDS = 3
+    const val ROUNDTABLE_SCHEMA_VERSION_V3 = 3
     const val ROUNDTABLE_INTERJECT_HARD_MAX_ROUNDS = 6
     const val ROUNDTABLE_INTERJECT_HARD_MAX_COUNT = 4
+
+    /**
+     * Lightweight roundtable summary pushed in `GET /api/agy/conversations` (`active_roundtables[]`)
+     * and derived from `RoundtableRecord` for the Home single-slot entry bar.
+     */
+    data class RoundtableOverview(
+        val roundtableId: String,
+        val topic: String = "",
+        val status: String = "RUNNING", // "RUNNING" | "CONVERGING" | "DONE" | "STOPPED" | "TIMED_OUT"
+        val currentRound: Int = 1,
+        val maxRounds: Int = ROUNDTABLE_DEFAULT_ROUNDS,
+        val roundPhase: String = "",
+        val speakingAlias: String = "",
+        val queuedCount: Int = 0,
+        val thinkingCount: Int = 0,
+        val seatCount: Int = 0,
+        val agreedCount: Int = 0,
+        val disputedCount: Int = 0,
+        val updatedAtMs: Long = 0L
+    )
+
+    data class RoundtableListPayload(
+        val ok: Boolean = true,
+        val roundtables: List<RoundtableRecord> = emptyList(),
+        val total: Int = 0,
+        val activeCount: Int = 0,
+        val historyCount: Int = 0,
+        val hasMore: Boolean = false
+    )
 
     data class RoundtableSeat(
         val seatId: String,
@@ -227,10 +258,17 @@ object Wave3AndroidLogic {
         val colorSlot: String = "slate",
         val provider: String = "",
         val hostHandle: String = "",
-        val state: String = "pending", // "queued" | "thinking" | "replied" | "failed" | "timed_out" | "skipped" | "pending" | "stopped"
+        val state: String = "pending", // "pending" | "queued" | "thinking" | "queued_to_speak" | "speaking" | "replied" | "failed" | "timed_out" | "skipped" | "stopped"
         val errorReason: String = "",
         val lastReqId: String = "",
-        val replyCount: Int = 0
+        val replyCount: Int = 0,
+        val retryCount: Int = 0,
+        val queuePosition: Int = 0,
+        val thinkingStartedAtMs: Long = 0L,
+        val thoughtCompletedAtMs: Long = 0L,
+        val spokenAtMs: Long = 0L,
+        val thinkingDurationMs: Long = 0L,
+        val speakOrder: Int = 0
     )
 
     data class RoundtableDebateSections(
@@ -242,6 +280,49 @@ object Wave3AndroidLogic {
             get() = agrees.isEmpty() && disagrees.isEmpty() && additions.isEmpty()
     }
 
+    data class RoundtableStance(
+        val targetSeat: String = "",
+        val position: String = "", // "support" | "oppose" | "reserve"
+        val reason: String = ""
+    )
+
+    data class RoundtableVoteProposal(
+        val proposalId: String = "",
+        val title: String = "",
+        val summary: String = ""
+    )
+
+    data class RoundtableVote(
+        val proposalId: String = "",
+        val title: String = "",
+        val choice: String = "", // normalized: "approve" | "reject" | "reserve"
+        val rawStance: String = "",
+        val reason: String = ""
+    )
+
+    data class RoundtableVoterBallot(
+        val seatId: String = "",
+        val alias: String = "",
+        val colorSlot: String = "slate",
+        val choice: String = "", // normalized: "approve" | "reject" | "reserve"
+        val reason: String = ""
+    )
+
+    data class RoundtableVoteTally(
+        val proposalId: String = "",
+        val topic: String = "",
+        val approveCount: Int = 0,
+        val rejectCount: Int = 0,
+        val reserveCount: Int = 0,
+        val totalVoters: Int = 0,
+        val unvotedSeats: List<String> = emptyList(),
+        val outcome: String = "", // "agreed" | "disputed" | "rejected" | ""
+        val outcomeReason: String = "",
+        val decisionPrompt: String = "",
+        val voters: List<RoundtableVoterBallot> = emptyList(),
+        val positions: List<RoundtablePosition> = emptyList()
+    )
+
     data class RoundtableMessage(
         val msgId: String,
         val round: Int = 1,
@@ -249,13 +330,22 @@ object Wave3AndroidLogic {
         val alias: String = "",
         val roleBadge: String = "",
         val colorSlot: String = "slate",
-        val kind: String = "opinion", // "topic" | "opinion" | "rebuttal" | "user_interject" | "summary" | "system"
+        val kind: String = "opinion", // "topic" | "opinion" | "rebuttal" | "vote" | "user_interject" | "summary" | "system"
         val content: String = "",
         val reqId: String = "",
         val createdAtMs: Long = 0L,
         val structuredSections: RoundtableDebateSections? = null,
-        val stance: String = ""
-    )
+        val stance: String = "",
+        val speakOrder: Int = 0,
+        val thoughtCompletedAtMs: Long = 0L,
+        val spokenAtMs: Long = 0L,
+        val thinkingDurationMs: Long = 0L,
+        val stances: List<RoundtableStance> = emptyList(),
+        val finalThought: String = "",
+        val votes: List<RoundtableVote> = emptyList()
+    ) {
+        val finalView: String get() = finalThought
+    }
 
     data class RoundtablePosition(
         val seat: String,
@@ -281,7 +371,11 @@ object Wave3AndroidLogic {
         val dissents: List<RoundtableDissent> = emptyList(),
         val decisionsNeeded: List<String> = emptyList(),
         val recommendedNextAction: String = "",
-        val generatedBy: String = "" // "voice_llm" | "markdown_fallback" | "rule_fallback"
+        val generatedBy: String = "", // "voice_llm" | "markdown_fallback" | "rule_fallback" | "vote_tally"
+        val voteTally: List<RoundtableVoteTally> = emptyList(),
+        val agreedItems: List<RoundtableVoteTally> = emptyList(),
+        val disputedItems: List<RoundtableVoteTally> = emptyList(),
+        val rejectedItems: List<RoundtableVoteTally> = emptyList()
     )
 
     data class RoundtableRecord(
@@ -289,7 +383,7 @@ object Wave3AndroidLogic {
         val topic: String,
         val mode: String = "review", // "review" | "brainstorm"
         val status: String = "RUNNING", // "RUNNING" | "CONVERGING" | "DONE" | "STOPPED" | "TIMED_OUT"
-        val roundPhase: String = "", // "initial_opinions" | "cross_debate" | "followup" | "converging" | "completed"
+        val roundPhase: String = "", // "initial_opinions" | "cross_debate" | "preparing_vote" | "formal_vote" | "followup" | "converging" | "completed"
         val currentRound: Int = 1,
         val maxRounds: Int = ROUNDTABLE_DEFAULT_ROUNDS,
         val autoAdvance: Boolean = true,
@@ -302,8 +396,57 @@ object Wave3AndroidLogic {
         val updatedAtMs: Long = 0L,
         val seats: List<RoundtableSeat> = emptyList(),
         val messages: List<RoundtableMessage> = emptyList(),
-        val summaryCard: RoundtableSummaryCard? = null
-    )
+        val summaryCard: RoundtableSummaryCard? = null,
+        val schemaVersion: Int = 0,
+        val speakQueue: List<String> = emptyList(),
+        val activeSpeakerSeatId: String = "",
+        val speakPacingMs: Long = 0L,
+        val voteProposals: List<RoundtableVoteProposal> = emptyList(),
+        val messageCount: Int = 0,
+        val latestMessagePreview: String = "",
+        val noteInterjectCount: Int = 0
+    ) {
+        val effectiveMessageCount: Int get() = maxOf(messageCount, messages.size)
+
+        fun toOverview(): RoundtableOverview {
+            val speakingSeat = seats.firstOrNull {
+                (activeSpeakerSeatId.isNotBlank() && it.seatId == activeSpeakerSeatId) ||
+                    it.state.equals("speaking", ignoreCase = true)
+            }
+            val speakingAlias = speakingSeat?.let { s ->
+                s.alias.trim().ifEmpty { s.roleBadge.trim().ifEmpty { s.shortCode.trim() } }
+            }.orEmpty()
+            val queuedCnt = maxOf(
+                speakQueue.size,
+                seats.count { it.state.equals("queued_to_speak", ignoreCase = true) }
+            )
+            val thinkingCnt = seats.count {
+                val st = it.state.trim().lowercase(Locale.ROOT)
+                st == "thinking" || st == "pending" || st == "queued"
+            }
+            val agreedCnt = summaryCard?.let { sc ->
+                if (sc.agreedItems.isNotEmpty()) sc.agreedItems.size else sc.consensus.size
+            } ?: 0
+            val disputedCnt = summaryCard?.let { sc ->
+                if (sc.disputedItems.isNotEmpty()) sc.disputedItems.size else sc.divergences.size
+            } ?: 0
+            return RoundtableOverview(
+                roundtableId = roundtableId,
+                topic = topic,
+                status = status,
+                currentRound = currentRound,
+                maxRounds = maxRounds,
+                roundPhase = roundPhase,
+                speakingAlias = speakingAlias,
+                queuedCount = queuedCnt,
+                thinkingCount = thinkingCnt,
+                seatCount = seats.size,
+                agreedCount = agreedCnt,
+                disputedCount = disputedCnt,
+                updatedAtMs = updatedAtMs
+            )
+        }
+    }
 
     data class RoundtableInterjectResult(
         val ok: Boolean = true,
@@ -324,7 +467,16 @@ object Wave3AndroidLogic {
         val seats: List<RoundtableSeat>? = null,
         val latestMsgId: String = "",
         val latestMessage: RoundtableMessage? = null,
-        val summaryCard: RoundtableSummaryCard? = null
+        val summaryCard: RoundtableSummaryCard? = null,
+        val schemaVersion: Int = 0,
+        val hasSpeakQueue: Boolean = false,
+        val speakQueue: List<String> = emptyList(),
+        val hasActiveSpeakerSeatId: Boolean = false,
+        val activeSpeakerSeatId: String = "",
+        val hasVoteProposals: Boolean = false,
+        val voteProposals: List<RoundtableVoteProposal> = emptyList(),
+        val updatedAtMs: Long = 0L,
+        val topic: String = ""
     )
 
     fun validateRoundtableCreate(topic: String, selectors: List<String>, maxRounds: Int): String? {

@@ -1,5 +1,7 @@
 package io.qzz.ifly.agychat
 
+import io.qzz.ifly.agychat.data.AgyChatItem
+import io.qzz.ifly.agychat.data.RoundtableChatMeta
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -317,5 +319,194 @@ class AgentProtocolMessageHelperTest {
         assertTrue(parsed!!.hasFootnotes)
         assertEquals("技术附注：别名映射 (2)", parsed.footnoteSummary)
         assertEquals("@UI", parsed.senderAlias)
+    }
+
+    @Test
+    fun roundtableExplicitMeta_parsesIndigoThemeReadableTitleAndStripsAllMachineNoise() {
+        val metaPrompt = RoundtableChatMeta(
+            roundtableId = "rt_8398f71f",
+            topic = "手机端聊天字体档位 [RT-8398F71F-R2-S1]",
+            round = 2,
+            maxRounds = 3,
+            phaseLabel = "互评表态",
+            seatId = "s2",
+            kind = "prompt",
+            summary = "[REQ RT-8398F71F-R2-S2] 请针对第一轮观点逐一表态并给出最终想法 RTFF",
+            collapsedByDefault = true
+        )
+        val rawPrompt = """
+            <!-- RT:rt_8398f71f R2 S2 -->
+            [REQ RT-8398F71F-R2-S2] 【iFlyTerm 多模型圆桌 · 第 2/3 轮 · 互评表态】
+            【只读评审约束】严禁修改源码、严禁执行写操作。
+            【议题】手机端聊天字体档位
+            请针对 @架构师 的方案逐一表态并输出最终想法，附注 RTFF-ABCD1234。
+            回复首行请携带 [DONE RT-8398F71F-R2-S2] 以便圆桌自动归集。
+            [iFlyTerm 别名映射: @架构师 => #7693 (wt_pid=101)]
+        """.trimIndent()
+
+        val parsedPrompt = AgentProtocolParser.parse(
+            AgentProtocolMessageInput(role = "user", text = rawPrompt, hasQuote = true, roundtableMeta = metaPrompt),
+            AgentProtocolParseContext(selfShortCode = "1827")
+        )
+        assertNotNull(parsedPrompt)
+        assertTrue(parsedPrompt!!.isRoundtable)
+        assertEquals(AgentProtocolKind.ROUNDTABLE, parsedPrompt.kind)
+        assertEquals(AgentProtocolThemeKey.ROUNDTABLE, parsedPrompt.themeKey)
+        assertEquals("rt_8398f71f", parsedPrompt.roundtableId)
+        assertEquals("", parsedPrompt.reqId)
+        assertEquals("圆桌会议", parsedPrompt.badgeLabel)
+        assertEquals("圆桌会议 · 第 2 轮 · 手机端聊天字体档位", parsedPrompt.title)
+        assertEquals("第 2 轮 · 互评表态", AgentProtocolParser.formatRoundtableMetaBadge(parsedPrompt))
+        assertEquals("收到派发", parsedPrompt.roundtableDirectionLabel)
+        assertTrue(parsedPrompt.collapsedByDefault)
+        assertFalse(parsedPrompt.title.contains("RT-"))
+        assertFalse(parsedPrompt.summary.contains("RT-"))
+        assertFalse(parsedPrompt.summary.contains("RTFF"))
+        assertFalse(parsedPrompt.bodyText.contains("RT-8398F71F"))
+        assertFalse(parsedPrompt.bodyText.contains("RTFF"))
+        assertFalse(parsedPrompt.bodyText.contains("<!-- RT:"))
+        assertFalse(parsedPrompt.bodyText.contains("回复首行请携带"))
+        assertFalse(parsedPrompt.bodyText.contains("iFlyTerm 别名映射"))
+        assertTrue(parsedPrompt.bodyText.contains("请针对 @架构师 的方案逐一表态并输出最终想法"))
+
+        // Verify Morandi Indigo-Violet dual-theme WCAG tokens
+        val light = AgentProtocolThemes.colorsFor(AgentProtocolThemeKey.ROUNDTABLE, isDark = false)
+        assertEquals(0xFFF5F4FC.toInt(), light.washBg)
+        assertEquals(0xFF6366F1.toInt(), light.accentBar)
+        assertEquals(0xFF4338CA.toInt(), light.badgeFg)
+
+        val dark = AgentProtocolThemes.colorsFor(AgentProtocolThemeKey.ROUNDTABLE, isDark = true)
+        assertEquals(0xFF1A1B2E.toInt(), dark.washBg)
+        assertEquals(0xFF818CF8.toInt(), dark.accentBar)
+        assertEquals(0xFFC4B5FD.toInt(), dark.badgeFg)
+
+        // Assistant reply with explicit roundtableMeta
+        val metaReply = RoundtableChatMeta(
+            roundtableId = "rt_8398f71f",
+            topic = "手机端聊天字体档位",
+            round = 2,
+            maxRounds = 3,
+            phaseLabel = "互评表态",
+            seatId = "s2",
+            kind = "reply",
+            summary = "",
+            collapsedByDefault = true
+        )
+        val parsedReply = AgentProtocolParser.parse(
+            AgentProtocolMessageInput(
+                role = "assistant",
+                text = "[DONE RT-8398F71F-R2-S2] 认同 @架构师 的三档倍率方案。\n保留意见：正文底线必须锁死 >=13sp。",
+                roundtableMeta = metaReply
+            )
+        )
+        assertNotNull(parsedReply)
+        assertTrue(parsedReply!!.isRoundtable)
+        assertEquals("我的发言", parsedReply.roundtableDirectionLabel)
+        assertEquals("圆桌会议 · 第 2 轮 · 手机端聊天字体档位", parsedReply.title)
+        assertFalse(parsedReply.bodyText.contains("RT-"))
+        assertFalse(parsedReply.summary.contains("RT-"))
+        assertTrue(parsedReply.summary.contains("认同 @架构师"))
+    }
+
+    @Test
+    fun roundtableLegacyFallback_detectsRtRtffCommentWithoutMetaAndNeverMisFoldsHumanChat() {
+        // 1. Legacy server user prompt without roundtable_meta ([REQ RT-...])
+        val legacyPrompt = """
+            [REQ RT-8398F71F-R1-S2] 【iFlyTerm 多模型圆桌 · 第 1/3 轮 · 独立观点】
+            【只读评审约束】严禁修改源码
+            【参会席位】@架构师、@UI
+            【议题】是否提供三档字体缩放
+            请独立发表你的专业观点：三档（紧凑/标准/大字）是否合理？
+            回复首行请携带 [DONE RT-8398F71F-R1-S2] 以便圆桌自动归集。
+        """.trimIndent()
+        val p1 = AgentProtocolParser.parse(AgentProtocolMessageInput("user", legacyPrompt))
+        assertNotNull(p1)
+        assertTrue(p1!!.isRoundtable)
+        assertEquals("rt_8398f71f", p1.roundtableId)
+        assertEquals(1, p1.roundtableRound)
+        assertEquals(3, p1.roundtableMaxRounds)
+        assertEquals("独立观点", p1.roundtablePhaseLabel)
+        assertEquals("s2", p1.roundtableSeatId)
+        assertEquals("是否提供三档字体缩放", p1.roundtableTopic)
+        assertEquals("圆桌会议 · 第 1 轮 · 是否提供三档字体缩放", p1.title)
+        assertEquals("收到派发", p1.roundtableDirectionLabel)
+        assertTrue(p1.summary.contains("请独立发表你的专业观点"))
+        assertFalse(p1.summary.contains("RT-"))
+        assertFalse(p1.bodyText.contains("RT-8398F71F"))
+        assertFalse(p1.bodyText.contains("回复首行请携带"))
+
+        // 2. Legacy server assistant reply ([DONE RT-...])
+        val legacyReply = "[DONE RT-8398F71F-R2-S1] 建议采用三档倍率并配合 1.35x 封顶。"
+        val r1 = AgentProtocolParser.parse(AgentProtocolMessageInput("assistant", legacyReply))
+        assertNotNull(r1)
+        assertTrue(r1!!.isRoundtable)
+        assertEquals("rt_8398f71f", r1.roundtableId)
+        assertEquals(2, r1.roundtableRound)
+        assertEquals("我的发言", r1.roundtableDirectionLabel)
+        assertEquals("建议采用三档倍率并配合 1.35x 封顶。", r1.bodyText)
+        assertFalse(r1.bodyText.contains("RT-"))
+
+        // 3. Legacy RTFF and HTML comment markers
+        val rtffMsg = "[RTFF-9A2B3C4D] <!-- RT:rt_9a2b3c4d R3 S1 -->\n【议题】投票表决\n我投赞成票，理由清晰。\n```text\nRT-KEEP-IN-FENCE\n```"
+        val r2 = AgentProtocolParser.parse(AgentProtocolMessageInput("assistant", rtffMsg))
+        assertNotNull(r2)
+        assertTrue(r2!!.isRoundtable)
+        assertEquals("rt_9a2b3c4d", r2.roundtableId)
+        assertEquals("圆桌会议 · 投票表决", r2.title)
+        assertFalse(r2.bodyText.contains("RTFF"))
+        assertFalse(r2.bodyText.contains("<!-- RT:"))
+        assertTrue(r2.bodyText.contains("我投赞成票"))
+        assertTrue("Fenced code block must stay verbatim", r2.bodyText.contains("RT-KEEP-IN-FENCE"))
+
+        val bareRtff = AgentProtocolParser.parse(AgentProtocolMessageInput("user", "[DONE RTFF] 圆桌快速同步内容"))
+        assertNotNull(bareRtff)
+        assertTrue(bareRtff!!.isRoundtable)
+        assertFalse(bareRtff.bodyText.contains("RTFF"))
+        assertEquals("圆桌快速同步内容", bareRtff.bodyText)
+
+        // 4. Zero false positives on ordinary human / assistant messages
+        assertNull(AgentProtocolParser.parse(AgentProtocolMessageInput("user", "帮我查一下 RT-8398F71F-R1-S2 的日志输出")))
+        assertNull(AgentProtocolParser.parse(AgentProtocolMessageInput("user", "代码里的 RTFF 缩写代表什么？")))
+        assertNull(AgentProtocolParser.parse(AgentProtocolMessageInput("assistant", "已修复，日志里不再打印 RT-8398F71F-R1-S2。")))
+    }
+
+    @Test
+    fun userMessageNavigation_strictlyExcludesRoundtablePromptsBothMetaAndLegacy() {
+        val rtMeta = RoundtableChatMeta(
+            roundtableId = "rt_12345678",
+            topic = "架构评审",
+            round = 1,
+            maxRounds = 3,
+            phaseLabel = "独立观点",
+            kind = "prompt",
+            collapsedByDefault = true
+        )
+        val msgs = listOf(
+            AgentProtocolMessageInput("user", "人类第一句提问"),
+            AgentProtocolMessageInput("assistant", "正常回复"),
+            AgentProtocolMessageInput("user", "圆桌派发内容（已清洗正文）", hasQuote = true, roundtableMeta = rtMeta),
+            AgentProtocolMessageInput("assistant", "[DONE RT-12345678-R1-S1] 我的圆桌发言"),
+            AgentProtocolMessageInput("user", "[REQ RT-8398F71F-R1-S2] 【iFlyTerm 多模型圆桌 · 第 1/3 轮】\n【议题】老服务端派发"),
+            AgentProtocolMessageInput("user", "[RTFF-AABBCCDD] 老服务端 RTFF 派发"),
+            AgentProtocolMessageInput("user", "<!-- RT:rt_aabbccdd --> 注释标记派发"),
+            AgentProtocolMessageInput("user", "人类第二句提问，顺便提到 RT-8398F71F-R1-S2"),
+            AgentProtocolMessageInput("user", "[REQ-3e11-01] 普通协同派单"),
+            AgentProtocolMessageInput("user", "人类第三句提问")
+        )
+
+        val realUserIndices = ChatUserNavLogic.collectRealUserMessageIndices(msgs, AgentProtocolParseContext("1827"))
+        assertEquals(listOf(0, 7, 9), realUserIndices)
+
+        val jumpPrev = ChatUserNavLogic.resolveJumpTarget(realUserIndices, anchorPos = 9, direction = -1)
+        assertTrue(jumpPrev.found)
+        assertEquals(7, jumpPrev.targetAdapterPos)
+        assertEquals("我 2 / 3", ChatUserNavLogic.formatJumpBadge(jumpPrev.ordinal, jumpPrev.total))
+
+        // Cross-check Stage 1 RoundtableV2Logic.isRoundtablePromptChatItem agreement
+        val itemWithMeta = AgyChatItem(
+            seq = 1, id = "m1", role = "user", content = "正文", thinking = "", status = "done",
+            createdAt = "", model = "", tools = emptyList(), roundtableMeta = rtMeta
+        )
+        assertTrue(RoundtableV2Logic.isRoundtablePromptChatItem(itemWithMeta))
     }
 }

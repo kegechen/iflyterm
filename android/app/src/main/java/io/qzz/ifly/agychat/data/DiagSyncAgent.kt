@@ -276,6 +276,7 @@ object DiagSyncAgent {
                     val ev = AgyJsonParser.parseRoundtableUpdateEventFromJson(raw) ?: return@runCatching
                     mainHandler.post {
                         if (isStillValid(hostId, epoch, gen)) {
+                            ChatSessionStore.syncRoundtableUpdateAcrossCaches(hostId, ev)
                             io.qzz.ifly.agychat.RoundtableV2Logic.dispatchEvent(hostId, ev)
                         }
                     }

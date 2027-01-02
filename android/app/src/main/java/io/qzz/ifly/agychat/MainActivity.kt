@@ -179,6 +179,21 @@ class MainActivity : AppCompatActivity() {
     }
     private var selectedAttentionFilter: Wave3AndroidLogic.AttentionFilterMode = Wave3AndroidLogic.AttentionFilterMode.NONE
     private var lastAttentionStripSig: String = ""
+    private var lastRoundtableBannerSig: String = ""
+    private val roundtableEventListener = RoundtableV2Logic.RoundtableEventListener { evHostId, _ ->
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            val activeHostId = AgyChatApp.instance.getActiveHostId()
+            if (activeHostId.isBlank() || evHostId != activeHostId) return@runOnUiThread
+            lastRoundtableBannerSig = ""
+            val updatedPayload = ChatSessionStore.getCachedConversations(activeHostId)
+            if (updatedPayload != null) {
+                renderPayload(updatedPayload)
+            } else {
+                updateRoundtableBanner()
+            }
+        }
+    }
     private var searchQuery: String = ""
     private var searchJob: Job? = null
     private var isServerSearching: Boolean = false
@@ -226,10 +241,15 @@ class MainActivity : AppCompatActivity() {
             activeRoleOverflowSheet = null
             selectedAttentionFilter = Wave3AndroidLogic.AttentionFilterMode.NONE
             lastAttentionStripSig = ""
+            lastRoundtableBannerSig = ""
             if (::binding.isInitialized) {
                 binding.barRoleFilter.visibility = View.GONE
                 binding.barRoleFilter.removeAllViews()
                 binding.llAttentionStrip.removeAllViews()
+                binding.barRoundtableBanner.visibility = View.GONE
+                binding.llRoundtableBannerMain.setOnClickListener(null)
+                binding.btnRoundtableBannerExtra.setOnClickListener(null)
+                binding.btnRoundtableBannerDismiss.setOnClickListener(null)
             }
             updateFedLockdownPill(false)
             pendingSkeletonCaptureRunnable?.let { binding.rvConversations.removeCallbacks(it) }
@@ -472,6 +492,13 @@ class MainActivity : AppCompatActivity() {
         },
         onTeamClick = { tab ->
             showHomeTeamSquadSheet(tab)
+        },
+        onRoundtableClick = { _, chip ->
+            Wave3RoundtableSheetHelper.openRoundtableById(
+                activity = this,
+                scope = scope,
+                roundtableId = chip.roundtableId
+            )
         }
     )
 
@@ -542,6 +569,7 @@ class MainActivity : AppCompatActivity() {
         val app = AgyChatApp.instance
         app.addHostSwitchListener(hostSwitchListener)
         app.addRoleFilterBarVisibilityListener(roleFilterBarVisibilityListener)
+        RoundtableV2Logic.registerEventListener(roundtableEventListener)
         connectAttemptStartedAtMs = android.os.SystemClock.elapsedRealtime()
 
         // Delegate SwipeRefreshLayout scroll-up checks to the currently visible layer.
@@ -1594,7 +1622,11 @@ class MainActivity : AppCompatActivity() {
         val app = AgyChatApp.instance
         app.pokeNetworkAsync()
         val latest = ChatSessionStore.getCachedConversations(app.getActiveHostId()) ?: latestPayload
-        latest?.let { renderPayload(it) }
+        if (latest != null) {
+            renderPayload(latest)
+        } else {
+            updateRoundtableBanner()
+        }
         startPolling()
         syncListBadgeTicker()
     }
@@ -1662,6 +1694,7 @@ class MainActivity : AppCompatActivity() {
         activeRoleOverflowSheet = null
         activeAliasSheet?.dismiss()
         activeAliasSheet = null
+        RoundtableV2Logic.unregisterEventListener(roundtableEventListener)
         AgyChatApp.instance.removeRoleFilterBarVisibilityListener(roleFilterBarVisibilityListener)
         AgyChatApp.instance.removeHostSwitchListener(hostSwitchListener)
         super.onDestroy()
@@ -1937,6 +1970,8 @@ class MainActivity : AppCompatActivity() {
             mode != HomeContentMode.SEARCHING_REMOTE
         ) {
             binding.barAttentionSummary.visibility = View.GONE
+            binding.barRoundtableBanner.visibility = View.GONE
+            lastRoundtableBannerSig = ""
         }
 
         when (mode) {
@@ -2806,6 +2841,11 @@ class MainActivity : AppCompatActivity() {
                 autoErrorSheetShownKey = ""
                 pendingAutoErrorDedupKey = ""
                 ChatSessionStore.putCachedConversations(reqHostId, payload)
+                ChatSessionStore.putCachedActiveRoundtables(
+                    hostId = reqHostId,
+                    overviews = payload.activeRoundtables,
+                    expectedEpoch = reqEpoch
+                )
                 // Render payload BEFORE refreshStatusUi so HomeContentMode never flashes empty for 1 frame.
                 renderPayload(payload, fromLiveFetch = true)
                 refreshStatusUi()
@@ -3893,6 +3933,7 @@ class MainActivity : AppCompatActivity() {
                 onPrimary = { showNewChatDialog() }
             )
         }
+        updateRoundtableBanner()
     }
 
     private fun matchesRoleQuery(role: SessionRoleSummary?, lowerQuery: String): Boolean {
@@ -4235,6 +4276,247 @@ class MainActivity : AppCompatActivity() {
 
         barState.pills.forEachIndexed { idx, pill ->
             addAttentionPill(pill, marginEndPx = if (idx == barState.pills.lastIndex) 0 else gapPx)
+        }
+    }
+
+    /**
+     * Strict single-slot Roundtable 3.0 Home entry bar:
+     * - 0 active & no unread recent DONE -> GONE (0dp).
+     * - 1 active -> compact Morandi indigo bar, tap opens room directly.
+     * - 2+ active -> STILL 1 bar + `+N 场` 44dp InsetDrawable badge (tap opens Hub).
+     * - 0 active + unread recent DONE -> same single slot in emerald with dismiss button.
+     */
+    private fun updateRoundtableBanner() {
+        if (!::binding.isInitialized) return
+        val app = AgyChatApp.instance
+        val hostId = app.getActiveHostId()
+        val hostEpoch = app.currentHostEpoch()
+        if (hostId.isBlank() ||
+            currentContentMode == HomeContentMode.WELCOME_SETUP ||
+            currentContentMode == HomeContentMode.PAIRING ||
+            currentContentMode == HomeContentMode.AUTH_REQUIRED ||
+            currentContentMode == HomeContentMode.HOST_OFFLINE ||
+            currentContentMode == HomeContentMode.CONNECT_ERROR ||
+            currentContentMode == HomeContentMode.SKELETON_LOADING
+        ) {
+            lastRoundtableBannerSig = ""
+            binding.barRoundtableBanner.visibility = View.GONE
+            return
+        }
+
+        val overviews = ChatSessionStore.getCachedActiveRoundtables(hostId)
+        val seenMap = ChatSessionStore.getSeenRoundtableSummaryMap(hostId)
+        val dismissedMap = ChatSessionStore.getDismissedDoneRoundtableMap(hostId)
+        val state = RoundtableV2Logic.computeHomeSingleSlotBanner(
+            overviews = overviews,
+            seenSummaryAtById = seenMap,
+            dismissedDoneAtById = dismissedMap,
+            nowMs = System.currentTimeMillis()
+        )
+        if (state.mode == RoundtableV2Logic.HomeBannerMode.HIDDEN) {
+            lastRoundtableBannerSig = ""
+            binding.barRoundtableBanner.visibility = View.GONE
+            binding.llRoundtableBannerMain.setOnClickListener(null)
+            binding.btnRoundtableBannerExtra.setOnClickListener(null)
+            binding.btnRoundtableBannerDismiss.setOnClickListener(null)
+            return
+        }
+
+        val night = ThemeHelper.isNightMode(this)
+        val sig = "$hostId|$hostEpoch|${state.mode}|${state.primaryRoundtableId}|${state.titleText}|${state.roundBadgeText}|${state.extraBadgeText}|${state.subtitleText}|${state.actionLabel}|${state.showDismissButton}|$night"
+        binding.barRoundtableBanner.visibility = View.VISIBLE
+        if (sig == lastRoundtableBannerSig) return
+        lastRoundtableBannerSig = sig
+
+        val dp = resources.displayMetrics.density
+        val isUnreadDone = state.mode == RoundtableV2Logic.HomeBannerMode.UNREAD_DONE
+
+        val shellFill = Color.parseColor(
+            when {
+                isUnreadDone && night -> "#0D2B22"
+                isUnreadDone -> "#ECFDF5"
+                night -> "#1A1B2E"
+                else -> "#F5F4FC"
+            }
+        )
+        val shellStroke = Color.parseColor(
+            when {
+                isUnreadDone && night -> "#059669"
+                isUnreadDone -> "#6EE7B7"
+                night -> "#4338CA"
+                else -> "#C7D2FE"
+            }
+        )
+        val accentBarColor = Color.parseColor(
+            when {
+                isUnreadDone && night -> "#34D399"
+                isUnreadDone -> "#059669"
+                night -> "#818CF8"
+                else -> "#6366F1"
+            }
+        )
+        val accentFg = Color.parseColor(
+            when {
+                isUnreadDone && night -> "#6EE7B7"
+                isUnreadDone -> "#047857"
+                night -> "#A5B4FC"
+                else -> "#4338CA"
+            }
+        )
+        val pillBg = Color.parseColor(
+            when {
+                isUnreadDone && night -> "#113B2E"
+                isUnreadDone -> "#D1FAE5"
+                night -> "#272459"
+                else -> "#EEF2FF"
+            }
+        )
+        val rippleCol = ContextCompat.getColor(this, R.color.fed_ripple_blue)
+
+        binding.barRoundtableBanner.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 12f * dp
+            setColor(shellFill)
+            setStroke((1 * dp).toInt().coerceAtLeast(1), shellStroke)
+        }
+        binding.barRoundtableBanner.clipToOutline = true
+        binding.viewRoundtableAccentBar.setBackgroundColor(accentBarColor)
+
+        val mainRippleMask = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            setColor(Color.WHITE)
+        }
+        binding.llRoundtableBannerMain.background = android.graphics.drawable.RippleDrawable(
+            android.content.res.ColorStateList.valueOf(rippleCol),
+            null,
+            mainRippleMask
+        )
+        binding.llRoundtableBannerMain.setPadding(
+            (10 * dp).toInt(),
+            (8 * dp).toInt(),
+            (8 * dp).toInt(),
+            (8 * dp).toInt()
+        )
+
+        binding.ivRoundtableBannerIcon.setImageDrawable(
+            FedUiHelper.buildTintedIcon(this, R.drawable.ic_roundtable, accentFg, 15f)
+        )
+        binding.viewRoundtableBannerDot.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(accentBarColor)
+        }
+
+        binding.tvRoundtableBannerTitle.text = state.titleText
+        binding.tvRoundtableBannerSubtitle.text = state.subtitleText
+        binding.tvRoundtableBannerAction.text = state.actionLabel
+        binding.tvRoundtableBannerAction.setTextColor(accentFg)
+
+        binding.tvRoundtableBannerRound.text = state.roundBadgeText
+        binding.tvRoundtableBannerRound.setTextColor(accentFg)
+        binding.tvRoundtableBannerRound.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 999f * dp
+            setColor(pillBg)
+        }
+        binding.tvRoundtableBannerRound.setPadding(
+            (7 * dp).toInt(),
+            (2.5f * dp).toInt(),
+            (7 * dp).toInt(),
+            (2.5f * dp).toInt()
+        )
+
+        binding.llRoundtableBannerMain.contentDescription = "${state.titleText}，${state.subtitleText}，点击${state.actionLabel}"
+        binding.llRoundtableBannerMain.setOnClickListener {
+            if (isUnreadDone) {
+                ChatSessionStore.markRoundtableSummarySeen(
+                    hostId = hostId,
+                    roundtableId = state.primaryRoundtableId,
+                    updatedAtMs = if (state.primaryUpdatedAtMs > 0L) state.primaryUpdatedAtMs else System.currentTimeMillis()
+                )
+                lastRoundtableBannerSig = ""
+                updateRoundtableBanner()
+            }
+            Wave3RoundtableSheetHelper.openRoundtableById(
+                activity = this,
+                scope = scope,
+                roundtableId = state.primaryRoundtableId
+            )
+        }
+
+        if (state.extraActiveCount > 0 && state.extraBadgeText.isNotEmpty()) {
+            val insetV = (8 * dp).toInt()
+            val extraContent = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 999f * dp
+                setColor(pillBg)
+                setStroke((1 * dp).toInt().coerceAtLeast(1), shellStroke)
+            }
+            val extraMask = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 999f * dp
+                setColor(Color.WHITE)
+            }
+            val extraRipple = android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(rippleCol),
+                extraContent,
+                extraMask
+            )
+            binding.btnRoundtableBannerExtra.visibility = View.VISIBLE
+            binding.btnRoundtableBannerExtra.text = state.extraBadgeText
+            binding.btnRoundtableBannerExtra.setTextColor(accentFg)
+            binding.btnRoundtableBannerExtra.contentDescription = "另有 ${state.extraActiveCount} 场进行中的圆桌，点击查看全部圆桌"
+            binding.btnRoundtableBannerExtra.background = android.graphics.drawable.InsetDrawable(extraRipple, 0, insetV, 0, insetV)
+            binding.btnRoundtableBannerExtra.setPadding(
+                (9 * dp).toInt(),
+                (10 * dp).toInt(),
+                (9 * dp).toInt(),
+                (10 * dp).toInt()
+            )
+            binding.btnRoundtableBannerExtra.setOnClickListener {
+                Wave3RoundtableSheetHelper.showRoundtableHubSheet(
+                    activity = this,
+                    scope = scope,
+                    activeTabs = latestPayload?.tabs.orEmpty()
+                )
+            }
+        } else {
+            binding.btnRoundtableBannerExtra.visibility = View.GONE
+            binding.btnRoundtableBannerExtra.setOnClickListener(null)
+        }
+
+        if (state.showDismissButton) {
+            val insetV = (8 * dp).toInt()
+            val dismissMask = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.WHITE)
+            }
+            val dismissRipple = android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(rippleCol),
+                null,
+                dismissMask
+            )
+            binding.btnRoundtableBannerDismiss.visibility = View.VISIBLE
+            binding.btnRoundtableBannerDismiss.text = "✕\uFE0E"
+            binding.btnRoundtableBannerDismiss.setTextColor(accentFg)
+            binding.btnRoundtableBannerDismiss.background = android.graphics.drawable.InsetDrawable(dismissRipple, 0, insetV, 0, insetV)
+            binding.btnRoundtableBannerDismiss.setPadding(
+                (10 * dp).toInt(),
+                (10 * dp).toInt(),
+                (10 * dp).toInt(),
+                (10 * dp).toInt()
+            )
+            binding.btnRoundtableBannerDismiss.setOnClickListener {
+                ChatSessionStore.dismissDoneRoundtableBanner(
+                    hostId = hostId,
+                    roundtableId = state.primaryRoundtableId,
+                    updatedAtMs = if (state.primaryUpdatedAtMs > 0L) state.primaryUpdatedAtMs else System.currentTimeMillis()
+                )
+                lastRoundtableBannerSig = ""
+                updateRoundtableBanner()
+            }
+        } else {
+            binding.btnRoundtableBannerDismiss.visibility = View.GONE
+            binding.btnRoundtableBannerDismiss.setOnClickListener(null)
         }
     }
 
@@ -4928,6 +5210,8 @@ class MainActivity : AppCompatActivity() {
                         adapter.submit(emptyList())
                         syncListBadgeTicker()
                         binding.barAttentionSummary.visibility = View.GONE
+                        binding.barRoundtableBanner.visibility = View.GONE
+                        lastRoundtableBannerSig = ""
                         resetConnectionTracking(clearFetchError = true)
                         app.resetRelayIdentityAsync()
                         Toast.makeText(this@MainActivity, "已重置全局设备密钥，请重新配对中转主机", Toast.LENGTH_LONG).show()
@@ -4960,6 +5244,8 @@ class MainActivity : AppCompatActivity() {
                         adapter.submit(emptyList())
                         syncListBadgeTicker()
                         binding.barAttentionSummary.visibility = View.GONE
+                        binding.barRoundtableBanner.visibility = View.GONE
+                        lastRoundtableBannerSig = ""
                         resetConnectionTracking(clearFetchError = true)
                         app.logoutAndRestartTsnetAsync()
                         Toast.makeText(this@MainActivity, "正在后台注销内置 Tailscale...", Toast.LENGTH_SHORT).show()
@@ -6520,7 +6806,8 @@ class ConversationListAdapter(
     private val onRoleClick: (ListRow) -> Unit,
     private val onAliasClick: (ListRow) -> Unit,
     private val onFedClick: (AgyTabSummary) -> Unit,
-    private val onTeamClick: (AgyTabSummary) -> Unit
+    private val onTeamClick: (AgyTabSummary) -> Unit,
+    private val onRoundtableClick: (AgyTabSummary, RoundtableV2Logic.HomeMemberRoundtableChip) -> Unit
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
     private var rows: List<ListRow> = emptyList()
@@ -6734,6 +7021,10 @@ class ConversationListAdapter(
                     closeOpenSwipe(animate = true)
                     onTeamClick(row.tab)
                 },
+                onRoundtableClick = { chip ->
+                    closeOpenSwipe(animate = true)
+                    onRoundtableClick(row.tab, chip)
+                },
                 click = {
                     if (openedSwipeKey != null) {
                         closeOpenSwipe(animate = true)
@@ -6887,6 +7178,30 @@ class ConversationListAdapter(
         private var boundActiveTimers: List<io.qzz.ifly.agychat.data.AgyTimerSummary> = emptyList()
         private var boundFedExposure: io.qzz.ifly.agychat.data.FedExposureSummary? = null
 
+        private val tvRoundtableBadge: TextView = TextView(b.root.context).apply {
+            textSize = 10.5f
+            setTypeface(null, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            isClickable = true
+            isFocusable = true
+            visibility = View.GONE
+        }
+
+        init {
+            val insertIdx = (b.flowCardChips.indexOfChild(b.tvRoleBadge) + 1).coerceAtLeast(0)
+            b.flowCardChips.addView(
+                tvRoundtableBadge,
+                insertIdx,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+
         fun captureSkeletonRowSpec(dp: Float, isHistory: Boolean): SkeletonRowSpec {
             val cardPx = b.cardContent.height.takeIf { it > 0 } ?: itemView.height
             val rawHeightDp = cardPx / dp
@@ -6988,6 +7303,11 @@ class ConversationListAdapter(
             b.tvRoleBadge.text = ""
             b.tvRoleBadge.contentDescription = null
             b.tvRoleBadge.setOnClickListener(null)
+
+            tvRoundtableBadge.visibility = View.GONE
+            tvRoundtableBadge.text = ""
+            tvRoundtableBadge.contentDescription = null
+            tvRoundtableBadge.setOnClickListener(null)
 
             b.llAliasChip.visibility = View.GONE
             b.llAliasChip.contentDescription = null
@@ -7126,6 +7446,7 @@ class ConversationListAdapter(
             onAliasClick: () -> Unit,
             onFedClick: () -> Unit,
             onTeamClick: () -> Unit,
+            onRoundtableClick: (RoundtableV2Logic.HomeMemberRoundtableChip) -> Unit,
             click: () -> Unit,
             longClick: () -> Unit
         ) {
@@ -7202,13 +7523,15 @@ class ConversationListAdapter(
             val inlineTimerInStateBar = showReasonBar && !canDismiss && activeTimers.isNotEmpty()
             val inlineTaskInStateBar = showReasonBar && !canDismiss && activeTasks.isNotEmpty() && !inlineTimerInStateBar
             val showRoleChip = tab.hasAgy && role != null
+            val rtChip = RoundtableV2Logic.buildHomeMemberRoundtableChip(tab)
+            val showRtChip = rtChip != null
             val showAliasChip = alias.isNotEmpty()
             val showFedChip = tab.fedExposure != null
             val showTimerChip = activeTimers.isNotEmpty() && !inlineTimerInStateBar
             val showTaskChip = activeTasks.isNotEmpty() && !inlineTaskInStateBar
             val showTeamChip = team != null && team.memberCount >= 2
 
-            // Unified FlowChipLayout (strict order: 1. Role -> 2. @Alias|#Code -> 3. Timer / Task / Team)
+            // Unified FlowChipLayout (strict order: 1. Role -> 1b. 会议中 -> 2. @Alias|#Code -> 3. Timer / Task / Team)
             if (showRoleChip) {
                 b.tvRoleBadge.visibility = View.VISIBLE
                 UiFormatHelper.applyRoleBadge(b.tvRoleBadge, role!!)
@@ -7219,6 +7542,58 @@ class ConversationListAdapter(
                 b.tvRoleBadge.text = ""
                 b.tvRoleBadge.contentDescription = null
                 b.tvRoleBadge.setOnClickListener(null)
+            }
+
+            if (showRtChip) {
+                val chip = rtChip!!
+                val dp = ctx.resources.displayMetrics.density
+                val night = ThemeHelper.isNightMode(ctx)
+                val fg = Color.parseColor(if (night) "#A5B4FC" else "#4338CA")
+                val fill = Color.parseColor(if (night) "#1E1B4B" else "#EEF2FF")
+                val stroke = Color.parseColor(if (night) "#4338CA" else "#C7D2FE")
+                val rippleCol = ContextCompat.getColor(ctx, R.color.fed_ripple_blue)
+                val insetV = (10 * dp).toInt()
+                val content = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = 999f * dp
+                    setColor(fill)
+                    setStroke((1 * dp).toInt().coerceAtLeast(1), stroke)
+                }
+                val mask = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = 999f * dp
+                    setColor(Color.WHITE)
+                }
+                val ripple = android.graphics.drawable.RippleDrawable(
+                    android.content.res.ColorStateList.valueOf(rippleCol),
+                    content,
+                    mask
+                )
+                tvRoundtableBadge.visibility = View.VISIBLE
+                tvRoundtableBadge.text = "• ${chip.label}"
+                tvRoundtableBadge.setTextColor(fg)
+                tvRoundtableBadge.minWidth = (44 * dp).toInt()
+                tvRoundtableBadge.minHeight = (44 * dp).toInt()
+                tvRoundtableBadge.background = android.graphics.drawable.InsetDrawable(ripple, 0, insetV, 0, insetV)
+                tvRoundtableBadge.setPadding(
+                    (8 * dp).toInt(),
+                    (12 * dp).toInt(),
+                    (8 * dp).toInt(),
+                    (12 * dp).toInt()
+                )
+                val descParts = buildList {
+                    add(chip.label)
+                    if (chip.topic.isNotBlank()) add(chip.topic)
+                    if (chip.roundBadge.isNotBlank()) add(chip.roundBadge)
+                    add("点击进入圆桌会议室")
+                }
+                tvRoundtableBadge.contentDescription = descParts.joinToString("，")
+                tvRoundtableBadge.setOnClickListener { onRoundtableClick(chip) }
+            } else {
+                tvRoundtableBadge.visibility = View.GONE
+                tvRoundtableBadge.text = ""
+                tvRoundtableBadge.contentDescription = null
+                tvRoundtableBadge.setOnClickListener(null)
             }
 
             if (showAliasChip) {
@@ -7298,7 +7673,7 @@ class ConversationListAdapter(
             boundFedExposure = if (showFedChip) tab.fedExposure else null
 
             b.flowCardChips.visibility = if (
-                showRoleChip || showAliasChip || showFedChip || showTimerChip || showTaskChip || showTeamChip
+                showRoleChip || showRtChip || showAliasChip || showFedChip || showTimerChip || showTaskChip || showTeamChip
             ) View.VISIBLE else View.GONE
 
             // Pure bottom meta: [#shortCode (only when no alias) · ] relativeTime · middleTruncated(cwd)

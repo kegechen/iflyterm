@@ -484,6 +484,10 @@ object ChatSessionStore {
     private val draftUnsupportedHostEpochs = ConcurrentHashMap<String, Long>()
     private val cachedConversationsByHost = ConcurrentHashMap<String, ConversationsPayload>()
     private val cachedConversationsUpdatedAtByHost = ConcurrentHashMap<String, Long>()
+    private val cachedActiveRoundtablesByHost = ConcurrentHashMap<String, List<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableOverview>>()
+    private val roundtableUiStateLock = Any()
+    private val seenRoundtableSummaryByHost = HashMap<String, LinkedHashMap<String, Long>>()
+    private val dismissedDoneRoundtableByHost = HashMap<String, LinkedHashMap<String, Long>>()
     private val hiddenHistoryLock = Any()
     private val hiddenHistoryByHost = HashMap<String, LinkedHashSet<String>>()
 
@@ -651,10 +655,143 @@ object ChatSessionStore {
         return ageMs in 0L until maxAgeMs
     }
 
+    fun getCachedActiveRoundtables(
+        hostId: String = AgyChatApp.instance.getActiveHostId()
+    ): List<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableOverview> {
+        if (hostId.isBlank()) return emptyList()
+        return cachedActiveRoundtablesByHost[hostId]
+            ?: cachedConversationsByHost[hostId]?.activeRoundtables
+            ?: emptyList()
+    }
+
+    /**
+     * Stores the host's active/recent roundtable overviews with strict HostTag/epoch isolation
+     * so stale callbacks from a previous host can never overwrite the active host's banner.
+     */
+    fun putCachedActiveRoundtables(
+        hostId: String,
+        overviews: List<io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableOverview>,
+        expectedEpoch: Long? = null
+    ): Boolean {
+        if (hostId.isBlank()) return false
+        if (expectedEpoch != null) {
+            val app = AgyChatApp.instance
+            if (app.getActiveHostId() != hostId || app.currentHostEpoch() != expectedEpoch) {
+                return false
+            }
+        }
+        cachedActiveRoundtablesByHost[hostId] = overviews
+        val cached = cachedConversationsByHost[hostId]
+        if (cached != null) {
+            cachedConversationsByHost[hostId] = cached.copy(activeRoundtables = overviews)
+        }
+        return true
+    }
+
+    fun clearActiveRoundtablesCache(hostId: String) {
+        if (hostId.isBlank()) return
+        cachedActiveRoundtablesByHost.remove(hostId)
+    }
+
+    fun getSeenRoundtableSummaryMap(
+        hostId: String = AgyChatApp.instance.getActiveHostId()
+    ): Map<String, Long> {
+        if (hostId.isBlank()) return emptyMap()
+        synchronized(roundtableUiStateLock) {
+            return loadRoundtableLongMapLocked(seenRoundtableSummaryByHost, "rt_seen_summary::$hostId", hostId).toMap()
+        }
+    }
+
+    fun markRoundtableSummarySeen(
+        hostId: String,
+        roundtableId: String,
+        updatedAtMs: Long = System.currentTimeMillis()
+    ) {
+        val rtId = roundtableId.trim()
+        if (hostId.isBlank() || rtId.isEmpty()) return
+        synchronized(roundtableUiStateLock) {
+            val map = loadRoundtableLongMapLocked(seenRoundtableSummaryByHost, "rt_seen_summary::$hostId", hostId)
+            val effective = maxOf(updatedAtMs.coerceAtLeast(1L), map[rtId] ?: 0L)
+            map.remove(rtId)
+            map[rtId] = effective
+            trimRoundtableLongMap(map)
+            saveRoundtableLongMapLocked("rt_seen_summary::$hostId", map)
+        }
+    }
+
+    fun getDismissedDoneRoundtableMap(
+        hostId: String = AgyChatApp.instance.getActiveHostId()
+    ): Map<String, Long> {
+        if (hostId.isBlank()) return emptyMap()
+        synchronized(roundtableUiStateLock) {
+            return loadRoundtableLongMapLocked(dismissedDoneRoundtableByHost, "rt_dismissed_done::$hostId", hostId).toMap()
+        }
+    }
+
+    fun dismissDoneRoundtableBanner(
+        hostId: String,
+        roundtableId: String,
+        updatedAtMs: Long = System.currentTimeMillis()
+    ) {
+        val rtId = roundtableId.trim()
+        if (hostId.isBlank() || rtId.isEmpty()) return
+        synchronized(roundtableUiStateLock) {
+            val map = loadRoundtableLongMapLocked(dismissedDoneRoundtableByHost, "rt_dismissed_done::$hostId", hostId)
+            val effective = maxOf(updatedAtMs.coerceAtLeast(1L), map[rtId] ?: 0L)
+            map.remove(rtId)
+            map[rtId] = effective
+            trimRoundtableLongMap(map)
+            saveRoundtableLongMapLocked("rt_dismissed_done::$hostId", map)
+        }
+    }
+
+    private fun loadRoundtableLongMapLocked(
+        cache: HashMap<String, LinkedHashMap<String, Long>>,
+        prefKey: String,
+        hostId: String
+    ): LinkedHashMap<String, Long> {
+        cache[hostId]?.let { return it }
+        val loaded = LinkedHashMap<String, Long>()
+        val raw = draftPrefs.getString(prefKey, "").orEmpty()
+        if (raw.isNotBlank()) {
+            runCatching {
+                val obj = JSONObject(raw)
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next().trim()
+                    val v = obj.optLong(k, 0L)
+                    if (k.isNotEmpty() && v > 0L) loaded[k] = v
+                }
+            }
+        }
+        cache[hostId] = loaded
+        return loaded
+    }
+
+    private fun trimRoundtableLongMap(map: LinkedHashMap<String, Long>, maxEntries: Int = 200) {
+        while (map.size > maxEntries) {
+            val first = map.keys.firstOrNull() ?: break
+            map.remove(first)
+        }
+    }
+
+    private fun saveRoundtableLongMapLocked(prefKey: String, map: LinkedHashMap<String, Long>) {
+        if (map.isEmpty()) {
+            draftPrefs.edit().remove(prefKey).apply()
+            return
+        }
+        val obj = JSONObject()
+        for ((k, v) in map) {
+            obj.put(k, v)
+        }
+        draftPrefs.edit().putString(prefKey, obj.toString()).apply()
+    }
+
     fun putCachedConversations(hostId: String, payload: ConversationsPayload) {
         if (hostId.isBlank()) return
         cachedConversationsByHost[hostId] = payload
         cachedConversationsUpdatedAtByHost[hostId] = SystemClock.elapsedRealtime()
+        cachedActiveRoundtablesByHost[hostId] = payload.activeRoundtables
         val tabByConvId = HashMap<String, AgyTabSummary>(payload.tabs.size)
         val tabByPid = HashMap<Long, AgyTabSummary>(payload.tabs.size)
         for (t in payload.tabs) {
@@ -676,6 +813,8 @@ object ChatSessionStore {
                 var latestAlias = ""
                 var hasLatestTeam = false
                 var latestTeam: SessionTeamInfo? = null
+                var hasLatestRtState = false
+                var latestRtState = TabRoundtableState()
                 val matchedTab = (if (cid.isNotEmpty()) tabByConvId[cid] else null)
                     ?: (if (pid > 0L) tabByPid[pid] else null)
                 if (matchedTab != null) {
@@ -684,6 +823,8 @@ object ChatSessionStore {
                     latestAlias = matchedTab.alias
                     hasLatestTeam = true
                     latestTeam = matchedTab.team
+                    hasLatestRtState = true
+                    latestRtState = matchedTab.roundtableState()
                 } else if (cid.isNotEmpty()) {
                     val matchedConv = convById[cid]
                     if (matchedConv != null) {
@@ -696,6 +837,7 @@ object ChatSessionStore {
                     val roleChanged = s.role != latestRole || !s.roleSynced
                     val aliasChanged = s.alias != latestAlias || !s.aliasSynced
                     val teamChanged = hasLatestTeam && (s.team != latestTeam || !s.teamSynced)
+                    val rtChanged = hasLatestRtState && (applyRoundtableStateToSession(s, latestRtState) || !s.roundtableStateSynced)
                     s.role = latestRole
                     s.roleSynced = true
                     s.alias = latestAlias
@@ -704,9 +846,227 @@ object ChatSessionStore {
                         s.team = latestTeam
                         s.teamSynced = true
                     }
-                    if ((roleChanged || aliasChanged || teamChanged) && s.listener != null) {
+                    if (hasLatestRtState) {
+                        s.roundtableStateSynced = true
+                    }
+                    if ((roleChanged || aliasChanged || teamChanged || rtChanged) && s.listener != null) {
                         toNotify.add(s)
                     }
+                }
+            }
+        }
+        if (toNotify.isNotEmpty()) {
+            mainHandler.post {
+                for (s in toNotify) {
+                    s.listener?.onSessionUpdated(s, isIncremental = true)
+                }
+            }
+        }
+    }
+
+    private fun applyRoundtableStateToSession(session: WarmSession, state: TabRoundtableState): Boolean {
+        val effIn = state.inRoundtable && state.activeRoundtableId.isNotBlank()
+        val effId = if (effIn) state.activeRoundtableId else ""
+        val effCount = if (effIn) state.activeRoundtableCount else 0
+        val effTopic = if (effIn) state.roundtableTopic else ""
+        val effRound = if (effIn) state.roundtableRound else 0
+        val effMax = if (effIn) state.roundtableMaxRounds else 0
+        val effPhase = if (effIn) state.roundtablePhase else ""
+        val effSeatState = if (effIn) state.roundtableSeatState else ""
+        val changed = session.inRoundtable != effIn ||
+            session.activeRoundtableId != effId ||
+            session.activeRoundtableCount != effCount ||
+            session.roundtableTopic != effTopic ||
+            session.roundtableRound != effRound ||
+            session.roundtableMaxRounds != effMax ||
+            session.roundtablePhase != effPhase ||
+            session.roundtableSeatState != effSeatState
+        session.inRoundtable = effIn
+        session.activeRoundtableId = effId
+        session.activeRoundtableCount = effCount
+        session.roundtableTopic = effTopic
+        session.roundtableRound = effRound
+        session.roundtableMaxRounds = effMax
+        session.roundtablePhase = effPhase
+        session.roundtableSeatState = effSeatState
+        return changed
+    }
+
+    /**
+     * Synchronizes a live WS `roundtable_updated` event into the host's cached active_roundtables,
+     * cachedConversations tabs, and active WarmSessions (including clearing `inRoundtable` immediately
+     * when the roundtable reaches DONE / STOPPED / TIMED_OUT so no stale pill remains).
+     */
+    fun syncRoundtableUpdateAcrossCaches(
+        hostId: String,
+        event: io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableUpdateEvent
+    ) {
+        if (hostId.isBlank() || event.roundtableId.isBlank()) return
+        val statusUp = event.status.trim().uppercase(java.util.Locale.ROOT)
+        val isTerminal = statusUp == "DONE" || statusUp == "STOPPED" || statusUp == "TIMED_OUT"
+
+        // 1. Update host-scoped activeRoundtables list
+        val currentList = getCachedActiveRoundtables(hostId).toMutableList()
+        val existIdx = currentList.indexOfFirst { it.roundtableId == event.roundtableId }
+        val existing = if (existIdx >= 0) currentList[existIdx] else null
+        val seats = event.seats
+        val speakingAlias = when {
+            isTerminal -> ""
+            event.hasActiveSpeakerSeatId && event.activeSpeakerSeatId.isBlank() -> ""
+            seats != null -> {
+                val sp = seats.firstOrNull {
+                    (event.activeSpeakerSeatId.isNotBlank() && it.seatId == event.activeSpeakerSeatId) ||
+                        it.state.equals("speaking", ignoreCase = true)
+                }
+                sp?.alias?.trim()?.ifEmpty { sp.roleBadge.trim().ifEmpty { sp.shortCode.trim() } }.orEmpty()
+            }
+            else -> existing?.speakingAlias.orEmpty()
+        }
+        val queuedCount = when {
+            isTerminal -> 0
+            event.hasSpeakQueue -> event.speakQueue.size
+            seats != null -> seats.count { it.state.equals("queued_to_speak", ignoreCase = true) }
+            else -> existing?.queuedCount ?: 0
+        }
+        val thinkingCount = when {
+            isTerminal -> 0
+            seats != null -> seats.count {
+                val st = io.qzz.ifly.agychat.RoundtableV2Logic.normalizeSeatState(it.state)
+                st == io.qzz.ifly.agychat.RoundtableV2Logic.SEAT_THINKING ||
+                    st == io.qzz.ifly.agychat.RoundtableV2Logic.SEAT_PENDING ||
+                    st == io.qzz.ifly.agychat.RoundtableV2Logic.SEAT_QUEUED
+            }
+            else -> existing?.thinkingCount ?: 0
+        }
+        val agreedCount = event.summaryCard?.let { sc ->
+            if (sc.agreedItems.isNotEmpty()) sc.agreedItems.size else sc.consensus.size
+        } ?: existing?.agreedCount ?: 0
+        val disputedCount = event.summaryCard?.let { sc ->
+            if (sc.disputedItems.isNotEmpty()) sc.disputedItems.size else sc.divergences.size
+        } ?: existing?.disputedCount ?: 0
+
+        val updatedOverview = io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableOverview(
+            roundtableId = event.roundtableId,
+            topic = event.topic.ifBlank { existing?.topic.orEmpty() },
+            status = statusUp.ifBlank { existing?.status ?: "RUNNING" },
+            currentRound = if (event.currentRound > 0) event.currentRound else (existing?.currentRound ?: 1),
+            maxRounds = if (event.maxRounds > 0) event.maxRounds else (existing?.maxRounds ?: io.qzz.ifly.agychat.Wave3AndroidLogic.ROUNDTABLE_DEFAULT_ROUNDS),
+            roundPhase = event.roundPhase.ifBlank { existing?.roundPhase.orEmpty() },
+            speakingAlias = speakingAlias,
+            queuedCount = queuedCount,
+            thinkingCount = thinkingCount,
+            seatCount = seats?.size ?: (existing?.seatCount ?: 0),
+            agreedCount = agreedCount,
+            disputedCount = disputedCount,
+            updatedAtMs = if (event.updatedAtMs > 0L) event.updatedAtMs else maxOf(existing?.updatedAtMs ?: 0L, System.currentTimeMillis())
+        )
+        if (existIdx >= 0) {
+            if (statusUp == "STOPPED" || statusUp == "TIMED_OUT") {
+                currentList.removeAt(existIdx)
+            } else {
+                currentList[existIdx] = updatedOverview
+            }
+        } else if (statusUp == "RUNNING" || statusUp == "CONVERGING" || statusUp == "DONE") {
+            currentList.add(0, updatedOverview)
+        }
+        cachedActiveRoundtablesByHost[hostId] = currentList
+
+        // 2. Sync cachedConversations tabs & active WarmSessions
+        val seatByConvId = HashMap<String, io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableSeat>()
+        val seatByPid = HashMap<Long, io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableSeat>()
+        if (seats != null) {
+            for (seat in seats) {
+                if (seat.conversationId.isNotBlank()) seatByConvId[seat.conversationId] = seat
+                if (seat.wtPid > 0L) seatByPid[seat.wtPid] = seat
+            }
+        }
+        val cached = cachedConversationsByHost[hostId]
+        if (cached != null) {
+            var tabsChanged = false
+            val updatedTabs = cached.tabs.map { t ->
+                val matchedSeat = (if (t.conversationId.isNotBlank()) seatByConvId[t.conversationId] else null)
+                    ?: (if (t.wtPid > 0L) seatByPid[t.wtPid] else null)
+                val sameRt = t.activeRoundtableId == event.roundtableId
+                when {
+                    isTerminal && sameRt && t.inRoundtable -> {
+                        tabsChanged = true
+                        t.copy(
+                            inRoundtable = false,
+                            activeRoundtableId = "",
+                            activeRoundtableCount = 0,
+                            roundtableTopic = "",
+                            roundtableRound = 0,
+                            roundtableMaxRounds = 0,
+                            roundtablePhase = "",
+                            roundtableSeatState = ""
+                        )
+                    }
+                    !isTerminal && matchedSeat != null -> {
+                        val nextState = TabRoundtableState(
+                            inRoundtable = true,
+                            activeRoundtableId = event.roundtableId,
+                            activeRoundtableCount = maxOf(t.activeRoundtableCount, 1),
+                            roundtableTopic = updatedOverview.topic.ifBlank { t.roundtableTopic },
+                            roundtableRound = updatedOverview.currentRound,
+                            roundtableMaxRounds = updatedOverview.maxRounds,
+                            roundtablePhase = updatedOverview.roundPhase,
+                            roundtableSeatState = matchedSeat.state
+                        )
+                        if (t.roundtableState() != nextState) {
+                            tabsChanged = true
+                            t.copy(
+                                inRoundtable = nextState.inRoundtable,
+                                activeRoundtableId = nextState.activeRoundtableId,
+                                activeRoundtableCount = nextState.activeRoundtableCount,
+                                roundtableTopic = nextState.roundtableTopic,
+                                roundtableRound = nextState.roundtableRound,
+                                roundtableMaxRounds = nextState.roundtableMaxRounds,
+                                roundtablePhase = nextState.roundtablePhase,
+                                roundtableSeatState = nextState.roundtableSeatState
+                            )
+                        } else t
+                    }
+                    else -> t
+                }
+            }
+            cachedConversationsByHost[hostId] = cached.copy(
+                tabs = if (tabsChanged) updatedTabs else cached.tabs,
+                activeRoundtables = currentList
+            )
+        }
+
+        val toNotify = mutableListOf<WarmSession>()
+        synchronized(sessionsLock) {
+            for (s in sessions.values) {
+                if (s.hostId != hostId) continue
+                val matchedSeat = (if (s.conversationId.isNotBlank()) seatByConvId[s.conversationId] else null)
+                    ?: (if (s.boundPid > 0L) seatByPid[s.boundPid] else null)
+                val sameRt = s.activeRoundtableId == event.roundtableId
+                val changed = when {
+                    isTerminal && sameRt && s.inRoundtable -> {
+                        s.roundtableStateSynced = true
+                        applyRoundtableStateToSession(s, TabRoundtableState(inRoundtable = false))
+                    }
+                    !isTerminal && matchedSeat != null -> {
+                        s.roundtableStateSynced = true
+                        applyRoundtableStateToSession(
+                            s,
+                            TabRoundtableState(
+                                inRoundtable = true,
+                                activeRoundtableId = event.roundtableId,
+                                activeRoundtableCount = maxOf(s.activeRoundtableCount, 1),
+                                roundtableTopic = updatedOverview.topic.ifBlank { s.roundtableTopic },
+                                roundtableRound = updatedOverview.currentRound,
+                                roundtableMaxRounds = updatedOverview.maxRounds,
+                                roundtablePhase = updatedOverview.roundPhase,
+                                roundtableSeatState = matchedSeat.state
+                            )
+                        )
+                    }
+                    else -> false
+                }
+                if (changed && s.listener != null) {
+                    toNotify.add(s)
                 }
             }
         }
@@ -1048,6 +1408,15 @@ object ChatSessionStore {
         if (hostId.isBlank()) return
         cachedConversationsByHost.remove(hostId)
         cachedConversationsUpdatedAtByHost.remove(hostId)
+        cachedActiveRoundtablesByHost.remove(hostId)
+        synchronized(roundtableUiStateLock) {
+            seenRoundtableSummaryByHost.remove(hostId)
+            dismissedDoneRoundtableByHost.remove(hostId)
+            draftPrefs.edit()
+                .remove("rt_seen_summary::$hostId")
+                .remove("rt_dismissed_done::$hostId")
+                .apply()
+        }
         val toClose = mutableListOf<WarmSession>()
         synchronized(sessionsLock) {
             val it = sessions.entries.iterator()
@@ -1140,6 +1509,15 @@ object ChatSessionStore {
         var fedExposureSynced: Boolean = false
         var activeFedTurn: FedActiveTurnSummary? = null
         var activeFedTurnSynced: Boolean = false
+        var inRoundtable: Boolean = false
+        var activeRoundtableId: String = ""
+        var activeRoundtableCount: Int = 0
+        var roundtableTopic: String = ""
+        var roundtableRound: Int = 0
+        var roundtableMaxRounds: Int = 0
+        var roundtablePhase: String = ""
+        var roundtableSeatState: String = ""
+        var roundtableStateSynced: Boolean = false
         var hasMore: Boolean = false
         var historyWindowMode: String = "" // "" | "tail" | "around_seq"
         var historyAnchorSeq: Int = 0
@@ -1161,6 +1539,7 @@ object ChatSessionStore {
         val items = mutableListOf<AgyChatItem>()
         val expandedToolIds = mutableSetOf<String>()
         val expandedThinkingIds = mutableSetOf<String>()
+        val expandedRoundtableMsgIds = mutableSetOf<String>()
 
         var draftText: String = ""
         val draftImageUris = mutableListOf<String>()
@@ -1912,6 +2291,14 @@ object ChatSessionStore {
             closeWsInternal(s)
             s.dispatchingQueue = false
         }
+        if (newHostId.isBlank()) {
+            cachedActiveRoundtablesByHost.clear()
+        } else {
+            val keys = cachedActiveRoundtablesByHost.keys.toList()
+            for (k in keys) {
+                if (k != newHostId) cachedActiveRoundtablesByHost.remove(k)
+            }
+        }
     }
 
     fun enqueuePrompt(session: WarmSession, text: String): String? {
@@ -2432,6 +2819,7 @@ object ChatSessionStore {
                     mainHandler.post {
                         val app = AgyChatApp.instance
                         if (app.getActiveHostId() == targetHostId && app.currentHostEpoch() == myEpoch) {
+                            syncRoundtableUpdateAcrossCaches(targetHostId, ev)
                             io.qzz.ifly.agychat.RoundtableV2Logic.dispatchEvent(targetHostId, ev)
                         }
                     }
@@ -2993,6 +3381,8 @@ object ChatSessionStore {
             session.activeTasks = emptyList()
             session.activeTasksLoaded = false
             session.planSteps = emptyList()
+            applyRoundtableStateToSession(session, TabRoundtableState(inRoundtable = false))
+            session.roundtableStateSynced = false
             cancelOptimisticReconcile(session)
             for (opt in session.optimisticPrompts) {
                 if (opt.status == "sent") {
@@ -3038,6 +3428,8 @@ object ChatSessionStore {
             session.activeTasksLoaded = false
             session.planSteps = emptyList()
             session.planStepsCollapsed = false
+            applyRoundtableStateToSession(session, TabRoundtableState(inRoundtable = false))
+            session.roundtableStateSynced = false
             session.historyWindowMode = ""
             session.historyAnchorSeq = 0
             session.historyHasMoreNewer = false
@@ -3285,6 +3677,42 @@ object ChatSessionStore {
                 }
             }
         }
+        if (snap.hasRoundtableStateField) {
+            val nextRtState = if (snapCleared) TabRoundtableState(inRoundtable = false) else snap.roundtableState()
+            val rtChanged = applyRoundtableStateToSession(session, nextRtState) || !session.roundtableStateSynced
+            session.roundtableStateSynced = true
+            if (rtChanged && !snapCleared && (session.conversationId.isNotBlank() || session.boundPid > 0L)) {
+                val cached = cachedConversationsByHost[session.hostId]
+                if (cached != null) {
+                    val cid = session.conversationId.trim()
+                    val pid = session.boundPid
+                    var changed = false
+                    val updatedTabs = cached.tabs.map { t ->
+                        val match = (cid.isNotEmpty() && t.conversationId == cid) || (pid > 0L && t.wtPid == pid)
+                        if (match && t.roundtableState() != nextRtState) {
+                            changed = true
+                            val effIn = nextRtState.inRoundtable && nextRtState.activeRoundtableId.isNotBlank()
+                            t.copy(
+                                inRoundtable = effIn,
+                                activeRoundtableId = if (effIn) nextRtState.activeRoundtableId else "",
+                                activeRoundtableCount = if (effIn) nextRtState.activeRoundtableCount else 0,
+                                roundtableTopic = if (effIn) nextRtState.roundtableTopic else "",
+                                roundtableRound = if (effIn) nextRtState.roundtableRound else 0,
+                                roundtableMaxRounds = if (effIn) nextRtState.roundtableMaxRounds else 0,
+                                roundtablePhase = if (effIn) nextRtState.roundtablePhase else "",
+                                roundtableSeatState = if (effIn) nextRtState.roundtableSeatState else ""
+                            )
+                        } else t
+                    }
+                    if (changed) {
+                        cachedConversationsByHost[session.hostId] = cached.copy(tabs = updatedTabs)
+                    }
+                }
+            }
+        } else if (snapCleared) {
+            applyRoundtableStateToSession(session, TabRoundtableState(inRoundtable = false))
+            session.roundtableStateSynced = false
+        }
         val wasInitialized = session.initialized
         val wasResyncing = session.needsStateResync
         val prevRunState = session.runState
@@ -3362,6 +3790,7 @@ object ChatSessionStore {
             session.contextStats = null
             session.expandedToolIds.clear()
             session.expandedThinkingIds.clear()
+            session.expandedRoundtableMsgIds.clear()
             session.reconciledUserSeqs.clear()
             // Intentionally preserve optimisticPrompts here: snapCleared on a non-blank conversation
             // already took the switchedToDifferentConv branch above, so reaching here means a brand-new

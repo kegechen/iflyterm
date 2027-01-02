@@ -15,7 +15,9 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
 import android.graphics.drawable.RippleDrawable
+import io.qzz.ifly.agychat.data.RoundtableChatMeta
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
@@ -37,6 +39,7 @@ import kotlin.math.roundToInt
 // ============================================================================
 
 enum class AgentProtocolKind(val priority: Int) {
+    ROUNDTABLE(7),
     DONE(6),
     PROGRESS(5),
     ACK(4),
@@ -46,6 +49,7 @@ enum class AgentProtocolKind(val priority: Int) {
 
     companion object {
         fun fromWire(raw: String?): AgentProtocolKind = when (raw?.trim()?.uppercase(Locale.US)) {
+            "ROUNDTABLE" -> ROUNDTABLE
             "DONE" -> DONE
             "PROGRESS" -> PROGRESS
             "ACK" -> ACK
@@ -62,7 +66,8 @@ enum class AgentProtocolThemeKey(val key: String, val paletteKey: String, val de
     DONE_PASS("done_pass", "emerald", "已完成"),
     DONE_REWORK("done_rework", "coral", "REWORK"),
     PING("ping", "amber", "催办"),
-    PROGRESS("progress", "indigo", "进展")
+    PROGRESS("progress", "indigo", "进展"),
+    ROUNDTABLE("roundtable", "violet", "圆桌会议")
 }
 
 data class AgentProtocolPaletteColors(
@@ -127,6 +132,14 @@ object AgentProtocolThemes {
             accentBar = rgb(0x6368B8),
             badgeFg = rgb(0x464B9E),
             badgeBg = rgba(99, 104, 184, 0.13f)
+        ),
+        // Roundtable 3.0 Morandi indigo-violet soft wash (WCAG 2.1 AA 6.76:1)
+        AgentProtocolThemeKey.ROUNDTABLE to AgentProtocolPaletteColors(
+            washBg = rgb(0xF5F4FC),
+            border = rgba(99, 102, 241, 0.26f),
+            accentBar = rgb(0x6366F1),
+            badgeFg = rgb(0x4338CA),
+            badgeBg = rgba(99, 102, 241, 0.13f)
         )
     )
 
@@ -172,6 +185,14 @@ object AgentProtocolThemes {
             accentBar = rgb(0x8A90DC),
             badgeFg = rgb(0xB2B7EE),
             badgeBg = rgba(138, 144, 220, 0.18f)
+        ),
+        // Roundtable 3.0 Morandi indigo-violet soft wash (WCAG 2.1 AA 7.64:1)
+        AgentProtocolThemeKey.ROUNDTABLE to AgentProtocolPaletteColors(
+            washBg = rgb(0x1A1B2E),
+            border = rgba(129, 140, 248, 0.32f),
+            accentBar = rgb(0x818CF8),
+            badgeFg = rgb(0xC4B5FD),
+            badgeBg = rgba(139, 92, 246, 0.22f)
         )
     )
 
@@ -212,7 +233,8 @@ data class AgentProtocolMessageInput(
     val text: String,
     val isVoice: Boolean = false,
     val hasImages: Boolean = false,
-    val hasQuote: Boolean = false
+    val hasQuote: Boolean = false,
+    val roundtableMeta: RoundtableChatMeta? = null
 )
 
 data class AgentProtocolParseContext(
@@ -236,7 +258,16 @@ data class ParsedAgentProtocolMessage(
     val footnoteSummary: String,
     val footnoteRaw: String,
     val aliasMappings: List<AgentAliasMappingEntry>,
-    val rawText: String
+    val rawText: String,
+    val isRoundtable: Boolean = false,
+    val roundtableId: String = "",
+    val roundtableTopic: String = "",
+    val roundtableRound: Int = 0,
+    val roundtableMaxRounds: Int = 0,
+    val roundtablePhaseLabel: String = "",
+    val roundtableDirectionLabel: String = "",
+    val roundtableSeatId: String = "",
+    val collapsedByDefault: Boolean = true
 )
 
 object AgentProtocolParser {
@@ -262,6 +293,55 @@ object AgentProtocolParser {
     private val ORDERED_LIST_RE = Regex("""^(\d{1,3}[.)、])\s+(.+)$""")
     private val BULLET_LIST_RE = Regex("""^([-*•])\s+(.+)$""")
     private val SHORT_CODE_RE = Regex("""^[a-z0-9]{4}$""")
+
+    // Roundtable 3.0 machine-tag fallback matchers & sanitizers (strictly linear, anchored where detecting)
+    private val RT_LEADING_BRACKET_RE = Regex(
+        """^\s*\[\s*(?:(?:REQ|DONE|ACK|PING|PROGRESS|NOTE)\s+)?(RTFF(?:-[A-Za-z0-9_-]{1,48}|[0-9A-Fa-f]{4,32})?|RT-[A-Za-z0-9_-]{2,48})\s*\]""",
+        RegexOption.IGNORE_CASE
+    )
+    private val RT_LEADING_COMMENT_RE = Regex(
+        """^\s*<!--\s*RT(?:FF)?(?:[:\s_-][^>]{0,120})?-->""",
+        RegexOption.IGNORE_CASE
+    )
+    private val RT_LEADING_BARE_RE = Regex(
+        """^\s*(?:RTFF(?:-[A-Za-z0-9_-]{1,48}|[0-9A-Fa-f]{4,32})?|RT-[A-Za-z0-9]{4,16}-R\d+-S\d+(?:-T\d+)?)(?:\s|$)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val RT_INLINE_COMMENT_RE = Regex(
+        """<!--\s*RT(?:FF)?(?:[:\s_-][^>]{0,120})?-->""",
+        RegexOption.IGNORE_CASE
+    )
+    private val RT_INLINE_BRACKET_RE = Regex(
+        """\[\s*(?:(?:REQ|DONE|ACK|PING|PROGRESS|NOTE)\s+)?(?:RTFF(?:-[A-Za-z0-9_-]{1,48}|[0-9A-Fa-f]{4,32})?|RT-[A-Za-z0-9_-]{2,48})\s*\]""",
+        RegexOption.IGNORE_CASE
+    )
+    private val RT_INLINE_BARE_RE = Regex(
+        """(?<![A-Za-z0-9_/])(?:RTFF(?:-[A-Za-z0-9_-]{1,48}|[0-9A-Fa-f]{4,32})?|RT-[A-Za-z0-9]{4,16}-R\d+-S\d+(?:-T\d+)?|RT-[0-9A-Fa-f]{6,16}(?:-R\d+(?:-S\d+)?(?:-T\d+)?)?)(?![A-Za-z0-9_])"""
+    )
+    private val RT_REPLY_FOOTER_RE = Regex(
+        """^\s*回复首行请携带\s*\[(?:DONE|ACK)\s+[^\]]+\]\s*以便圆桌自动归集[。.]?\s*$"""
+    )
+    private val RT_ID_FULL_RE = Regex(
+        """(?i)\bRT-([A-Za-z0-9]{4,16})-R(\d+)-S(\d+)(?:-T\d+)?\b"""
+    )
+    private val RT_COMMENT_ID_RE = Regex(
+        """(?i)<!--\s*RT\s*:\s*(rt_[A-Za-z0-9_-]{4,32})"""
+    )
+    private val RT_COMMENT_HEX_RE = Regex(
+        """(?i)<!--\s*RT(?:FF)?-([0-9A-Fa-f]{6,16})\b"""
+    )
+    private val RT_SHORT_HEX_RE = Regex(
+        """(?i)\bRT(?:FF)?-([0-9A-Fa-f]{6,16})(?:\b|-)"""
+    )
+    private val RT_HEADER_META_RE = Regex(
+        """【iFlyTerm\s*多模型圆桌\s*·\s*第\s*(\d+)(?:\s*/\s*(\d+))?\s*轮(?:\s*·\s*([^】]+))?】"""
+    )
+    private val RT_ROUND_FALLBACK_RE = Regex("""第\s*(\d+)(?:\s*/\s*(\d+))?\s*轮""")
+    private val RT_TOPIC_BRACKET_RE = Regex("""^【议题】\s*(.+)$""")
+    private val RT_TOPIC_COLON_RE = Regex("""^议题\s*[:：]\s*(.+)$""")
+    private val RT_BOILERPLATE_LINE_RE = Regex(
+        """^(?:【iFlyTerm\s*多模型圆桌[^】]*】|【只读(?:评审)?约束】|【参会席位】|【议题】|议题\s*[:：])"""
+    )
 
     private val FILE_PATH_RE = Regex(
         """(?:https?://\S+)|(?:[A-Za-z]:[/\\][^\s"'`<>()\[\]，。；：！？]+)|(?:(?<![A-Za-z0-9_:])/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+(?:\.[A-Za-z0-9]{1,10})?(?::\d+(?:-\d+)?)?)|(?:(?<![A-Za-z0-9_./:-])[A-Za-z0-9_-]+(?:/[A-Za-z0-9._-]+)+\.(?:md|kt|java|js|mjs|ts|tsx|go|css|html|xml|json|yml|yaml|sh|ps1|png|svg)(?::\d+(?:-\d+)?)?)"""
@@ -416,7 +496,248 @@ object AgentProtocolParser {
             AgentProtocolThemeKey.DONE_PASS -> if (hasSender) "收到来自 $senderAlias 的答复" else "收到 Agent 协同答复"
             AgentProtocolThemeKey.PING -> if (hasSender) "收到来自 $senderAlias 的催办" else "收到 Agent 进度催办"
             AgentProtocolThemeKey.PROGRESS -> if (hasSender) "收到来自 $senderAlias 的进展同步" else "收到 Agent 进展同步"
+            AgentProtocolThemeKey.ROUNDTABLE -> "圆桌会议"
         }
+    }
+
+    /**
+     * Strips ALL Roundtable machine tracking noise (`RT-xxxx-Rx-Sx`, `RTFF`, `[REQ RT-...]`,
+     * `[DONE RT-...]`, `<!-- RT:... -->`, reply-instruction footer, alias mapping, reply guide)
+     * while preserving fenced Markdown code blocks verbatim.
+     */
+    fun sanitizeRoundtableText(raw: String): String {
+        if (raw.isBlank()) return ""
+        val normalized = raw.take(MAX_INPUT_CHARS).replace("\r\n", "\n").replace("\r", "\n")
+        val lines = normalized.split('\n')
+        val out = ArrayList<String>(lines.size)
+        var inFence = false
+        for (line in lines) {
+            val trimmedStart = line.trimStart()
+            if (trimmedStart.startsWith("```") || trimmedStart.startsWith("~~~")) {
+                inFence = !inFence
+                out.add(line)
+                continue
+            }
+            if (inFence) {
+                out.add(line)
+                continue
+            }
+            val trimmed = line.trim()
+            if (trimmed.isNotEmpty() && (
+                    RT_REPLY_FOOTER_RE.matches(trimmed) ||
+                    ALIAS_MAPPING_LINE_RE.matches(trimmed) ||
+                    REPLY_GUIDE_HEADER_RE.containsMatchIn(trimmed)
+                )
+            ) {
+                continue
+            }
+            var cleaned = RT_INLINE_COMMENT_RE.replace(line, "")
+            cleaned = RT_INLINE_BRACKET_RE.replace(cleaned, "")
+            cleaned = RT_INLINE_BARE_RE.replace(cleaned, "")
+            if (cleaned.isBlank() && line.isNotBlank()) {
+                continue
+            }
+            // Collapse leading whitespace only when a leading machine tag was stripped
+            if (cleaned != line && cleaned.startsWith(" ")) {
+                cleaned = cleaned.trimStart()
+            }
+            out.add(cleaned.trimEnd())
+        }
+        val firstPass = out.joinToString("\n").trim()
+        return RoundtableV2Logic.stripMachineProtocolNoise(firstPass)
+    }
+
+    /**
+     * Fast linear check for legacy servers (no `roundtable_meta`) to detect Roundtable messages
+     * anchored at the head of the text (never matching mid-sentence mentions in normal human chat).
+     */
+    fun looksLikeLegacyRoundtableText(rawText: String): Boolean {
+        if (rawText.isBlank()) return false
+        val head = rawText.take(512).replace("\r\n", "\n").replace("\r", "\n").trimStart()
+        if (head.isEmpty()) return false
+        val firstLine = head.substringBefore('\n')
+        if (RT_LEADING_BRACKET_RE.containsMatchIn(firstLine) ||
+            RT_LEADING_COMMENT_RE.containsMatchIn(firstLine) ||
+            RT_LEADING_BARE_RE.containsMatchIn(firstLine)
+        ) {
+            return true
+        }
+        return false
+    }
+
+    fun buildRoundtableCardTitle(topic: String, round: Int = 0): String {
+        val cleanTopic = sanitizeRoundtableText(topic).trim()
+        return buildString {
+            append("圆桌会议")
+            if (round > 0) append(" · 第 ").append(round).append(" 轮")
+            if (cleanTopic.isNotEmpty()) append(" · ").append(cleanTopic)
+        }
+    }
+
+    fun formatRoundtableMetaBadge(parsed: ParsedAgentProtocolMessage): String {
+        val meta = RoundtableChatMeta(
+            roundtableId = parsed.roundtableId,
+            topic = parsed.roundtableTopic,
+            round = parsed.roundtableRound,
+            maxRounds = parsed.roundtableMaxRounds,
+            phaseLabel = parsed.roundtablePhaseLabel,
+            seatId = parsed.roundtableSeatId,
+            kind = if (parsed.roundtableDirectionLabel == "我的发言") "reply" else "prompt",
+            summary = parsed.summary,
+            collapsedByDefault = parsed.collapsedByDefault
+        )
+        val formatted = RoundtableV2Logic.formatPersonalChatCardBadge(meta)
+        return if (formatted == "圆桌会议") "" else formatted
+    }
+
+    private fun extractRoundtableIdFromText(raw: String): String {
+        val head = raw.take(1024)
+        RT_COMMENT_ID_RE.find(head)?.let { m ->
+            val id = m.groupValues[1].trim()
+            if (id.isNotEmpty()) return id
+        }
+        RT_ID_FULL_RE.find(head)?.let { m ->
+            val hex = m.groupValues[1].trim().lowercase(Locale.US)
+            if (hex.isNotEmpty()) return "rt_$hex"
+        }
+        RT_COMMENT_HEX_RE.find(head)?.let { m ->
+            val hex = m.groupValues[1].trim().lowercase(Locale.US)
+            if (hex.isNotEmpty()) return "rt_$hex"
+        }
+        RT_SHORT_HEX_RE.find(head)?.let { m ->
+            val hex = m.groupValues[1].trim().lowercase(Locale.US)
+            if (hex.isNotEmpty()) return "rt_$hex"
+        }
+        return ""
+    }
+
+    private fun extractRoundtableSeatFromText(raw: String): String {
+        val m = RT_ID_FULL_RE.find(raw.take(512)) ?: return ""
+        val seatNum = m.groupValues[3].toIntOrNull() ?: return ""
+        return if (seatNum > 0) "s$seatNum" else ""
+    }
+
+    private fun extractRoundtableRoundMeta(raw: String): Triple<Int, Int, String> {
+        val head = raw.take(1024)
+        var round = 0
+        var maxRounds = 0
+        var phaseLabel = ""
+        RT_HEADER_META_RE.find(head)?.let { m ->
+            round = m.groupValues[1].toIntOrNull() ?: 0
+            maxRounds = m.groupValues[2].toIntOrNull() ?: 0
+            phaseLabel = m.groupValues[3].trim()
+        }
+        if (round <= 0) {
+            RT_ID_FULL_RE.find(head)?.let { m ->
+                round = m.groupValues[2].toIntOrNull() ?: 0
+            }
+        }
+        if (round <= 0) {
+            RT_ROUND_FALLBACK_RE.find(head)?.let { m ->
+                round = m.groupValues[1].toIntOrNull() ?: 0
+                if (maxRounds <= 0) maxRounds = m.groupValues[2].toIntOrNull() ?: 0
+            }
+        }
+        return Triple(round, maxRounds, phaseLabel)
+    }
+
+    private fun extractRoundtableTopicFromText(cleanBody: String): String {
+        for (rawLine in cleanBody.lineSequence().take(16)) {
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty()) continue
+            RT_TOPIC_BRACKET_RE.matchEntire(trimmed)?.let { m ->
+                val t = sanitizeRoundtableText(m.groupValues[1]).trim()
+                if (t.isNotEmpty()) return t
+            }
+            RT_TOPIC_COLON_RE.matchEntire(trimmed)?.let { m ->
+                val t = sanitizeRoundtableText(m.groupValues[1]).trim()
+                if (t.isNotEmpty()) return t
+            }
+        }
+        return ""
+    }
+
+    private fun extractRoundtableSummary(cleanBody: String, cleanTopic: String): String {
+        val picked = ArrayList<String>(2)
+        var inFence = false
+        for (rawLine in cleanBody.lineSequence()) {
+            val trimmed = rawLine.trim()
+            if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+                inFence = !inFence
+                continue
+            }
+            if (inFence || trimmed.isEmpty()) continue
+            if (RT_BOILERPLATE_LINE_RE.containsMatchIn(trimmed)) continue
+            val strippedMd = trimmed
+                .removePrefix("### ")
+                .removePrefix("## ")
+                .removePrefix("# ")
+                .removePrefix("- ")
+                .removePrefix("* ")
+                .removePrefix("> ")
+                .trim()
+            if (strippedMd.isEmpty()) continue
+            if (cleanTopic.isNotEmpty() && strippedMd == cleanTopic) continue
+            picked.add(strippedMd)
+            if (picked.size >= 2) break
+        }
+        val joined = picked.joinToString(" ").trim()
+        return if (joined.length > 120) "${joined.take(119).trimEnd()}…" else joined
+    }
+
+    private fun buildRoundtableParsedMessage(
+        input: AgentProtocolMessageInput,
+        meta: RoundtableChatMeta?
+    ): ParsedAgentProtocolMessage {
+        val cleanBody = sanitizeRoundtableText(input.text)
+        val (inferredRound, inferredMaxRounds, inferredPhase) = extractRoundtableRoundMeta(input.text)
+        val roundtableId = meta?.roundtableId?.trim().orEmpty().ifBlank { extractRoundtableIdFromText(input.text) }
+        val round = (meta?.round ?: 0).let { if (it > 0) it else inferredRound }
+        val maxRounds = (meta?.maxRounds ?: 0).let { if (it > 0) it else inferredMaxRounds }
+        val phaseLabel = sanitizeRoundtableText(meta?.phaseLabel.orEmpty()).ifBlank { inferredPhase }
+        val seatId = meta?.seatId?.trim().orEmpty().ifBlank { extractRoundtableSeatFromText(input.text) }
+        val cleanTopic = sanitizeRoundtableText(meta?.topic.orEmpty()).ifBlank { extractRoundtableTopicFromText(cleanBody) }
+        val isReply = when {
+            meta != null && meta.kind.equals("reply", ignoreCase = true) -> true
+            meta != null && meta.kind.equals("prompt", ignoreCase = true) -> false
+            else -> input.role.trim().equals("assistant", ignoreCase = true)
+        }
+        val directionLabel = if (isReply) "我的发言" else "收到派发"
+        val title = buildRoundtableCardTitle(cleanTopic, round)
+        val rawSummary = sanitizeRoundtableText(meta?.summary.orEmpty()).trim()
+        val summary = if (rawSummary.isNotEmpty()) {
+            if (rawSummary.length > 120) "${rawSummary.take(119).trimEnd()}…" else rawSummary
+        } else {
+            extractRoundtableSummary(cleanBody, cleanTopic)
+        }
+        val blocks = parseStructuredBody(cleanBody)
+        return ParsedAgentProtocolMessage(
+            kind = AgentProtocolKind.ROUNDTABLE,
+            themeKey = AgentProtocolThemeKey.ROUNDTABLE,
+            reqId = "",
+            allTags = emptyList(),
+            verdict = "",
+            badgeLabel = AgentProtocolThemeKey.ROUNDTABLE.defaultBadgeLabel,
+            senderAlias = "",
+            title = title,
+            summary = summary,
+            bodyText = cleanBody,
+            blocks = blocks,
+            hasFootnotes = false,
+            footnoteSummary = "",
+            footnoteRaw = "",
+            aliasMappings = emptyList(),
+            rawText = cleanBody,
+            isRoundtable = true,
+            roundtableId = roundtableId,
+            roundtableTopic = cleanTopic,
+            roundtableRound = round,
+            roundtableMaxRounds = maxRounds,
+            roundtablePhaseLabel = phaseLabel,
+            roundtableDirectionLabel = directionLabel,
+            roundtableSeatId = seatId,
+            collapsedByDefault = meta?.collapsedByDefault ?: true
+        )
     }
 
     fun shortenDisplayPath(rawPath: String, maxLen: Int = 42): String {
@@ -535,17 +856,38 @@ object AgentProtocolParser {
     }
 
     /**
-     * Conservative parser for Agent cross-session protocol messages (§1.1 - §1.4).
+     * Conservative parser for Agent cross-session protocol messages (§1.1 - §1.4)
+     * and Roundtable 3.0 personal-chat messages (explicit `roundtableMeta` + legacy `RT-`/`RTFF` fallback).
      * Returns null for any regular human user message.
      */
     fun parse(input: AgentProtocolMessageInput, ctx: AgentProtocolParseContext = AgentProtocolParseContext()): ParsedAgentProtocolMessage? {
-        if (!input.role.trim().equals("user", ignoreCase = true)) return null
-        if (input.isVoice || input.hasImages || input.hasQuote) return null
+        // 1. Explicit Roundtable 3.0 server projection (`roundtable_meta`) always wins for both user & assistant.
+        if (input.roundtableMeta != null) {
+            return buildRoundtableParsedMessage(input, input.roundtableMeta)
+        }
+
+        val roleLow = input.role.trim().lowercase(Locale.US)
         if (input.text.isBlank()) return null
+
+        // 2. Legacy server fallback (no `roundtable_meta`): anchored RT-/RTFF/<!-- RT:... --> detection
+        //    for both user prompts and assistant replies, without mis-folding mid-sentence mentions.
+        if (roleLow == "assistant") {
+            return if (looksLikeLegacyRoundtableText(input.text)) {
+                buildRoundtableParsedMessage(input, null)
+            } else {
+                null
+            }
+        }
+        if (roleLow != "user") return null
+        if (input.isVoice || input.hasImages || input.hasQuote) return null
 
         val normalized = input.text.replace("\r\n", "\n").replace("\r", "\n")
         val trimmedHead = normalized.trimStart()
         if (trimmedHead.isEmpty() || trimmedHead.startsWith("[引用消息")) return null
+
+        if (looksLikeLegacyRoundtableText(trimmedHead)) {
+            return buildRoundtableParsedMessage(input, null)
+        }
 
         val bounded = normalized.take(MAX_INPUT_CHARS)
         val footnotes = extractTechnicalFootnotes(bounded)
@@ -599,6 +941,7 @@ object AgentProtocolParser {
         }
 
         val themeKey = when (primary.kind) {
+            AgentProtocolKind.ROUNDTABLE -> AgentProtocolThemeKey.ROUNDTABLE
             AgentProtocolKind.DONE -> if (verdict in REWORK_VERDICTS) {
                 AgentProtocolThemeKey.DONE_REWORK
             } else {
@@ -734,6 +1077,7 @@ object ChatUserNavLogic {
         for (i in messages.indices) {
             val m = messages[i]
             if (!m.role.trim().equals("user", ignoreCase = true)) continue
+            if (m.roundtableMeta != null) continue
             if (AgentProtocolParser.parse(m, ctx) != null) continue
             out.add(i)
         }
@@ -815,8 +1159,21 @@ object AgentProtocolCardViewHelper {
         initiallyExpanded: Boolean = false,
         onToggleExpanded: ((Boolean) -> Unit)? = null,
         onPathClick: ((String) -> Unit)? = null,
-        onCopyRaw: ((String) -> Unit)? = null
+        onCopyRaw: ((String) -> Unit)? = null,
+        onEnterRoundtable: ((String) -> Unit)? = null,
+        expandedContentViewProvider: (() -> View)? = null
     ): View {
+        if (parsed.isRoundtable || parsed.themeKey == AgentProtocolThemeKey.ROUNDTABLE) {
+            return createRoundtableCardView(
+                context = context,
+                parsed = parsed,
+                initiallyExpanded = initiallyExpanded,
+                onToggleExpanded = onToggleExpanded,
+                onPathClick = onPathClick,
+                onEnterRoundtable = onEnterRoundtable,
+                expandedContentViewProvider = expandedContentViewProvider
+            )
+        }
         val dp = context.resources.displayMetrics.density
         val isDark = ThemeHelper.isNightMode(context)
         val palette = AgentProtocolThemes.colorsFor(parsed.themeKey, isDark)
@@ -1172,6 +1529,391 @@ object AgentProtocolCardViewHelper {
         headerRow.setOnClickListener { applyExpanded(!expanded) }
         footerRow.setOnClickListener { applyExpanded(false) }
         collapseBtn.setOnClickListener { applyExpanded(false) }
+        return cardRoot
+    }
+
+    /**
+     * Builds the Roundtable 3.0 Morandi Indigo-Violet personal-chat card (~70dp compact when collapsed).
+     * - Zero machine strings (`RT-`/`RTFF`/`<!-- RT:... -->`) ever displayed.
+     * - Blank header tap toggles expand/collapse; collapsed peek tap expands; blank footer tap collapses.
+     * - Independent `进入圆桌 →` CTA button with 44dp touch height (InsetDrawable before setPadding).
+     */
+    private fun createRoundtableCardView(
+        context: Context,
+        parsed: ParsedAgentProtocolMessage,
+        initiallyExpanded: Boolean = false,
+        onToggleExpanded: ((Boolean) -> Unit)? = null,
+        onPathClick: ((String) -> Unit)? = null,
+        onEnterRoundtable: ((String) -> Unit)? = null,
+        expandedContentViewProvider: (() -> View)? = null
+    ): View {
+        val dp = context.resources.displayMetrics.density
+        val isDark = ThemeHelper.isNightMode(context)
+        val palette = AgentProtocolThemes.colorsFor(AgentProtocolThemeKey.ROUNDTABLE, isDark)
+        var expanded = initiallyExpanded
+        var customBodyInflated = false
+
+        val cardRoot = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = LeftAccentCardDrawable(
+                fillColor = palette.washBg,
+                strokeColor = palette.border,
+                accentColor = palette.accentBar,
+                cornerRadiusPx = 12f * dp,
+                strokeWidthPx = max(1f, dp),
+                accentWidthPx = 3.5f * dp
+            )
+            clipToOutline = true
+        }
+
+        // --- Compact collapsible header (bidirectional tap on blank area, zero raw emoji, 360dp@1.3x safe) ---
+        val headerRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = (38 * dp).toInt()
+            background = createCardHeaderRipple(isDark, 12f * dp)
+            setPadding((12 * dp).toInt(), (7 * dp).toInt(), (10 * dp).toInt(), (5 * dp).toInt())
+            isClickable = true
+            isFocusable = true
+        }
+
+        val iconView = ImageView(context).apply {
+            setImageResource(R.drawable.ic_roundtable)
+            imageTintList = ColorStateList.valueOf(palette.accentBar)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+
+        val badgePill = TextView(context).apply {
+            text = "圆桌会议"
+            textSize = 10.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(palette.badgeFg)
+            includeFontPadding = false
+            maxLines = 1
+            background = GradientDrawable().apply {
+                cornerRadius = 999f * dp
+                setColor(palette.badgeBg)
+            }
+            setPadding((7 * dp).toInt(), (2 * dp).toInt(), (7 * dp).toInt(), (2 * dp).toInt())
+        }
+
+        val roundPhaseLabel = AgentProtocolParser.formatRoundtableMetaBadge(parsed)
+        val metaTv = TextView(context).apply {
+            text = roundPhaseLabel
+            textSize = 11f
+            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            includeFontPadding = false
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+
+        val dirTv = TextView(context).apply {
+            text = parsed.roundtableDirectionLabel
+            textSize = 10.5f
+            setTextColor(ContextCompat.getColor(context, R.color.text_muted))
+            includeFontPadding = false
+            maxLines = 1
+            visibility = if (parsed.roundtableDirectionLabel.isNotBlank()) View.VISIBLE else View.GONE
+        }
+
+        val chevronTv = TextView(context).apply {
+            text = if (expanded) "▴\uFE0E" else "▾\uFE0E"
+            textSize = 12f
+            setTextColor(ContextCompat.getColor(context, R.color.text_muted))
+            includeFontPadding = false
+            maxLines = 1
+        }
+
+        headerRow.addView(
+            iconView,
+            LinearLayout.LayoutParams((15 * dp).toInt(), (15 * dp).toInt()).apply {
+                marginEnd = (6 * dp).toInt()
+            }
+        )
+        headerRow.addView(
+            badgePill,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = (6 * dp).toInt()
+            }
+        )
+        headerRow.addView(
+            metaTv,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = (6 * dp).toInt()
+            }
+        )
+        headerRow.addView(
+            dirTv,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = (6 * dp).toInt()
+            }
+        )
+        headerRow.addView(
+            chevronTv,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        cardRoot.addView(
+            headerRow,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
+        // --- Collapsed peek summary (~70dp total compact card, tap anywhere to expand) ---
+        val peekBox = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = createCardHeaderRipple(isDark, 8f * dp)
+            setPadding((12 * dp).toInt(), (1 * dp).toInt(), (12 * dp).toInt(), (9 * dp).toInt())
+            isClickable = true
+            isFocusable = true
+            visibility = if (expanded) View.GONE else View.VISIBLE
+        }
+        val cleanTopic = parsed.roundtableTopic.trim()
+        val cleanSummary = parsed.summary.trim()
+        if (cleanTopic.isNotEmpty()) {
+            peekBox.addView(
+                TextView(context).apply {
+                    text = "议题：$cleanTopic"
+                    textSize = 12.5f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            )
+        }
+        if (cleanSummary.isNotEmpty()) {
+            peekBox.addView(
+                TextView(context).apply {
+                    text = cleanSummary
+                    textSize = 12f
+                    setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                    setLineSpacing(2f * dp, 1f)
+                },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    if (cleanTopic.isNotEmpty()) topMargin = (2 * dp).toInt()
+                }
+            )
+        } else if (cleanTopic.isEmpty()) {
+            peekBox.addView(
+                TextView(context).apply {
+                    text = "点击展开查看圆桌消息内容"
+                    textSize = 12f
+                    setTextColor(ContextCompat.getColor(context, R.color.text_muted))
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            )
+        }
+        cardRoot.addView(
+            peekBox,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
+        // --- Expandable body container ---
+        val bodyContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(ContextCompat.getColor(context, R.color.bg_surface))
+            visibility = if (expanded) View.VISIBLE else View.GONE
+        }
+        bodyContainer.addView(
+            View(context).apply { setBackgroundColor(ContextCompat.getColor(context, R.color.border_subtle)) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, max(1, dp.roundToInt()))
+        )
+
+        val innerContent = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((14 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (6 * dp).toInt())
+        }
+
+        fun ensureExpandedBodyPopulated() {
+            if (customBodyInflated) return
+            customBodyInflated = true
+            val customView = expandedContentViewProvider?.invoke()
+            val bodyAlreadyHasTopic = parsed.bodyText.contains("【议题】") ||
+                parsed.bodyText.trimStart().startsWith("议题：") ||
+                parsed.bodyText.trimStart().startsWith("议题:")
+            if (cleanTopic.isNotEmpty() && (customView != null || !bodyAlreadyHasTopic)) {
+                innerContent.addView(
+                    TextView(context).apply {
+                        text = "议题：$cleanTopic"
+                        textSize = 13f
+                        setTypeface(typeface, Typeface.BOLD)
+                        setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+                    },
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = (6 * dp).toInt()
+                    }
+                )
+            }
+            if (customView != null) {
+                innerContent.addView(
+                    customView,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                )
+            } else {
+                for (block in parsed.blocks) {
+                    when (block) {
+                        is AgentStructuredBlock.Heading -> {
+                            val hRow = LinearLayout(context).apply {
+                                orientation = LinearLayout.HORIZONTAL
+                                gravity = Gravity.CENTER_VERTICAL
+                                setPadding(0, (6 * dp).toInt(), 0, (3 * dp).toInt())
+                            }
+                            hRow.addView(
+                                View(context).apply {
+                                    background = GradientDrawable().apply {
+                                        cornerRadius = 2f * dp
+                                        setColor(palette.accentBar)
+                                    }
+                                },
+                                LinearLayout.LayoutParams((3 * dp).toInt(), (14 * dp).toInt()).apply {
+                                    marginEnd = (7 * dp).toInt()
+                                }
+                            )
+                            hRow.addView(TextView(context).apply {
+                                text = block.text
+                                textSize = 13f
+                                setTypeface(typeface, Typeface.BOLD)
+                                setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+                            })
+                            innerContent.addView(hRow)
+                        }
+                        is AgentStructuredBlock.ListBlock -> {
+                            for (item in block.items) {
+                                val row = LinearLayout(context).apply {
+                                    orientation = LinearLayout.HORIZONTAL
+                                    gravity = Gravity.TOP
+                                    setPadding(0, (2 * dp).toInt(), 0, (3 * dp).toInt())
+                                }
+                                row.addView(
+                                    TextView(context).apply {
+                                        text = item.marker
+                                        textSize = 12.5f
+                                        setTypeface(typeface, Typeface.BOLD)
+                                        setTextColor(palette.badgeFg)
+                                        setPadding(0, 0, (6 * dp).toInt(), 0)
+                                    },
+                                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                                )
+                                val itemCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+                                appendTokensColumn(context, dp, isDark, itemCol, item.tokens, onPathClick)
+                                row.addView(itemCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                                innerContent.addView(row)
+                            }
+                        }
+                        is AgentStructuredBlock.Paragraph -> {
+                            val pCol = LinearLayout(context).apply {
+                                orientation = LinearLayout.VERTICAL
+                                setPadding(0, (2 * dp).toInt(), 0, (4 * dp).toInt())
+                            }
+                            appendTokensColumn(context, dp, isDark, pCol, block.tokens, onPathClick)
+                            innerContent.addView(pCol)
+                        }
+                    }
+                }
+            }
+        }
+        if (expanded) {
+            ensureExpandedBodyPopulated()
+        }
+        bodyContainer.addView(innerContent)
+
+        // --- Footer toolbar: blank area collapses card + independent "进入圆桌 →" CTA (44dp InsetDrawable) ---
+        val footerRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = (44 * dp).toInt()
+            background = createCardHeaderRipple(isDark, 8f * dp)
+            setPadding((12 * dp).toInt(), (2 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
+            isClickable = true
+            isFocusable = true
+            contentDescription = "点击空白处收起圆桌消息"
+        }
+        val collapseLabelTv = TextView(context).apply {
+            text = "收起圆桌消息 ▴\uFE0E"
+            textSize = 12f
+            setTextColor(palette.badgeFg)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        footerRow.addView(
+            collapseLabelTv,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = (8 * dp).toInt()
+            }
+        )
+
+        if (parsed.roundtableId.isNotBlank() && onEnterRoundtable != null) {
+            val insetV = (5 * dp).toInt()
+            val pillRipple = createTintedPillRipple(
+                isDark = isDark,
+                fillColor = palette.badgeBg,
+                strokeColor = palette.border,
+                strokeWidthPx = max(1, dp.roundToInt()),
+                radiusPx = 999f * dp
+            )
+            val enterBtn = TextView(context).apply {
+                text = "进入圆桌 →"
+                textSize = 12f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(palette.badgeFg)
+                gravity = Gravity.CENTER
+                includeFontPadding = false
+                maxLines = 1
+                minimumHeight = (44 * dp).toInt()
+                // InsetDrawable MUST be set before setPadding so 44dp touch area is preserved
+                background = InsetDrawable(pillRipple, 0, insetV, 0, insetV)
+                setPadding((12 * dp).toInt(), (9 * dp).toInt(), (12 * dp).toInt(), (9 * dp).toInt())
+                isClickable = true
+                isFocusable = true
+                contentDescription = "进入圆桌会议室"
+                setOnClickListener {
+                    onEnterRoundtable(parsed.roundtableId)
+                }
+            }
+            footerRow.addView(
+                enterBtn,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            )
+        }
+
+        bodyContainer.addView(footerRow)
+        val strokeW = max(1, dp.roundToInt())
+        val accentStartMargin = ceil(3.5f * dp).toInt()
+        cardRoot.addView(
+            bodyContainer,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = accentStartMargin
+                marginEnd = strokeW
+                bottomMargin = strokeW
+            }
+        )
+
+        fun updateHeaderAccessibility() {
+            headerRow.contentDescription = "${parsed.title}，${if (expanded) "已展开，点击收起" else "已折叠，点击展开"}"
+        }
+
+        fun applyExpanded(next: Boolean) {
+            if (expanded == next) return
+            expanded = next
+            if (expanded) {
+                ensureExpandedBodyPopulated()
+            }
+            peekBox.visibility = if (expanded) View.GONE else View.VISIBLE
+            bodyContainer.visibility = if (expanded) View.VISIBLE else View.GONE
+            chevronTv.text = if (expanded) "▴\uFE0E" else "▾\uFE0E"
+            updateHeaderAccessibility()
+            onToggleExpanded?.invoke(expanded)
+        }
+
+        updateHeaderAccessibility()
+        headerRow.setOnClickListener { applyExpanded(!expanded) }
+        peekBox.setOnClickListener { applyExpanded(true) }
+        footerRow.setOnClickListener { applyExpanded(false) }
         return cardRoot
     }
 

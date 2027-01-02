@@ -27,6 +27,7 @@ import androidx.core.view.ViewCompat
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
 import io.qzz.ifly.agychat.data.AgyTabSummary
+import io.qzz.ifly.agychat.data.ChatSessionStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -37,22 +38,21 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Roundtable 2.0 (Group-Chat Multi-Model Meeting Room) Android UI.
+ * Roundtable 3.0 (Background Ordered Multi-Model Meeting Room) Android UI.
  *
- * Aligns 1:1 with `roundtable_v2_arch.md` & `roundtable_v2_ui_design.md`:
- * - Hub & Create sheets (default `auto_advance = true`, `auto_converge = true`).
- * - Group-chat Room sheet:
- *   - Row 1: Topic title(N) + 5-state `round_phase` semantic badge.
- *   - Row 2: Horizontal Morandi color-avatar member strip (7-state live dots, tap to insert `@member`).
- *   - Group bubble timeline: 32dp avatars + wrap-safe member header + 5-state stance badges +
- *     reply quote bar + structured debate sections (with plain-text fallback) + live thinking/queued
- *     placeholder bubbles + red failed/timed-out bubbles with `重试此席` + right-aligned user interject bubbles.
- *   - 3-section Conclusion Card: 1) 达成共识, 2) 保留意见与分歧 (by seat), 3) 待你决策 +
- *     `就分歧再聊一轮` / `采纳共识并执行` / `复制结论`.
- *   - Bottom group interject composer + compact control bar (`提前总结` / `再聊一轮` / `停止`) with
- *     anti-409 auto-downgrade during `RUNNING` and 6-round / 4-interject cap notice.
- * - Real-time WS `roundtable_updated` (`event_seq` monotonic dedup) + 4s fallback polling + 1s timer tick.
- * - Strict hygiene: MenuBackStack / `ThemeHelper.safeShowSheet`, `isDraggable = false`,
+ * Aligns 1:1 with `roundtable_v3_ui_design.md` & `RoundtableV2Logic`:
+ * - Hub (Active + History sections with pagination) & Create sheets (default 3 rounds, 1..4 configurable).
+ * - Room sheet:
+ *   - Row 1: Readable topic header (0 machine IDs) + meeting span/background hint + phase pill.
+ *   - Row 1.5: 32dp 3-step agenda progress bar (独立观点 -> 互评表态 -> 投票表决; legacy 2-round adaptive).
+ *   - Row 2: 4-stage ordered seat avatar strip (thinking / queued #k / speaking [single highlight] / spoken),
+ *     tap to filter messages by seat (long-press to insert `@member` mention).
+ *   - Timeline: `#k` speak order + `HH:mm:ss` exact time + `思考 Xs` + R2 stance chips & final-thought blue bar
+ *     + R3 vote badges + single active speaker highlight + compact single-line speak-queue status bar.
+ *   - Live & finalized 3-color Vote Tally Card (2dp segment gaps for colorblind accessibility + voter names).
+ *   - Partitioned Conclusion Card: 达成一致 / 争议保留 · 待你拍板 (with 采纳多数意见 / 点名追问分歧 / 驳回此案)
+ *     / 未通过议案 + one-click Copy Full Markdown Minutes.
+ * - Strict hygiene: MenuBackStack (`pushPageAndShow` / `showOverlaySheet`), `isDraggable = false`,
  *   `applyBottomSheetInsets`, HostTag isolation, 0 bare `.show()`, 0 bare emojis, WCAG 2.1 AA, 360dp@1.3x zero clip.
  */
 object Wave3RoundtableSheetHelper {
@@ -69,6 +69,16 @@ object Wave3RoundtableSheetHelper {
             }
         }
 
+    private fun boxBgThick(dp: Float, fill: Int, stroke: Int, strokeDp: Float, radiusDp: Float = 10f): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radiusDp * dp
+            setColor(fill)
+            if (stroke != Color.TRANSPARENT) {
+                setStroke((strokeDp * dp).toInt().coerceAtLeast(2), stroke)
+            }
+        }
+
     private fun asymBoxBg(
         dp: Float,
         fill: Int,
@@ -76,7 +86,8 @@ object Wave3RoundtableSheetHelper {
         tlDp: Float,
         trDp: Float,
         brDp: Float,
-        blDp: Float
+        blDp: Float,
+        strokeDp: Float = 1f
     ): GradientDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
         cornerRadii = floatArrayOf(
@@ -87,7 +98,7 @@ object Wave3RoundtableSheetHelper {
         )
         setColor(fill)
         if (stroke != Color.TRANSPARENT) {
-            setStroke((1 * dp).toInt().coerceAtLeast(1), stroke)
+            setStroke((strokeDp * dp).toInt().coerceAtLeast(1), stroke)
         }
     }
 
@@ -100,10 +111,11 @@ object Wave3RoundtableSheetHelper {
         trDp: Float,
         brDp: Float,
         blDp: Float,
-        rippleColorRes: Int = R.color.fed_ripple_blue
+        rippleColorRes: Int = R.color.fed_ripple_blue,
+        strokeDp: Float = 1f
     ): RippleDrawable {
-        val content = asymBoxBg(dp, fill, stroke, tlDp, trDp, brDp, blDp)
-        val mask = asymBoxBg(dp, Color.WHITE, Color.TRANSPARENT, tlDp, trDp, brDp, blDp)
+        val content = asymBoxBg(dp, fill, stroke, tlDp, trDp, brDp, blDp, strokeDp)
+        val mask = asymBoxBg(dp, Color.WHITE, Color.TRANSPARENT, tlDp, trDp, brDp, blDp, strokeDp)
         val rc = ContextCompat.getColor(ctx, rippleColorRes)
         return RippleDrawable(ColorStateList.valueOf(rc), content, mask)
     }
@@ -123,12 +135,54 @@ object Wave3RoundtableSheetHelper {
         fill: Int,
         stroke: Int = Color.TRANSPARENT,
         radiusDp: Float = 10f,
-        rippleColorRes: Int = R.color.fed_ripple_blue
+        rippleColorRes: Int = R.color.fed_ripple_blue,
+        strokeDp: Float = 1f
     ): RippleDrawable {
-        val content = boxBg(dp, fill, stroke, radiusDp)
+        val content = if (strokeDp > 1.2f && stroke != Color.TRANSPARENT) {
+            boxBgThick(dp, fill, stroke, strokeDp, radiusDp)
+        } else {
+            boxBg(dp, fill, stroke, radiusDp)
+        }
         val mask = boxBg(dp, Color.WHITE, Color.TRANSPARENT, radiusDp)
         val rc = ContextCompat.getColor(ctx, rippleColorRes)
         return RippleDrawable(ColorStateList.valueOf(rc), content, mask)
+    }
+
+    /**
+     * Opens a specific roundtable meeting room directly by [roundtableId] (used by Home single-slot
+     * banner, member inline "会议中" chip, and personal chat fold-card jump CTA).
+     * Pre-seeds room header from cached [Wave3AndroidLogic.RoundtableOverview] when available so
+     * transition is instant and immediately synced via `getRoundtable`.
+     */
+    fun openRoundtableById(
+        activity: Activity,
+        scope: CoroutineScope,
+        roundtableId: String,
+        onAdoptConsensus: ((String) -> Unit)? = null
+    ): BottomSheetDialog? {
+        val cleanId = roundtableId.trim()
+        if (cleanId.isEmpty() || activity.isFinishing || activity.isDestroyed) return null
+        val activeHost = AgyChatApp.instance.getActiveHost() ?: return null
+        val cached = ChatSessionStore.getCachedActiveRoundtables(activeHost.id)
+            .firstOrNull { it.roundtableId == cleanId }
+        val initial = Wave3AndroidLogic.RoundtableRecord(
+            roundtableId = cleanId,
+            topic = cached?.topic.orEmpty(),
+            status = cached?.status.orEmpty().ifBlank { "RUNNING" },
+            roundPhase = cached?.roundPhase.orEmpty(),
+            currentRound = (cached?.currentRound ?: 1).coerceAtLeast(1),
+            maxRounds = (cached?.maxRounds ?: RoundtableV2Logic.DEFAULT_MAX_ROUNDS).coerceAtLeast(1),
+            updatedAtMs = cached?.updatedAtMs ?: 0L,
+            schemaVersion = Wave3AndroidLogic.ROUNDTABLE_SCHEMA_VERSION_V3
+        )
+        if (initial.status.equals("DONE", ignoreCase = true)) {
+            ChatSessionStore.markRoundtableSummarySeen(
+                hostId = activeHost.id,
+                roundtableId = cleanId,
+                updatedAtMs = if (initial.updatedAtMs > 0L) initial.updatedAtMs else System.currentTimeMillis()
+            )
+        }
+        return showRoundtableRoomSheet(activity, scope, initial, onAdoptConsensus)
     }
 
     fun showRoundtableHubSheet(
@@ -160,13 +214,13 @@ object Wave3RoundtableSheetHelper {
         }
         val titleCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         titleCol.addView(TextView(activity).apply {
-            text = "多模型圆桌讨论"
+            text = "多模型圆桌会议"
             textSize = 17f
             setTypeface(null, Typeface.BOLD)
             setTextColor(ContextCompat.getColor(activity, R.color.text_primary))
         })
         titleCol.addView(TextView(activity).apply {
-            text = "群聊式多模型圆桌会议室（2~5 席 · 自动互评收敛 · 随时插话）"
+            text = "后台常驻 · 顺序发言 · 三轮议程投票表决与会后完整回看"
             textSize = 12f
             setTextColor(ContextCompat.getColor(activity, R.color.text_muted))
         })
@@ -179,6 +233,7 @@ object Wave3RoundtableSheetHelper {
             minHeight = (48 * dp).toInt()
             contentDescription = "关闭"
             background = rippleBg(activity, dp, Color.TRANSPARENT, Color.TRANSPARENT, 10f)
+            setPadding(0, 0, 0, 0)
             isClickable = true
             isFocusable = true
             setOnClickListener { GlobalMoreSheetHelper.dismissAllMenuSheets(activity) }
@@ -197,7 +252,7 @@ object Wave3RoundtableSheetHelper {
         root.addView(headerRow)
 
         val btnNew = MaterialButton(activity).apply {
-            text = "发起新圆桌讨论"
+            text = "发起新圆桌会议"
             textSize = 13.5f
             minHeight = (48 * dp).toInt()
             insetTop = 0
@@ -239,91 +294,240 @@ object Wave3RoundtableSheetHelper {
             )
         ) return null
 
-        loadJob = scope.launch {
-            try {
-                val items = withContext(Dispatchers.IO) { app.api.listRoundtables(activeOnly = false, limit = 20, hostTag = reqTag) }
-                if (closed || activity.isFinishing || activity.isDestroyed || app.currentHostEpoch() != reqTag.epoch || app.getActiveHostId() != reqTag.hostId) return@launch
-                listBox.removeAllViews()
-                if (items.isEmpty()) {
-                    listBox.addView(TextView(activity).apply {
-                        text = "暂无圆桌记录。点击上方按钮挑选 2~5 个活跃会话发起多模型群聊讨论。"
-                        textSize = 13f
-                        setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
-                        setLineSpacing(0f, 1.32f)
-                        setPadding((6 * dp).toInt(), (12 * dp).toInt(), (6 * dp).toInt(), (12 * dp).toInt())
-                    })
-                    return@launch
+        val loadedItems = mutableListOf<Wave3AndroidLogic.RoundtableRecord>()
+        var hasMorePages = false
+        var activeTotal = 0
+        var historyTotal = 0
+        var loadingMore = false
+
+        val cardBg = ContextCompat.getColor(activity, R.color.bg_card)
+        val border = ContextCompat.getColor(activity, R.color.border_subtle)
+        val primaryFg = ContextCompat.getColor(activity, R.color.text_primary)
+        val secFg = ContextCompat.getColor(activity, R.color.text_secondary)
+        val mutedFg = ContextCompat.getColor(activity, R.color.text_muted)
+        val accentBlueText = ContextCompat.getColor(activity, R.color.accent_blue_text)
+
+        lateinit var loadHubPage: (Int) -> Unit
+
+        fun renderHubList() {
+            listBox.removeAllViews()
+            if (loadedItems.isEmpty()) {
+                listBox.addView(TextView(activity).apply {
+                    text = "暂无圆桌记录。点击上方按钮挑选 2~5 个活跃会话发起多模型圆桌会议。"
+                    textSize = 13f
+                    setTextColor(secFg)
+                    setLineSpacing(0f, 1.32f)
+                    setPadding((6 * dp).toInt(), (12 * dp).toInt(), (6 * dp).toInt(), (12 * dp).toInt())
+                })
+                return
+            }
+
+            val activeItems = loadedItems.filter {
+                val st = it.status.trim().uppercase()
+                st == "RUNNING" || st == "CONVERGING"
+            }
+            val historyItems = loadedItems.filterNot {
+                val st = it.status.trim().uppercase()
+                st == "RUNNING" || st == "CONVERGING"
+            }
+
+            fun addSectionHeader(label: String) {
+                listBox.addView(TextView(activity).apply {
+                    text = label
+                    textSize = 11.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(mutedFg)
+                    setPadding((2 * dp).toInt(), (4 * dp).toInt(), (2 * dp).toInt(), (6 * dp).toInt())
+                })
+            }
+
+            fun addRoundtableCard(rt: Wave3AndroidLogic.RoundtableRecord) {
+                val isActive = rt.status.equals("RUNNING", ignoreCase = true) ||
+                    rt.status.equals("CONVERGING", ignoreCase = true)
+                val fill = if (isActive) {
+                    Color.parseColor(if (night) "#1A1B2E" else "#F5F4FC")
+                } else {
+                    cardBg
                 }
-                val cardBg = ContextCompat.getColor(activity, R.color.bg_card)
-                val border = ContextCompat.getColor(activity, R.color.border_subtle)
-                val primaryFg = ContextCompat.getColor(activity, R.color.text_primary)
-                val secFg = ContextCompat.getColor(activity, R.color.text_secondary)
-                for (rt in items) {
-                    val card = LinearLayout(activity).apply {
-                        orientation = LinearLayout.VERTICAL
-                        background = rippleBg(activity, dp, cardBg, border, 12f)
-                        setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
-                        isClickable = true
-                        isFocusable = true
-                        setOnClickListener {
-                            showRoundtableRoomSheet(activity, scope, rt, onAdoptConsensus)
+                val stroke = if (isActive) {
+                    Color.parseColor(if (night) "#4338CA" else "#C7D2FE")
+                } else {
+                    border
+                }
+                val card = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = rippleBg(activity, dp, fill, stroke, 12f)
+                    setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        if (rt.status.equals("DONE", ignoreCase = true)) {
+                            ChatSessionStore.markRoundtableSummarySeen(
+                                hostId = reqTag.hostId,
+                                roundtableId = rt.roundtableId,
+                                updatedAtMs = if (rt.updatedAtMs > 0L) rt.updatedAtMs else System.currentTimeMillis()
+                            )
                         }
+                        showRoundtableRoomSheet(activity, scope, rt, onAdoptConsensus)
                     }
-                    val top = LinearLayout(activity).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.CENTER_VERTICAL
-                    }
-                    val (stLabel, stFg, stBg) = phaseVisual(rt, night)
-                    top.addView(
-                        TextView(activity).apply {
-                            text = "${rt.topic.ifBlank { rt.roundtableId }} (${rt.seats.size})"
-                            textSize = 14f
-                            setTypeface(null, Typeface.BOLD)
-                            setTextColor(primaryFg)
-                            maxLines = 1
-                            ellipsize = TextUtils.TruncateAt.END
-                        },
-                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (8 * dp).toInt() }
-                    )
-                    top.addView(TextView(activity).apply {
-                        text = stLabel
-                        textSize = 11f
+                }
+                val top = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val (stLabel, stFg, stBg) = hubStatusVisual(rt, night)
+                val cleanTopic = RoundtableV2Logic.stripMachineProtocolNoise(rt.topic).ifBlank { "多模型圆桌讨论" }
+                top.addView(
+                    TextView(activity).apply {
+                        text = "$cleanTopic (${rt.seats.size})"
+                        textSize = 14f
                         setTypeface(null, Typeface.BOLD)
-                        setTextColor(stFg)
-                        background = boxBg(dp, stBg, Color.TRANSPARENT, 999f)
-                        setPadding((8 * dp).toInt(), (3 * dp).toInt(), (8 * dp).toInt(), (3 * dp).toInt())
-                    })
-                    card.addView(top)
-                    val seatNames = rt.seats.joinToString(" · ") { RoundtableV2Logic.seatDisplayName(it) }
-                    card.addView(TextView(activity).apply {
-                        text = "第 ${rt.currentRound}/${rt.maxRounds} 轮 · ${rt.seats.size} 席 · $seatNames"
-                        textSize = 12f
-                        setTextColor(secFg)
+                        setTextColor(primaryFg)
                         maxLines = 1
                         ellipsize = TextUtils.TruncateAt.END
-                        setPadding(0, (4 * dp).toInt(), 0, 0)
-                    })
-                    listBox.addView(
-                        card,
-                        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                            bottomMargin = (8 * dp).toInt()
-                        }
-                    )
+                    },
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (8 * dp).toInt() }
+                )
+                top.addView(TextView(activity).apply {
+                    text = stLabel
+                    textSize = 11f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(stFg)
+                    background = boxBg(dp, stBg, Color.TRANSPARENT, 999f)
+                    setPadding((8 * dp).toInt(), (3 * dp).toInt(), (8 * dp).toInt(), (3 * dp).toInt())
+                })
+                card.addView(top)
+
+                val seatNames = rt.seats.joinToString(" · ") { RoundtableV2Logic.seatDisplayName(it) }
+                val timeSpan = RoundtableV2Logic.formatMeetingDurationSummary(rt.createdAtMs, rt.updatedAtMs)
+                val metaText = buildString {
+                    append("共 ${rt.currentRound.coerceAtLeast(1)}/${rt.maxRounds.coerceAtLeast(rt.currentRound).coerceAtLeast(1)} 轮 · ${rt.seats.size} 位成员")
+                    if (timeSpan.isNotEmpty() && !isActive) append(" · $timeSpan")
+                    else if (seatNames.isNotEmpty()) append(" · $seatNames")
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (t: Throwable) {
-                if (!closed && !activity.isFinishing && !activity.isDestroyed && t !is HostSwitchingException) {
-                    listBox.removeAllViews()
-                    listBox.addView(TextView(activity).apply {
-                        text = "加载圆桌列表失败：${t.message}"
-                        textSize = 12.5f
-                        setTextColor(ContextCompat.getColor(activity, R.color.status_red_text))
-                        setPadding((6 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt(), (10 * dp).toInt())
+                card.addView(TextView(activity).apply {
+                    text = metaText
+                    textSize = 12f
+                    fontFeatureSettings = "tnum"
+                    setTextColor(secFg)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(0, (4 * dp).toInt(), 0, 0)
+                })
+
+                val previewRaw = rt.summaryCard?.agreedItems?.firstOrNull()?.topic
+                    ?: rt.summaryCard?.consensus?.firstOrNull()
+                    ?: rt.latestMessagePreview
+                val cleanPreview = RoundtableV2Logic.stripMachineProtocolNoise(previewRaw)
+                if (cleanPreview.isNotEmpty()) {
+                    card.addView(TextView(activity).apply {
+                        text = cleanPreview
+                        textSize = 12f
+                        setTextColor(mutedFg)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                        setPadding(0, (3 * dp).toInt(), 0, 0)
                     })
+                }
+                listBox.addView(
+                    card,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = (8 * dp).toInt()
+                    }
+                )
+            }
+
+            if (activeItems.isNotEmpty()) {
+                addSectionHeader("进行中（${maxOf(activeTotal, activeItems.size)}）")
+                for (rt in activeItems) addRoundtableCard(rt)
+            }
+            if (historyItems.isNotEmpty()) {
+                addSectionHeader("历史回看（${maxOf(historyTotal, historyItems.size)}）")
+                for (rt in historyItems) addRoundtableCard(rt)
+            }
+            if (hasMorePages) {
+                val btnMore = TextView(activity).apply {
+                    text = if (loadingMore) "正在加载更多…" else "加载更多历史圆桌"
+                    textSize = 12.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(accentBlueText)
+                    gravity = Gravity.CENTER
+                    minHeight = (44 * dp).toInt()
+                    background = InsetDrawable(rippleBg(activity, dp, cardBg, border, 999f), 0, (4 * dp).toInt(), 0, (4 * dp).toInt())
+                    setPadding((14 * dp).toInt(), (10 * dp).toInt(), (14 * dp).toInt(), (10 * dp).toInt())
+                    isClickable = !loadingMore
+                    isFocusable = true
+                    setOnClickListener {
+                        if (!loadingMore) loadHubPage(loadedItems.size)
+                    }
+                }
+                listBox.addView(
+                    btnMore,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        topMargin = (2 * dp).toInt()
+                    }
+                )
+            }
+        }
+
+        loadHubPage = { offset ->
+            loadingMore = true
+            if (offset > 0) renderHubList()
+            loadJob?.cancel()
+            loadJob = scope.launch {
+                try {
+                    val page = withContext(Dispatchers.IO) {
+                        app.api.listRoundtablesPage(
+                            status = "all",
+                            offset = offset,
+                            limit = 30,
+                            includeMessages = false,
+                            hostTag = reqTag
+                        )
+                    }
+                    if (closed || activity.isFinishing || activity.isDestroyed ||
+                        app.currentHostEpoch() != reqTag.epoch || app.getActiveHostId() != reqTag.hostId
+                    ) return@launch
+                    loadingMore = false
+                    if (offset == 0) {
+                        loadedItems.clear()
+                    }
+                    val existingIds = loadedItems.mapTo(HashSet()) { it.roundtableId }
+                    for (item in page.roundtables) {
+                        if (existingIds.add(item.roundtableId)) {
+                            loadedItems.add(item)
+                        }
+                    }
+                    activeTotal = page.activeCount
+                    historyTotal = page.historyCount
+                    hasMorePages = page.hasMore
+                    if (offset == 0) {
+                        val overviews = loadedItems.map { it.toOverview() }
+                        ChatSessionStore.putCachedActiveRoundtables(reqTag.hostId, overviews, expectedEpoch = reqTag.epoch)
+                    }
+                    renderHubList()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    loadingMore = false
+                    if (!closed && !activity.isFinishing && !activity.isDestroyed && t !is HostSwitchingException) {
+                        if (loadedItems.isEmpty()) {
+                            listBox.removeAllViews()
+                            listBox.addView(TextView(activity).apply {
+                                text = "加载圆桌列表失败：${t.message}"
+                                textSize = 12.5f
+                                setTextColor(ContextCompat.getColor(activity, R.color.status_red_text))
+                                setPadding((6 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt(), (10 * dp).toInt())
+                            })
+                        } else {
+                            renderHubList()
+                            Toast.makeText(activity, "加载更多失败：${t.message}", Toast.LENGTH_SHORT).show()
+                        }
+                    }
                 }
             }
         }
+        loadHubPage(0)
         return sheet
     }
 
@@ -353,8 +557,8 @@ object Wave3RoundtableSheetHelper {
         root.addView(
             ThemeHelper.createSheetHeader(
                 context = activity,
-                title = "发起多模型圆桌讨论",
-                subtitle = "拉起 2~5 个活跃会话群聊议事，默认自动互评并收敛三段结论",
+                title = "发起多模型圆桌会议",
+                subtitle = "2~5 席后台推进 · 默认 3 轮议程（独立观点 → 互评表态 → 投票表决）",
                 onBack = if (showBack) { { GlobalMoreSheetHelper.navigateBack(activity) } } else null,
                 onClose = { GlobalMoreSheetHelper.dismissAllMenuSheets(activity) }
             )
@@ -373,7 +577,7 @@ object Wave3RoundtableSheetHelper {
         })
 
         var selectedMode = "review"
-        var selectedMaxRounds = Wave3AndroidLogic.ROUNDTABLE_DEFAULT_ROUNDS
+        var selectedMaxRounds = RoundtableV2Logic.DEFAULT_MAX_ROUNDS
         val configRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -427,7 +631,7 @@ object Wave3RoundtableSheetHelper {
                 marginEnd = (6 * dp).toInt()
             })
         }
-        for (r in 1..3) {
+        for (r in Wave3AndroidLogic.ROUNDTABLE_MIN_ROUNDS..RoundtableV2Logic.V3_CREATE_MAX_ROUNDS) {
             val tv = TextView(activity).apply {
                 text = "${r} 轮"
                 textSize = 12f
@@ -454,7 +658,7 @@ object Wave3RoundtableSheetHelper {
             setFadingEdgeLength((14 * dp).toInt())
             addView(configRow)
         }
-        body.addView(ThemeHelper.createFieldLabel(activity, "讨论模式与自动轮次（默认 2 轮自动互评收敛）"))
+        body.addView(ThemeHelper.createFieldLabel(activity, "讨论模式与自动轮次（默认 3 轮：观点 → 互评 → 投票）"))
         body.addView(configScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = (8 * dp).toInt()
         })
@@ -485,6 +689,7 @@ object Wave3RoundtableSheetHelper {
                         if (chosen) accentBlueText else borderSubtle,
                         10f
                     )
+                    row.setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
                     checkTv.text = if (chosen) "✓\uFE0E 已选" else "选择"
                     checkTv.setTextColor(if (chosen) accentBlueText else textSec)
                 }
@@ -582,7 +787,7 @@ object Wave3RoundtableSheetHelper {
             }
         }
         val btnStart = MaterialButton(activity).apply {
-            text = "启动圆桌讨论"
+            text = "启动圆桌会议"
             textSize = 13.5f
             minHeight = (48 * dp).toInt()
             insetTop = 0
@@ -591,7 +796,7 @@ object Wave3RoundtableSheetHelper {
         btnStart.setOnClickListener {
             val topic = etTopic.text?.toString().orEmpty().trim()
             val selList = selectedSelectors.toList()
-            val validationErr = Wave3AndroidLogic.validateRoundtableCreate(topic, selList, selectedMaxRounds)
+            val validationErr = RoundtableV2Logic.validateRoundtableV3Create(topic, selList, selectedMaxRounds)
             if (validationErr != null) {
                 Toast.makeText(activity, validationErr, Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
@@ -618,13 +823,20 @@ object Wave3RoundtableSheetHelper {
                     ) {
                         return@launch
                     }
+                    val existing = ChatSessionStore.getCachedActiveRoundtables(reqTag.hostId)
+                        .filterNot { it.roundtableId == created.roundtableId }
+                    ChatSessionStore.putCachedActiveRoundtables(
+                        reqTag.hostId,
+                        listOf(created.toOverview()) + existing,
+                        expectedEpoch = reqTag.epoch
+                    )
                     showRoundtableRoomSheet(activity, scope, created, onAdoptConsensus)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (t: Throwable) {
                     if (!closed && !activity.isFinishing && !activity.isDestroyed && t !is HostSwitchingException) {
                         btnStart.isEnabled = true
-                        btnStart.text = "启动圆桌讨论"
+                        btnStart.text = "启动圆桌会议"
                         Toast.makeText(activity, "启动圆桌失败：${t.message}", Toast.LENGTH_LONG).show()
                     }
                 }
@@ -675,8 +887,9 @@ object Wave3RoundtableSheetHelper {
         var roundStartClientMs = if (initial.updatedAtMs > 0L) initial.updatedAtMs else System.currentTimeMillis()
         var lastKnownRound = initial.currentRound
         var userScrolledUp = false
+        var filterSeatId: String? = null
         val expandedMsgIds = HashSet<String>()
-        val liveThinkingTimers = mutableListOf<Pair<TextView, String>>()
+        val liveSpeakerTimers = mutableListOf<Pair<TextView, String>>()
 
         fun isAlive(): Boolean =
             !closed && !activity.isFinishing && !activity.isDestroyed &&
@@ -692,7 +905,7 @@ object Wave3RoundtableSheetHelper {
         val accentBlue = ContextCompat.getColor(activity, R.color.accent_blue)
         val accentBlueText = ContextCompat.getColor(activity, R.color.accent_blue_text)
 
-        // --- Row 1: Group Title(N) + Phase Semantic Pill (48dp) ---
+        // --- Row 1: Readable Topic Header (0 machine IDs) + Background/Duration Hint + Phase Pill ---
         val headerRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -701,8 +914,9 @@ object Wave3RoundtableSheetHelper {
         val btnBack = FrameLayout(activity).apply {
             minimumWidth = (48 * dp).toInt()
             minimumHeight = (48 * dp).toInt()
-            contentDescription = "返回上一级"
+            contentDescription = "返回上一级（不中断后台会议）"
             background = rippleBg(activity, dp, Color.TRANSPARENT, Color.TRANSPARENT, 10f)
+            setPadding(0, 0, 0, 0)
             isClickable = true
             isFocusable = true
             setOnClickListener {
@@ -720,13 +934,25 @@ object Wave3RoundtableSheetHelper {
                 FrameLayout.LayoutParams((20 * dp).toInt(), (20 * dp).toInt(), Gravity.CENTER)
             )
         }
+        val titleCol = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
         val tvTitle = TextView(activity).apply {
-            textSize = 15f
+            textSize = 14.5f
             setTypeface(null, Typeface.BOLD)
             setTextColor(primaryFg)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
+        val tvHeaderSub = TextView(activity).apply {
+            textSize = 11f
+            fontFeatureSettings = "tnum"
+            setTextColor(mutedFg)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        titleCol.addView(tvTitle)
+        titleCol.addView(tvHeaderSub)
         val tvPhasePill = TextView(activity).apply {
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
@@ -736,7 +962,7 @@ object Wave3RoundtableSheetHelper {
         }
         headerRow.addView(btnBack, LinearLayout.LayoutParams((48 * dp).toInt(), (48 * dp).toInt()))
         headerRow.addView(
-            tvTitle,
+            titleCol,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginStart = (2 * dp).toInt()
                 marginEnd = (6 * dp).toInt()
@@ -745,7 +971,45 @@ object Wave3RoundtableSheetHelper {
         headerRow.addView(tvPhasePill, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         root.addView(headerRow)
 
-        // --- Row 2: Horizontal Morandi Avatar Member Strip (44dp, 16dp fading edge) ---
+        // --- Row 1.5: 32dp 3-Step Agenda Progress Bar (独立观点 -> 互评表态 -> 投票表决) ---
+        val agendaBarContainer = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((2 * dp).toInt(), (2 * dp).toInt(), (2 * dp).toInt(), (2 * dp).toInt())
+        }
+        val agendaStepRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = (32 * dp).toInt()
+        }
+        val tvPreparingVoteBanner = TextView(activity).apply {
+            textSize = 11.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor(if (night) "#A5B4FC" else "#4338CA"))
+            background = boxBg(
+                dp,
+                Color.parseColor(if (night) "#1E1B4B" else "#EEF2FF"),
+                Color.parseColor(if (night) "#4338CA" else "#C7D2FE"),
+                8f
+            )
+            setPadding((9 * dp).toInt(), (4 * dp).toInt(), (9 * dp).toInt(), (4 * dp).toInt())
+            visibility = View.GONE
+        }
+        agendaBarContainer.addView(
+            agendaStepRow,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        agendaBarContainer.addView(
+            tvPreparingVoteBanner,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (4 * dp).toInt()
+            }
+        )
+        root.addView(
+            agendaBarContainer,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
+        // --- Row 2: 4-Stage Ordered Seat Avatar Strip (tap to filter replay; long-press to @mention) ---
         val seatScroll = HorizontalScrollView(activity).apply {
             isHorizontalScrollBarEnabled = false
             isHorizontalFadingEdgeEnabled = true
@@ -774,7 +1038,7 @@ object Wave3RoundtableSheetHelper {
             orientation = LinearLayout.VERTICAL
             setPadding((2 * dp).toInt(), (4 * dp).toInt(), (2 * dp).toInt(), (8 * dp).toInt())
         }
-        val scroll = MaxHeightScrollView(activity, (activity.resources.displayMetrics.heightPixels * 0.56f).toInt()).apply {
+        val scroll = MaxHeightScrollView(activity, (activity.resources.displayMetrics.heightPixels * 0.50f).toInt()).apply {
             isVerticalScrollBarEnabled = true
             addView(streamBox)
         }
@@ -786,6 +1050,46 @@ object Wave3RoundtableSheetHelper {
         root.addView(
             scroll,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
+        // --- Single-Line Ordered Speak Queue Status Bar (36dp compact; 0 multi-bubble spam) ---
+        val queueStatusBarRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = (36 * dp).toInt()
+            background = boxBg(
+                dp,
+                Color.parseColor(if (night) "#1A1B2E" else "#F5F4FC"),
+                Color.parseColor(if (night) "#4338CA" else "#C7D2FE"),
+                10f
+            )
+            setPadding((10 * dp).toInt(), (6 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt())
+            visibility = View.GONE
+        }
+        val queueStatusDot = View(activity).apply {
+            background = circleBg(dp, Color.parseColor(if (night) "#A5B4FC" else "#4338CA"))
+        }
+        val tvQueueStatusText = TextView(activity).apply {
+            textSize = 11.5f
+            fontFeatureSettings = "tnum"
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor(if (night) "#A5B4FC" else "#4338CA"))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        queueStatusBarRow.addView(
+            queueStatusDot,
+            LinearLayout.LayoutParams((7 * dp).toInt(), (7 * dp).toInt()).apply { marginEnd = (7 * dp).toInt() }
+        )
+        queueStatusBarRow.addView(
+            tvQueueStatusText,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        root.addView(
+            queueStatusBarRow,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (4 * dp).toInt()
+            }
         )
 
         // --- Bottom Agenda Control Strip (34dp visual, 44dp touch targets) ---
@@ -885,6 +1189,7 @@ object Wave3RoundtableSheetHelper {
             minimumHeight = (44 * dp).toInt()
             contentDescription = "点名成员"
             background = rippleBg(activity, dp, subtleBg, borderSubtle, 999f)
+            setPadding(0, 0, 0, 0)
             isClickable = true
             isFocusable = true
             addView(
@@ -941,6 +1246,13 @@ object Wave3RoundtableSheetHelper {
             Toast.makeText(activity, "已插入 @$clean", Toast.LENGTH_SHORT).show()
         }
 
+        fun prefillInterjectText(textToFill: String, toastText: String) {
+            etInterject.setText(textToFill)
+            etInterject.setSelection(textToFill.length)
+            etInterject.requestFocus()
+            Toast.makeText(activity, toastText, Toast.LENGTH_SHORT).show()
+        }
+
         fun updateControlTickerText(rt: Wave3AndroidLogic.RoundtableRecord) {
             val statusUp = rt.status.uppercase()
             val repliedCount = rt.seats.count { RoundtableV2Logic.normalizeSeatState(it.state) == RoundtableV2Logic.SEAT_REPLIED }
@@ -948,17 +1260,24 @@ object Wave3RoundtableSheetHelper {
             val nowMs = System.currentTimeMillis()
             val elapsed = RoundtableV2Logic.formatElapsedSeconds(nowMs - roundStartClientMs)
             val countdown = Wave3AndroidLogic.formatRoundtableDeadlineCountdown(rt.roundDeadlineMs, nowMs)
+            val phase = RoundtableV2Logic.resolveEffectivePhase(rt)
             tvControlStatus.text = when (statusUp) {
-                "CONVERGING" -> "正在汇总共识与分歧…"
-                "DONE" -> "已收敛 · 可继续插话或采纳"
+                "CONVERGING" -> "正在汇总投票与结论…"
+                "DONE" -> "已完成 · 可按成员回看或复制纪要"
                 "STOPPED" -> "已暂停 · 第 ${rt.currentRound} 轮"
                 "TIMED_OUT" -> "部分超时 · $repliedCount/$totalSeats 已发言"
                 else -> buildString {
-                    append("第 ${rt.currentRound} 轮 · $repliedCount/$totalSeats 已发言")
+                    if (phase == RoundtableV2Logic.PHASE_FORMAL_VOTE) {
+                        val votedCount = rt.messages.filter { it.round == rt.currentRound && it.votes.isNotEmpty() }
+                            .map { it.seatId.ifBlank { it.alias } }.distinct().size
+                        append("第 ${rt.currentRound} 轮 · $votedCount/$totalSeats 已亮票")
+                    } else {
+                        append("第 ${rt.currentRound} 轮 · $repliedCount/$totalSeats 已发言")
+                    }
                     if (countdown.isNotEmpty()) append(" · 剩 $countdown") else append(" · $elapsed")
                 }
             }
-            for ((tv, prefix) in liveThinkingTimers) {
+            for ((tv, prefix) in liveSpeakerTimers) {
                 tv.text = "$prefix $elapsed"
             }
         }
@@ -1092,6 +1411,168 @@ object Wave3RoundtableSheetHelper {
             return box
         }
 
+        fun buildVoteTallyCardView(
+            bars: List<RoundtableV2Logic.VoteTallyBarModel>,
+            isFinalized: Boolean,
+            finalizedAtMs: Long,
+            refDayMs: Long
+        ): View {
+            val approveBarCol = Color.parseColor(if (night) "#34D399" else "#059669")
+            val reserveBarCol = Color.parseColor(if (night) "#FBBF24" else "#D97706")
+            val rejectBarCol = Color.parseColor(if (night) "#F87171" else "#DC2626")
+            val approveFg = Color.parseColor(if (night) "#6EE7B7" else "#047857")
+            val reserveFg = Color.parseColor(if (night) "#FCD34D" else "#92400E")
+            val rejectFg = Color.parseColor(if (night) "#FCA5A5" else "#B91C1C")
+            val emptyTrack = Color.parseColor(if (night) "#2A3446" else "#E2E8F0")
+
+            val box = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                background = boxBg(dp, cardBg, borderSubtle, 12f)
+                setPadding((11 * dp).toInt(), (9 * dp).toInt(), (11 * dp).toInt(), (10 * dp).toInt())
+            }
+            val top = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            top.addView(TextView(activity).apply {
+                text = if (isFinalized) "投票表决明细" else "实时投票表决统计"
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(primaryFg)
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            val timeTag = if (isFinalized && finalizedAtMs > 0L) {
+                "${RoundtableV2Logic.formatAbsoluteSpeakTime(finalizedAtMs, refDayMs)} 定稿"
+            } else {
+                "实时更新"
+            }
+            top.addView(TextView(activity).apply {
+                text = timeTag
+                textSize = 11f
+                fontFeatureSettings = "tnum"
+                setTextColor(mutedFg)
+            })
+            box.addView(top)
+
+            bars.forEachIndexed { idx, bar ->
+                val itemBox = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(0, if (idx == 0) (8 * dp).toInt() else (10 * dp).toInt(), 0, 0)
+                }
+                val titleRow = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val topicLabel = bar.topic.ifBlank { "议题 ${idx + 1}" }
+                titleRow.addView(TextView(activity).apply {
+                    text = topicLabel
+                    textSize = 12.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(primaryFg)
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (6 * dp).toInt() })
+                titleRow.addView(TextView(activity).apply {
+                    text = "${bar.approveCount}赞 · ${bar.reserveCount}留 · ${bar.rejectCount}反"
+                    textSize = 11f
+                    fontFeatureSettings = "tnum"
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(secFg)
+                    maxLines = 1
+                })
+                itemBox.addView(titleRow)
+
+                // 3-color segmented bar (10dp height, mandatory 2dp background gap between non-zero segments)
+                val barWrap = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    background = boxBg(dp, emptyTrack, Color.TRANSPARENT, 999f)
+                    clipToOutline = true
+                }
+                val segments = buildList {
+                    if (bar.approveCount > 0) add(bar.approveCount to approveBarCol)
+                    if (bar.reserveCount > 0) add(bar.reserveCount to reserveBarCol)
+                    if (bar.rejectCount > 0) add(bar.rejectCount to rejectBarCol)
+                }
+                if (segments.isEmpty()) {
+                    barWrap.addView(
+                        View(activity).apply { setBackgroundColor(emptyTrack) },
+                        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (10 * dp).toInt())
+                    )
+                } else {
+                    val gapPx = (2 * dp).toInt().coerceAtLeast(2)
+                    segments.forEachIndexed { segIdx, (count, segColor) ->
+                        if (segIdx > 0) {
+                            barWrap.addView(
+                                View(activity).apply { setBackgroundColor(cardBg) },
+                                LinearLayout.LayoutParams(gapPx, (10 * dp).toInt())
+                            )
+                        }
+                        barWrap.addView(
+                            View(activity).apply { setBackgroundColor(segColor) },
+                            LinearLayout.LayoutParams(0, (10 * dp).toInt(), count.toFloat())
+                        )
+                    }
+                }
+                itemBox.addView(
+                    barWrap,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (10 * dp).toInt()).apply {
+                        topMargin = (5 * dp).toInt()
+                    }
+                )
+
+                // Text + color + voter double-encoded legend
+                val legendFlow = FlowChipLayout(activity).apply {
+                    horizontalSpacingPx = (8 * dp).toInt()
+                    verticalSpacingPx = (4 * dp).toInt()
+                }
+                fun addVoterGroup(dotColor: Int, fgColor: Int, prefix: String, count: Int, voters: List<Wave3AndroidLogic.RoundtableVoterBallot>) {
+                    val names = voters.mapNotNull { v ->
+                        val raw = v.alias.trim().ifEmpty { v.seatId.trim() }
+                        if (raw.isEmpty()) null else if (raw.startsWith("@")) raw else "@$raw"
+                    }
+                    val detail = if (names.isNotEmpty()) "$prefix $count（${names.joinToString("、")}）" else "$prefix $count"
+                    val pill = LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                    pill.addView(
+                        View(activity).apply { background = circleBg(dp, dotColor) },
+                        LinearLayout.LayoutParams((7 * dp).toInt(), (7 * dp).toInt()).apply { marginEnd = (4 * dp).toInt() }
+                    )
+                    pill.addView(TextView(activity).apply {
+                        text = detail
+                        textSize = 11.5f
+                        fontFeatureSettings = "tnum"
+                        setTextColor(fgColor)
+                        maxLines = 2
+                        ellipsize = TextUtils.TruncateAt.END
+                    })
+                    legendFlow.addView(pill)
+                }
+                addVoterGroup(approveBarCol, approveFg, "✓\uFE0E 赞成", bar.approveCount, bar.approveVoters)
+                if (bar.reserveCount > 0 || bar.reserveVoters.isNotEmpty()) {
+                    addVoterGroup(reserveBarCol, reserveFg, "− 保留", bar.reserveCount, bar.reserveVoters)
+                }
+                if (bar.rejectCount > 0 || bar.rejectVoters.isNotEmpty()) {
+                    addVoterGroup(rejectBarCol, rejectFg, "✕\uFE0E 反对", bar.rejectCount, bar.rejectVoters)
+                }
+                if (bar.unvotedSeats.isNotEmpty()) {
+                    legendFlow.addView(TextView(activity).apply {
+                        text = "待亮票：${bar.unvotedSeats.joinToString("、")}"
+                        textSize = 11f
+                        setTextColor(mutedFg)
+                    })
+                }
+                itemBox.addView(
+                    legendFlow,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        topMargin = (5 * dp).toInt()
+                    }
+                )
+                box.addView(itemBox)
+            }
+            return box
+        }
+
         renderRoom = { rt, forceScrollBottom ->
             val prevMsgCount = currentRt.messages.size
             val prevHasSummary = currentRt.summaryCard != null
@@ -1100,7 +1581,27 @@ object Wave3RoundtableSheetHelper {
                 roundStartClientMs = System.currentTimeMillis()
             }
             currentRt = rt
-            tvTitle.text = "${rt.topic.ifBlank { rt.roundtableId }} (${rt.seats.size})"
+            if (rt.status.equals("DONE", ignoreCase = true)) {
+                ChatSessionStore.markRoundtableSummarySeen(
+                    hostId = reqTag.hostId,
+                    roundtableId = rt.roundtableId,
+                    updatedAtMs = if (rt.updatedAtMs > 0L) rt.updatedAtMs else System.currentTimeMillis()
+                )
+            }
+
+            val cleanTopic = RoundtableV2Logic.stripMachineProtocolNoise(rt.topic).ifBlank { "多模型圆桌讨论" }
+            val seatCountTag = if (rt.seats.isNotEmpty()) " (${rt.seats.size})" else ""
+            tvTitle.text = "圆桌会议 · $cleanTopic$seatCountTag"
+
+            val isRunning = rt.status.equals("RUNNING", ignoreCase = true)
+            val isConverging = rt.status.equals("CONVERGING", ignoreCase = true)
+            val isDone = rt.status.equals("DONE", ignoreCase = true)
+            val spanText = RoundtableV2Logic.formatMeetingDurationSummary(rt.createdAtMs, rt.updatedAtMs)
+            tvHeaderSub.text = when {
+                isRunning || isConverging -> "退出后仍在后台推进 · 点成员头像可按人筛选"
+                spanText.isNotEmpty() -> "共 ${rt.currentRound.coerceAtLeast(1)} 轮 · $spanText · 点头像按人筛选"
+                else -> "共 ${rt.currentRound.coerceAtLeast(1)} 轮 · 点成员头像可按人筛选回看"
+            }
 
             // Row 1 phase badge
             val (phaseText, phaseFg, phaseBg) = phaseVisual(rt, night)
@@ -1108,54 +1609,131 @@ object Wave3RoundtableSheetHelper {
             tvPhasePill.setTextColor(phaseFg)
             tvPhasePill.background = boxBg(dp, phaseBg, Color.TRANSPARENT, 999f)
 
-            // Row 2 Morandi member avatar strip (7 states)
+            // Row 1.5: 3-Step Agenda Progress Bar (32dp)
+            val agenda = RoundtableV2Logic.computeAgendaProgress(rt)
+            agendaStepRow.removeAllViews()
+            val stepCompletedFg = Color.parseColor(if (night) "#6EE7B7" else "#047857")
+            val stepCompletedBg = Color.parseColor(if (night) "#0D2B22" else "#ECFDF5")
+            val stepCurrentFg = Color.parseColor(if (night) "#93C5FD" else "#1D4ED8")
+            val stepCurrentBg = Color.parseColor(if (night) "#172554" else "#EFF6FF")
+            val stepCurrentStroke = Color.parseColor(if (night) "#3B82F6" else "#93C5FD")
+            val stepPendingFg = Color.parseColor(if (night) "#CBD5E1" else "#475569")
+            val stepPendingBg = Color.parseColor(if (night) "#1E293B" else "#F1F5F9")
+            val lineDoneCol = Color.parseColor(if (night) "#34D399" else "#059669")
+            agenda.steps.forEachIndexed { idx, step ->
+                if (idx > 0) {
+                    val prevCompleted = agenda.steps[idx - 1].state == RoundtableV2Logic.StepState.COMPLETED
+                    agendaStepRow.addView(
+                        View(activity).apply {
+                            setBackgroundColor(if (prevCompleted) lineDoneCol else borderSubtle)
+                        },
+                        LinearLayout.LayoutParams(0, (2 * dp).toInt().coerceAtLeast(2), 1f).apply {
+                            marginStart = (4 * dp).toInt()
+                            marginEnd = (4 * dp).toInt()
+                        }
+                    )
+                }
+                val (sText, sFg, sBg, sStroke) = when (step.state) {
+                    RoundtableV2Logic.StepState.COMPLETED -> QuadStyle(
+                        "✓\uFE0E ${step.label}", stepCompletedFg, stepCompletedBg, Color.TRANSPARENT
+                    )
+                    RoundtableV2Logic.StepState.CURRENT -> QuadStyle(
+                        "${step.stepNumber} ${step.label}", stepCurrentFg, stepCurrentBg, stepCurrentStroke
+                    )
+                    RoundtableV2Logic.StepState.PENDING -> QuadStyle(
+                        "${step.stepNumber} ${step.label}", stepPendingFg, stepPendingBg, Color.TRANSPARENT
+                    )
+                }
+                agendaStepRow.addView(TextView(activity).apply {
+                    text = sText
+                    textSize = 11f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(sFg)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    background = boxBg(dp, sBg, sStroke, 999f)
+                    setPadding((8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
+                })
+            }
+            if (agenda.preparingVoteBanner.isNotEmpty()) {
+                tvPreparingVoteBanner.text = agenda.preparingVoteBanner
+                tvPreparingVoteBanner.visibility = View.VISIBLE
+            } else {
+                tvPreparingVoteBanner.visibility = View.GONE
+            }
+
+            // Row 2: 4-Stage Ordered Seat Avatar Strip + Seat Filter Toggle
+            val queueSnap = RoundtableV2Logic.computeSpeakQueueSnapshot(rt)
+            if (filterSeatId != null && rt.seats.none { it.seatId.equals(filterSeatId, ignoreCase = true) }) {
+                filterSeatId = null
+            }
             seatRow.removeAllViews()
             val chipInsetV = (4 * dp).toInt()
-            for (seat in rt.seats) {
-                val st = RoundtableV2Logic.normalizeSeatState(seat.state)
-                val rc = UiFormatHelper.resolveRoleColor(activity, seat.colorSlot)
-                val dotColor = seatStatusDotColor(st, night)
-                val chipFill = when (st) {
-                    RoundtableV2Logic.SEAT_THINKING -> Color.parseColor(if (night) "#172554" else "#EFF6FF")
-                    RoundtableV2Logic.SEAT_FAILED -> Color.parseColor(if (night) "#2B1416" else "#FEF2F2")
+            val emeraldStroke = Color.parseColor(if (night) "#34D399" else "#059669")
+            for (entry in queueSnap.seatEntries) {
+                val seatObj = rt.seats.firstOrNull { it.seatId == entry.seatId }
+                val rc = UiFormatHelper.resolveRoleColor(activity, entry.colorSlot)
+                val dotColor = seatStageDotColor(entry.stage, night)
+                val isSelectedFilter = filterSeatId != null && filterSeatId.equals(entry.seatId, ignoreCase = true)
+                val chipFill = when {
+                    entry.isActiveSpeaker -> Color.parseColor(if (night) "#0D2B22" else "#ECFDF5")
+                    entry.stage == RoundtableV2Logic.SeatStage4.QUEUED_TO_SPEAK -> Color.parseColor(if (night) "#1E1B4B" else "#EEF2FF")
+                    entry.stage == RoundtableV2Logic.SeatStage4.THINKING -> Color.parseColor(if (night) "#172554" else "#EFF6FF")
+                    entry.stage == RoundtableV2Logic.SeatStage4.ERROR -> Color.parseColor(if (night) "#3B1519" else "#FEF2F2")
                     else -> rc.bg
                 }
-                val chipStroke = when (st) {
-                    RoundtableV2Logic.SEAT_THINKING -> accentBlueText
-                    RoundtableV2Logic.SEAT_FAILED -> Color.parseColor(if (night) "#F87171" else "#DC2626")
+                val chipStroke = when {
+                    isSelectedFilter -> accentBlue
+                    entry.isActiveSpeaker -> emeraldStroke
+                    entry.stage == RoundtableV2Logic.SeatStage4.QUEUED_TO_SPEAK -> Color.parseColor(if (night) "#6366F1" else "#A5B4FC")
+                    entry.stage == RoundtableV2Logic.SeatStage4.THINKING -> accentBlueText
+                    entry.stage == RoundtableV2Logic.SeatStage4.ERROR -> Color.parseColor(if (night) "#F87171" else "#DC2626")
                     else -> rc.border
                 }
+                val strokeW = if (isSelectedFilter || entry.isActiveSpeaker) 2f else 1f
                 val chip = LinearLayout(activity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     minimumHeight = (44 * dp).toInt()
-                    alpha = if (st == RoundtableV2Logic.SEAT_SKIPPED) 0.55f else 1f
-                    background = InsetDrawable(rippleBg(activity, dp, chipFill, chipStroke, 999f), 0, chipInsetV, 0, chipInsetV)
+                    alpha = if (entry.stage == RoundtableV2Logic.SeatStage4.INACTIVE) 0.55f else 1f
+                    background = InsetDrawable(rippleBg(activity, dp, chipFill, chipStroke, 999f, strokeDp = strokeW), 0, chipInsetV, 0, chipInsetV)
                     setPadding((6 * dp).toInt(), (6 * dp).toInt(), (9 * dp).toInt(), (6 * dp).toInt())
                     isClickable = true
                     isFocusable = true
-                    contentDescription = "${RoundtableV2Logic.seatDisplayName(seat)} ${RoundtableV2Logic.seatStateLabel(st)}，点击插入提及"
+                    contentDescription = "${entry.displayName} ${entry.stateLabel}，点击按此成员筛选发言，长按插入提及"
                     setOnClickListener {
-                        insertMemberMention(seat.alias.ifBlank { seat.roleBadge.ifBlank { seat.seatId } })
+                        filterSeatId = if (isSelectedFilter) null else entry.seatId
+                        renderRoom(currentRt, false)
+                    }
+                    setOnLongClickListener {
+                        insertMemberMention(seatObj?.alias?.ifBlank { seatObj.roleBadge.ifBlank { seatObj.seatId } } ?: entry.seatId)
+                        true
                     }
                 }
                 chip.addView(
-                    buildAvatarBadge(seat.alias, seat.roleBadge, seat.shortCode, seat.colorSlot, 24, dotColor),
+                    buildAvatarBadge(
+                        alias = seatObj?.alias ?: entry.displayName,
+                        roleBadge = seatObj?.roleBadge.orEmpty(),
+                        shortCode = seatObj?.shortCode.orEmpty(),
+                        colorSlot = entry.colorSlot,
+                        sizeDp = 24,
+                        statusDotColor = dotColor
+                    ),
                     LinearLayout.LayoutParams((24 * dp).toInt(), (24 * dp).toInt()).apply { marginEnd = (6 * dp).toInt() }
                 )
-                val nameSuffix = when (st) {
-                    RoundtableV2Logic.SEAT_THINKING -> " · 思考中"
-                    RoundtableV2Logic.SEAT_QUEUED -> " · 排队中"
-                    RoundtableV2Logic.SEAT_FAILED -> " · 失败"
-                    RoundtableV2Logic.SEAT_TIMED_OUT -> " · 超时"
-                    else -> ""
+                val labelColor = when {
+                    entry.isActiveSpeaker -> Color.parseColor(if (night) "#6EE7B7" else "#047857")
+                    entry.stage == RoundtableV2Logic.SeatStage4.QUEUED_TO_SPEAK -> Color.parseColor(if (night) "#A5B4FC" else "#4338CA")
+                    entry.stage == RoundtableV2Logic.SeatStage4.ERROR -> Color.parseColor(if (night) "#FCA5A5" else "#B91C1C")
+                    else -> primaryFg
                 }
                 chip.addView(TextView(activity).apply {
-                    text = "${RoundtableV2Logic.seatDisplayName(seat)}$nameSuffix"
+                    text = "${entry.displayName} · ${entry.stateLabel}"
                     textSize = 11.5f
+                    fontFeatureSettings = "tnum"
                     setTypeface(null, Typeface.BOLD)
                     maxLines = 1
-                    setTextColor(if (st == RoundtableV2Logic.SEAT_FAILED) Color.parseColor(if (night) "#FCA5A5" else "#B91C1C") else primaryFg)
+                    setTextColor(labelColor)
                 })
                 seatRow.addView(
                     chip,
@@ -1165,9 +1743,15 @@ object Wave3RoundtableSheetHelper {
                 )
             }
 
+            // Bottom Single-Line Speak Queue Status Bar
+            if (queueSnap.statusBar.visible) {
+                tvQueueStatusText.text = queueSnap.statusBar.singleLineText
+                queueStatusBarRow.visibility = View.VISIBLE
+            } else {
+                queueStatusBarRow.visibility = View.GONE
+            }
+
             // Bottom control bar & interject composer policy
-            val isRunning = rt.status.equals("RUNNING", ignoreCase = true)
-            val isConverging = rt.status.equals("CONVERGING", ignoreCase = true)
             val inFlight = RoundtableV2Logic.hasInFlightSeats(rt)
             val anyReplied = rt.seats.any { RoundtableV2Logic.normalizeSeatState(it.state) == RoundtableV2Logic.SEAT_REPLIED || it.replyCount > 0 }
             val policy = RoundtableV2Logic.resolveInterjectPolicy(rt)
@@ -1177,7 +1761,7 @@ object Wave3RoundtableSheetHelper {
                 when {
                     isRunning -> accentBlue
                     isConverging -> Color.parseColor("#6366F1")
-                    rt.status.equals("DONE", ignoreCase = true) -> Color.parseColor(if (night) "#4ADE80" else "#047857")
+                    isDone -> Color.parseColor(if (night) "#4ADE80" else "#047857")
                     else -> mutedFg
                 }
             )
@@ -1200,12 +1784,68 @@ object Wave3RoundtableSheetHelper {
 
             // --- Build Group Chat Timeline ---
             streamBox.removeAllViews()
-            liveThinkingTimers.clear()
-            val displayMsgs = RoundtableV2Logic.filterGroupTimelineMessages(rt.messages, hasSummaryCard = rt.summaryCard != null)
+            liveSpeakerTimers.clear()
+            val allTimelineMsgs = RoundtableV2Logic.filterGroupTimelineMessages(rt.messages, hasSummaryCard = rt.summaryCard != null)
+            val displayMsgs = RoundtableV2Logic.filterMessagesBySeat(allTimelineMsgs, filterSeatId)
+            val refDayMs = rt.createdAtMs.takeIf { it > 0L } ?: rt.updatedAtMs
+
+            // Seat filter active banner
+            if (filterSeatId != null) {
+                val filteredSeat = rt.seats.firstOrNull { it.seatId.equals(filterSeatId, ignoreCase = true) }
+                val filteredName = filteredSeat?.let { RoundtableV2Logic.seatDisplayName(it) } ?: filterSeatId.orEmpty()
+                val filterBar = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = boxBg(
+                        dp,
+                        Color.parseColor(if (night) "#172554" else "#EFF6FF"),
+                        Color.parseColor(if (night) "#3B82F6" else "#BFDBFE"),
+                        10f
+                    )
+                    setPadding((10 * dp).toInt(), (4 * dp).toInt(), (6 * dp).toInt(), (4 * dp).toInt())
+                }
+                filterBar.addView(TextView(activity).apply {
+                    text = "正在仅查看 $filteredName 的发言（共 ${displayMsgs.size} 条）"
+                    textSize = 12f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(accentBlueText)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (6 * dp).toInt() })
+                val btnClearFilter = TextView(activity).apply {
+                    text = "查看全部"
+                    textSize = 11.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(accentBlueText)
+                    gravity = Gravity.CENTER
+                    minHeight = (44 * dp).toInt()
+                    background = InsetDrawable(rippleBg(activity, dp, surfaceBg, Color.parseColor(if (night) "#3B82F6" else "#BFDBFE"), 999f), 0, (6 * dp).toInt(), 0, (6 * dp).toInt())
+                    setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        filterSeatId = null
+                        renderRoom(currentRt, false)
+                    }
+                }
+                filterBar.addView(btnClearFilter)
+                streamBox.addView(
+                    filterBar,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = (8 * dp).toInt()
+                    }
+                )
+            }
 
             if (displayMsgs.isEmpty() && rt.summaryCard == null && !inFlight) {
                 streamBox.addView(TextView(activity).apply {
-                    text = "已向 ${rt.seats.size} 位成员派发议题，等待群成员发表观点…"
+                    text = if (filterSeatId != null) {
+                        "该成员暂未公开发言。"
+                    } else if (rt.seats.isEmpty() && rt.messages.isEmpty()) {
+                        "正在同步圆桌会议记录…"
+                    } else {
+                        "已向 ${rt.seats.size} 位成员派发议题，等待群成员按序发表观点…"
+                    }
                     textSize = 13f
                     gravity = Gravity.CENTER
                     setTextColor(mutedFg)
@@ -1215,16 +1855,36 @@ object Wave3RoundtableSheetHelper {
 
             var renderedRoundDivider = 0
             val priorHistory = mutableListOf<Wave3AndroidLogic.RoundtableMessage>()
+            val activeSpeakerId = queueSnap.activeSpeakerSeatId
+            val lastMsgIdForActiveSpeaker = if (isRunning && activeSpeakerId.isNotEmpty()) {
+                displayMsgs.lastOrNull { it.seatId == activeSpeakerId && it.round == rt.currentRound }?.msgId
+            } else null
 
             for (msg in displayMsgs) {
                 val kindLow = msg.kind.lowercase()
-                if ((kindLow == "opinion" || kindLow == "rebuttal") && msg.round > renderedRoundDivider) {
+                if ((kindLow == "opinion" || kindLow == "rebuttal" || kindLow == "vote") && msg.round > renderedRoundDivider) {
                     renderedRoundDivider = msg.round
-                    val dividerText = RoundtableV2Logic.roundDividerText(
-                        round = msg.round,
-                        seatCount = rt.seats.size,
-                        isFollowup = msg.round >= 3
-                    )
+                    val phaseForRound = when {
+                        kindLow == "vote" || msg.votes.isNotEmpty() -> RoundtableV2Logic.PHASE_FORMAL_VOTE
+                        msg.round == 1 -> RoundtableV2Logic.PHASE_INITIAL_OPINIONS
+                        msg.round == 2 -> RoundtableV2Logic.PHASE_CROSS_DEBATE
+                        msg.round == 3 && RoundtableV2Logic.isV3Roundtable(rt) -> RoundtableV2Logic.PHASE_FORMAL_VOTE
+                        else -> RoundtableV2Logic.PHASE_FOLLOWUP
+                    }
+                    val dividerText = if (RoundtableV2Logic.isV3Roundtable(rt)) {
+                        RoundtableV2Logic.v3RoundDividerText(
+                            round = msg.round,
+                            seatCount = rt.seats.size,
+                            roundPhase = phaseForRound,
+                            isFollowup = msg.round > 3
+                        )
+                    } else {
+                        RoundtableV2Logic.roundDividerText(
+                            round = msg.round,
+                            seatCount = rt.seats.size,
+                            isFollowup = msg.round >= 3
+                        )
+                    }
                     streamBox.addView(TextView(activity).apply {
                         text = dividerText
                         textSize = 11.5f
@@ -1236,18 +1896,21 @@ object Wave3RoundtableSheetHelper {
 
                 when (kindLow) {
                     "system", "topic" -> {
-                        streamBox.addView(TextView(activity).apply {
-                            text = if (kindLow == "topic") "议题：${msg.content}" else msg.content
-                            textSize = 11.5f
-                            gravity = Gravity.CENTER
-                            setTextColor(mutedFg)
-                            background = boxBg(dp, subtleBg, Color.TRANSPARENT, 999f)
-                            setPadding((10 * dp).toInt(), (4 * dp).toInt(), (10 * dp).toInt(), (4 * dp).toInt())
-                        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                            gravity = Gravity.CENTER_HORIZONTAL
-                            topMargin = (2 * dp).toInt()
-                            bottomMargin = (8 * dp).toInt()
-                        })
+                        val cleanSys = RoundtableV2Logic.stripMachineProtocolNoise(msg.content)
+                        if (cleanSys.isNotEmpty()) {
+                            streamBox.addView(TextView(activity).apply {
+                                text = if (kindLow == "topic") "议题：$cleanSys" else cleanSys
+                                textSize = 11.5f
+                                gravity = Gravity.CENTER
+                                setTextColor(mutedFg)
+                                background = boxBg(dp, subtleBg, Color.TRANSPARENT, 999f)
+                                setPadding((10 * dp).toInt(), (4 * dp).toInt(), (10 * dp).toInt(), (4 * dp).toInt())
+                            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                gravity = Gravity.CENTER_HORIZONTAL
+                                topMargin = (2 * dp).toInt()
+                                bottomMargin = (8 * dp).toInt()
+                            })
+                        }
                     }
                     "user_interject" -> {
                         val row = LinearLayout(activity).apply {
@@ -1255,7 +1918,7 @@ object Wave3RoundtableSheetHelper {
                             gravity = Gravity.END
                         }
                         val bubble = TextView(activity).apply {
-                            text = msg.content
+                            text = RoundtableV2Logic.stripMachineProtocolNoise(msg.content)
                             textSize = 13.5f
                             setTextColor(Color.WHITE)
                             setLineSpacing(0f, 1.32f)
@@ -1273,7 +1936,7 @@ object Wave3RoundtableSheetHelper {
                         )
                     }
                     else -> {
-                        // Left-aligned Group Member Bubble (32dp Morandi Avatar + Wrap Header + Stance Tags + Bubble)
+                        val isHighlightedSpeakingBubble = lastMsgIdForActiveSpeaker != null && msg.msgId == lastMsgIdForActiveSpeaker
                         val row = LinearLayout(activity).apply {
                             orientation = LinearLayout.HORIZONTAL
                             gravity = Gravity.TOP
@@ -1289,10 +1952,29 @@ object Wave3RoundtableSheetHelper {
                             orientation = LinearLayout.VERTICAL
                         }
 
-                        // Wrap-safe Member Header (Row A: @alias + roleBadge; Row B if needed: stance pills)
+                        // Header Row: [#k] [@alias] [role] [发言中?] ... [HH:mm:ss · 思考 Xs]
                         val nameRow = LinearLayout(activity).apply {
                             orientation = LinearLayout.HORIZONTAL
                             gravity = Gravity.CENTER_VERTICAL
+                        }
+                        val orderTag = RoundtableV2Logic.formatSpeakOrderTag(msg.speakOrder)
+                        if (orderTag.isNotEmpty()) {
+                            nameRow.addView(TextView(activity).apply {
+                                text = orderTag
+                                textSize = 11f
+                                fontFeatureSettings = "tnum"
+                                setTypeface(null, Typeface.BOLD)
+                                setTextColor(Color.parseColor(if (night) "#A5B4FC" else "#4338CA"))
+                                background = boxBg(
+                                    dp,
+                                    Color.parseColor(if (night) "#1E1B4B" else "#EEF2FF"),
+                                    Color.TRANSPARENT,
+                                    6f
+                                )
+                                setPadding((5 * dp).toInt(), (1 * dp).toInt(), (5 * dp).toInt(), (1 * dp).toInt())
+                            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                marginEnd = (5 * dp).toInt()
+                            })
                         }
                         val displayWho = RoundtableV2Logic.messageAuthorDisplayName(msg)
                         nameRow.addView(TextView(activity).apply {
@@ -1302,53 +1984,82 @@ object Wave3RoundtableSheetHelper {
                             setTextColor(primaryFg)
                             maxLines = 1
                             ellipsize = TextUtils.TruncateAt.END
-                        })
-                        if (msg.roleBadge.isNotBlank() && !displayWho.contains(msg.roleBadge)) {
+                        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                        if (isHighlightedSpeakingBubble) {
                             nameRow.addView(TextView(activity).apply {
-                                text = msg.roleBadge
+                                text = "发言中"
                                 textSize = 10.5f
-                                setTextColor(secFg)
-                                background = boxBg(dp, subtleBg, borderSubtle, 6f)
-                                setPadding((5 * dp).toInt(), (1 * dp).toInt(), (5 * dp).toInt(), (1 * dp).toInt())
+                                setTypeface(null, Typeface.BOLD)
+                                setTextColor(Color.parseColor(if (night) "#6EE7B7" else "#047857"))
+                                background = boxBg(dp, Color.parseColor(if (night) "#0D2B22" else "#ECFDF5"), Color.TRANSPARENT, 999f)
+                                setPadding((6 * dp).toInt(), (1.5f * dp).toInt(), (6 * dp).toInt(), (1.5f * dp).toInt())
                             }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                                marginStart = (5 * dp).toInt()
+                                marginStart = (4 * dp).toInt()
                             })
                         }
-                        val stances = RoundtableV2Logic.resolveMessageStances(msg)
-                        val fontScale = activity.resources.configuration.fontScale
-                        if (stances.size == 1 &&
-                            fontScale < 1.2f &&
-                            stances[0].label.length <= 5 &&
-                            displayWho.length + msg.roleBadge.length <= 10
-                        ) {
-                            nameRow.addView(
-                                buildStancePillView(activity, dp, night, stances[0]),
-                                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                                    marginStart = (6 * dp).toInt()
+                        val tsMs = if (msg.spokenAtMs > 0L) msg.spokenAtMs else msg.createdAtMs
+                        val absTime = RoundtableV2Logic.formatAbsoluteSpeakTime(tsMs, refDayMs)
+                        val thinkStr = RoundtableV2Logic.formatThinkingDurationShort(msg.thinkingDurationMs)
+                        val metaRight = listOf(absTime, thinkStr).filter { it.isNotEmpty() }.joinToString(" · ")
+                        if (metaRight.isNotEmpty()) {
+                            nameRow.addView(TextView(activity).apply {
+                                text = metaRight
+                                textSize = 10.5f
+                                fontFeatureSettings = "tnum"
+                                setTextColor(mutedFg)
+                                maxLines = 1
+                            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                marginStart = (6 * dp).toInt()
+                            })
+                        }
+                        rightCol.addView(nameRow)
+
+                        // R3 Vote Badges or R2 Stance Chips (0 bare emojis)
+                        val voteBadges = RoundtableV2Logic.resolveMessageVoteBadges(msg)
+                        val r2Model = if (voteBadges.isEmpty() && (msg.round == 2 || msg.kind.equals("rebuttal", ignoreCase = true) || msg.stances.isNotEmpty() || msg.finalThought.isNotBlank())) {
+                            RoundtableV2Logic.resolveR2MessageModel(msg)
+                        } else null
+
+                        if (voteBadges.isNotEmpty()) {
+                            val voteChipFlow = FlowChipLayout(activity).apply {
+                                horizontalSpacingPx = (5 * dp).toInt()
+                                verticalSpacingPx = (4 * dp).toInt()
+                            }
+                            for (vb in voteBadges) {
+                                voteChipFlow.addView(buildVoteBadgePillView(activity, dp, night, vb, showTitle = voteBadges.size > 1))
+                            }
+                            rightCol.addView(
+                                voteChipFlow,
+                                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                    topMargin = (3 * dp).toInt()
                                 }
                             )
-                            rightCol.addView(nameRow)
+                        } else if (r2Model != null && r2Model.stanceChips.isNotEmpty()) {
+                            val stanceFlow = FlowChipLayout(activity).apply {
+                                horizontalSpacingPx = (5 * dp).toInt()
+                                verticalSpacingPx = (4 * dp).toInt()
+                            }
+                            for (scChip in r2Model.stanceChips) {
+                                stanceFlow.addView(buildR2StanceChipView(activity, dp, night, scChip))
+                            }
+                            rightCol.addView(
+                                stanceFlow,
+                                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                    topMargin = (3 * dp).toInt()
+                                }
+                            )
                         } else {
-                            rightCol.addView(nameRow)
-                            if (stances.isNotEmpty()) {
-                                val stanceRow = LinearLayout(activity).apply {
-                                    orientation = LinearLayout.HORIZONTAL
-                                    gravity = Gravity.CENTER_VERTICAL
+                            val legacyStances = RoundtableV2Logic.resolveMessageStances(msg)
+                            if (legacyStances.isNotEmpty()) {
+                                val stanceFlow = FlowChipLayout(activity).apply {
+                                    horizontalSpacingPx = (5 * dp).toInt()
+                                    verticalSpacingPx = (4 * dp).toInt()
                                 }
-                                for (sb in stances) {
-                                    stanceRow.addView(
-                                        buildStancePillView(activity, dp, night, sb),
-                                        LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                                            marginEnd = (5 * dp).toInt()
-                                        }
-                                    )
-                                }
-                                val stanceScroll = HorizontalScrollView(activity).apply {
-                                    isHorizontalScrollBarEnabled = false
-                                    addView(stanceRow)
+                                for (sb in legacyStances) {
+                                    stanceFlow.addView(buildStancePillView(activity, dp, night, sb))
                                 }
                                 rightCol.addView(
-                                    stanceScroll,
+                                    stanceFlow,
                                     LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                                         topMargin = (3 * dp).toInt()
                                     }
@@ -1356,10 +2067,12 @@ object Wave3RoundtableSheetHelper {
                             }
                         }
 
-                        // Bubble Card (radius 4/14/14/14)
+                        // Bubble Card (single speaking bubble gets 2dp emerald highlight border)
+                        val bubbleStrokeColor = if (isHighlightedSpeakingBubble) emeraldStroke else borderSubtle
+                        val bubbleStrokeDp = if (isHighlightedSpeakingBubble) 2f else 1f
                         val bubbleCard = LinearLayout(activity).apply {
                             orientation = LinearLayout.VERTICAL
-                            background = asymBoxBg(dp, cardBg, borderSubtle, 4f, 14f, 14f, 14f)
+                            background = asymBoxBg(dp, cardBg, bubbleStrokeColor, 4f, 14f, 14f, 14f, bubbleStrokeDp)
                             setPadding((11 * dp).toInt(), (9 * dp).toInt(), (11 * dp).toInt(), (9 * dp).toInt())
                         }
 
@@ -1378,7 +2091,7 @@ object Wave3RoundtableSheetHelper {
                                 }
                             )
                             quoteRow.addView(TextView(activity).apply {
-                                text = "${quote.targetLabel}：${quote.excerpt}"
+                                text = "${quote.targetLabel}：${RoundtableV2Logic.stripMachineProtocolNoise(quote.excerpt)}"
                                 textSize = 11.5f
                                 setTextColor(secFg)
                                 maxLines = 1
@@ -1393,13 +2106,14 @@ object Wave3RoundtableSheetHelper {
                         }
 
                         val sec = msg.structuredSections
-                        if (sec != null && !sec.isEmpty) {
-                            if (sec.agrees.isNotEmpty()) {
+                        val useV2Sections = sec != null && !sec.isEmpty && (r2Model == null || !r2Model.fromStructured) && voteBadges.isEmpty()
+                        if (useV2Sections) {
+                            if (sec!!.agrees.isNotEmpty()) {
                                 appendDebateSectionBlock(
                                     activity, dp, bubbleCard, "认同",
                                     Color.parseColor(if (night) "#6EE7B7" else "#047857"),
                                     Color.parseColor(if (night) "#0D2B22" else "#ECFDF5"),
-                                    primaryFg, sec.agrees
+                                    primaryFg, sec.agrees.map { RoundtableV2Logic.stripMachineProtocolNoise(it) }
                                 )
                             }
                             if (sec.disagrees.isNotEmpty()) {
@@ -1407,7 +2121,7 @@ object Wave3RoundtableSheetHelper {
                                     activity, dp, bubbleCard, "反驳 / 保留意见",
                                     Color.parseColor(if (night) "#FCA5A5" else "#B91C1C"),
                                     Color.parseColor(if (night) "#3B1519" else "#FEF2F2"),
-                                    primaryFg, sec.disagrees
+                                    primaryFg, sec.disagrees.map { RoundtableV2Logic.stripMachineProtocolNoise(it) }
                                 )
                             }
                             if (sec.additions.isNotEmpty()) {
@@ -1415,26 +2129,27 @@ object Wave3RoundtableSheetHelper {
                                     activity, dp, bubbleCard, "补充建议",
                                     Color.parseColor(if (night) "#93C5FD" else "#1D4ED8"),
                                     Color.parseColor(if (night) "#172554" else "#EFF6FF"),
-                                    primaryFg, sec.additions
+                                    primaryFg, sec.additions.map { RoundtableV2Logic.stripMachineProtocolNoise(it) }
                                 )
                             }
                         } else {
-                            // Plain text / legacy fallback with single-owner bidirectional toggle on bubbleCard + nameRow
-                            val fullText = msg.content.trim()
+                            val fullText = RoundtableV2Logic.stripMachineProtocolNoise(msg.content)
                             val isLong = fullText.length > LONG_BUBBLE_COLLAPSE_THRESHOLD
                             val isExpanded = msg.msgId in expandedMsgIds
-                            val tvBody = TextView(activity).apply {
-                                text = if (isLong && !isExpanded) fullText.take(LONG_BUBBLE_COLLAPSE_THRESHOLD) + "…" else fullText
-                                textSize = 13.5f
-                                setTextColor(primaryFg)
-                                setLineSpacing(0f, 1.34f)
-                                setTextIsSelectable(!isLong)
-                                if (isLong) {
-                                    isClickable = false
-                                    isFocusable = false
+                            if (fullText.isNotEmpty()) {
+                                val tvBody = TextView(activity).apply {
+                                    text = if (isLong && !isExpanded) fullText.take(LONG_BUBBLE_COLLAPSE_THRESHOLD) + "…" else fullText
+                                    textSize = 13.5f
+                                    setTextColor(primaryFg)
+                                    setLineSpacing(0f, 1.34f)
+                                    setTextIsSelectable(!isLong)
+                                    if (isLong) {
+                                        isClickable = false
+                                        isFocusable = false
+                                    }
                                 }
+                                bubbleCard.addView(tvBody)
                             }
-                            bubbleCard.addView(tvBody)
                             if (isLong) {
                                 val tvToggle = TextView(activity).apply {
                                     text = if (isExpanded) "收起全文 ▴\uFE0E" else "展开全文（${fullText.length} 字） ▾\uFE0E"
@@ -1467,7 +2182,9 @@ object Wave3RoundtableSheetHelper {
                                 } else {
                                     "已折叠，点按展开全文，长按复制"
                                 }
-                                bubbleCard.background = asymRippleBg(activity, dp, cardBg, borderSubtle, 4f, 14f, 14f, 14f)
+                                bubbleCard.background = asymRippleBg(
+                                    activity, dp, cardBg, bubbleStrokeColor, 4f, 14f, 14f, 14f, strokeDp = bubbleStrokeDp
+                                )
                                 bubbleCard.setPadding((11 * dp).toInt(), (9 * dp).toInt(), (11 * dp).toInt(), (9 * dp).toInt())
                                 bubbleCard.isClickable = true
                                 bubbleCard.isFocusable = true
@@ -1478,12 +2195,64 @@ object Wave3RoundtableSheetHelper {
 
                                 val headerStateDesc = if (isExpanded) "已展开，点按收起全文" else "已折叠，点按展开全文"
                                 nameRow.background = rippleBg(activity, dp, Color.TRANSPARENT, Color.TRANSPARENT, 6f)
+                                nameRow.setPadding(0, 0, 0, 0)
                                 nameRow.isClickable = true
                                 nameRow.isFocusable = true
                                 nameRow.contentDescription = null
                                 ViewCompat.setStateDescription(nameRow, headerStateDesc)
                                 nameRow.setOnClickListener(toggleClick)
                             }
+                        }
+
+                        // R2 Final Thought Soft-Blue Highlight Bar
+                        val finalThought = r2Model?.finalThought.orEmpty()
+                        if (finalThought.isNotEmpty()) {
+                            val finalBox = LinearLayout(activity).apply {
+                                orientation = LinearLayout.HORIZONTAL
+                                background = boxBg(
+                                    dp,
+                                    Color.parseColor(if (night) "#172554" else "#EFF6FF"),
+                                    Color.parseColor(if (night) "#264675" else "#BFDBFE"),
+                                    8f
+                                )
+                                setPadding((8 * dp).toInt(), (6 * dp).toInt(), (9 * dp).toInt(), (6 * dp).toInt())
+                            }
+                            finalBox.addView(
+                                View(activity).apply { setBackgroundColor(accentBlue) },
+                                LinearLayout.LayoutParams((2.5f * dp).toInt().coerceAtLeast(2), ViewGroup.LayoutParams.MATCH_PARENT).apply {
+                                    marginEnd = (7 * dp).toInt()
+                                }
+                            )
+                            val fssb = android.text.SpannableStringBuilder().apply {
+                                val head = "最终想法："
+                                append(head)
+                                setSpan(
+                                    android.text.style.ForegroundColorSpan(accentBlueText),
+                                    0,
+                                    head.length,
+                                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                                )
+                                setSpan(
+                                    android.text.style.StyleSpan(Typeface.BOLD),
+                                    0,
+                                    head.length,
+                                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                                )
+                                append(finalThought)
+                            }
+                            finalBox.addView(TextView(activity).apply {
+                                text = fssb
+                                textSize = 12.5f
+                                setTextColor(primaryFg)
+                                setLineSpacing(0f, 1.3f)
+                                setTextIsSelectable(true)
+                            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                            bubbleCard.addView(
+                                finalBox,
+                                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                    topMargin = (7 * dp).toInt()
+                                }
+                            )
                         }
 
                         rightCol.addView(
@@ -1509,49 +2278,68 @@ object Wave3RoundtableSheetHelper {
                 priorHistory.add(msg)
             }
 
-            // --- Live Thinking / Queued Placeholder Bubbles ---
-            if (isRunning) {
-                val nowElapsed = RoundtableV2Logic.formatElapsedSeconds(System.currentTimeMillis() - roundStartClientMs)
-                for (seat in rt.seats) {
-                    val st = RoundtableV2Logic.normalizeSeatState(seat.state)
-                    if (!RoundtableV2Logic.isSeatInFlight(st)) continue
+            // --- Single Active Speaker Highlight Bubble (ONLY 1 speaking seat at a time; zero multi-bubble spam) ---
+            if (isRunning && activeSpeakerId.isNotEmpty() && lastMsgIdForActiveSpeaker == null &&
+                (filterSeatId == null || filterSeatId.equals(activeSpeakerId, ignoreCase = true))
+            ) {
+                val activeSeat = rt.seats.firstOrNull { it.seatId == activeSpeakerId }
+                if (activeSeat != null) {
+                    val nowElapsed = RoundtableV2Logic.formatElapsedSeconds(System.currentTimeMillis() - roundStartClientMs)
                     val row = LinearLayout(activity).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.TOP
                     }
                     row.addView(
-                        buildAvatarBadge(seat.alias, seat.roleBadge, seat.shortCode, seat.colorSlot, 32, seatStatusDotColor(st, night)),
+                        buildAvatarBadge(
+                            activeSeat.alias, activeSeat.roleBadge, activeSeat.shortCode, activeSeat.colorSlot,
+                            32, seatStageDotColor(RoundtableV2Logic.SeatStage4.SPEAKING, night)
+                        ),
                         LinearLayout.LayoutParams((32 * dp).toInt(), (32 * dp).toInt()).apply {
                             marginEnd = (8 * dp).toInt()
                             topMargin = (2 * dp).toInt()
                         }
                     )
                     val col = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-                    col.addView(TextView(activity).apply {
-                        text = RoundtableV2Logic.seatDisplayName(seat)
+                    val spHead = LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                    val orderNo = activeSeat.speakOrder.takeIf { it > 0 }
+                        ?: (queueSnap.statusBar.spokenCount + 1)
+                    spHead.addView(TextView(activity).apply {
+                        text = "#$orderNo 发言中"
+                        textSize = 10.5f
+                        fontFeatureSettings = "tnum"
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(Color.parseColor(if (night) "#6EE7B7" else "#047857"))
+                        background = boxBg(dp, Color.parseColor(if (night) "#0D2B22" else "#ECFDF5"), Color.TRANSPARENT, 999f)
+                        setPadding((6 * dp).toInt(), (1.5f * dp).toInt(), (6 * dp).toInt(), (1.5f * dp).toInt())
+                    }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        marginEnd = (5 * dp).toInt()
+                    })
+                    spHead.addView(TextView(activity).apply {
+                        text = RoundtableV2Logic.seatDisplayName(activeSeat)
                         textSize = 12f
                         setTypeface(null, Typeface.BOLD)
-                        setTextColor(secFg)
+                        setTextColor(primaryFg)
                     })
-                    val prefix = when (st) {
-                        RoundtableV2Logic.SEAT_QUEUED -> "● 目标会话忙碌，已安全排队等待出队…"
-                        RoundtableV2Logic.SEAT_PENDING -> "○ 正在派发本轮议题，等待席位接收…"
-                        else -> "••• 正在阅读群内观点并思考…"
-                    }
+                    col.addView(spHead)
+                    val prefix = "正在公开发言…"
                     val tvLive = TextView(activity).apply {
                         text = "$prefix $nowElapsed"
                         textSize = 12.5f
                         fontFeatureSettings = "tnum"
-                        setTextColor(if (st == RoundtableV2Logic.SEAT_QUEUED) ContextCompat.getColor(activity, R.color.fed_amber_text) else accentBlueText)
+                        setTextColor(Color.parseColor(if (night) "#6EE7B7" else "#047857"))
                         background = asymBoxBg(
                             dp,
-                            if (st == RoundtableV2Logic.SEAT_QUEUED) ContextCompat.getColor(activity, R.color.fed_amber_bg) else Color.parseColor(if (night) "#132138" else "#EFF6FF"),
-                            if (st == RoundtableV2Logic.SEAT_QUEUED) ContextCompat.getColor(activity, R.color.fed_amber_border) else Color.parseColor(if (night) "#264675" else "#BFDBFE"),
-                            4f, 14f, 14f, 14f
+                            Color.parseColor(if (night) "#0D2B22" else "#ECFDF5"),
+                            emeraldStroke,
+                            4f, 14f, 14f, 14f,
+                            strokeDp = 2f
                         )
                         setPadding((11 * dp).toInt(), (8 * dp).toInt(), (11 * dp).toInt(), (8 * dp).toInt())
                     }
-                    liveThinkingTimers.add(tvLive to prefix)
+                    liveSpeakerTimers.add(tvLive to prefix)
                     col.addView(
                         tvLive,
                         LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -1568,7 +2356,7 @@ object Wave3RoundtableSheetHelper {
                 }
             }
 
-            // --- Failed / Timed-Out Seat Bubbles with "重试此席" Button ---
+            // --- Failed / Timed-Out Seat Cards with "重试此席" / "单独追问此席" ---
             val failedSeats = rt.seats.filter {
                 val st = RoundtableV2Logic.normalizeSeatState(it.state)
                 st == RoundtableV2Logic.SEAT_FAILED || st == RoundtableV2Logic.SEAT_TIMED_OUT
@@ -1600,9 +2388,8 @@ object Wave3RoundtableSheetHelper {
                     },
                     LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (6 * dp).toInt() }
                 )
-                val isDoneState = rt.status.equals("DONE", ignoreCase = true)
                 val btnRetry = TextView(activity).apply {
-                    text = if (isDoneState) "单独追问此席" else "重试此席"
+                    text = if (isDone) "单独追问此席" else "重试此席"
                     textSize = 11.5f
                     setTypeface(null, Typeface.BOLD)
                     setTextColor(failFg)
@@ -1661,10 +2448,21 @@ object Wave3RoundtableSheetHelper {
                 )
             }
 
+            // --- Live Vote Tally Card during Round 3 (before Conclusion Card is finalized) ---
+            val liveTallies = RoundtableV2Logic.computeLiveVoteTallies(rt)
+            if (rt.summaryCard == null && liveTallies.isNotEmpty() && filterSeatId == null) {
+                streamBox.addView(
+                    buildVoteTallyCardView(liveTallies, isFinalized = false, finalizedAtMs = 0L, refDayMs = refDayMs),
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = (8 * dp).toInt()
+                    }
+                )
+            }
+
             // --- Converging Status Bubble ---
             if (isConverging) {
                 streamBox.addView(TextView(activity).apply {
-                    text = "正在整理各轮观点与保留意见，生成三段式圆桌结论…"
+                    text = "正在整理各轮投票与分歧立场，生成圆桌结论…"
                     textSize = 12.5f
                     gravity = Gravity.CENTER
                     setTextColor(accentBlueText)
@@ -1675,21 +2473,26 @@ object Wave3RoundtableSheetHelper {
                 })
             }
 
-            // --- 3-Section Conclusion Card ---
+            // --- Partitioned Conclusion Card (达成一致 / 争议保留 · 待你拍板 / 未通过议案 + 投票明细 + 一键复制纪要) ---
             val sc = rt.summaryCard
-            if (sc != null) {
-                streamBox.addView(TextView(activity).apply {
-                    text = "已生成本轮圆桌讨论结论"
-                    textSize = 11.5f
-                    gravity = Gravity.CENTER
-                    setTextColor(mutedFg)
-                    setPadding((8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (6 * dp).toInt())
-                })
+            if (sc != null && filterSeatId == null) {
+                val partition = RoundtableV2Logic.buildConclusionPartition(rt)
+                if (partition.voteBars.isNotEmpty()) {
+                    streamBox.addView(
+                        buildVoteTallyCardView(partition.voteBars, isFinalized = true, finalizedAtMs = rt.updatedAtMs, refDayMs = refDayMs),
+                        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            bottomMargin = (8 * dp).toInt()
+                        }
+                    )
+                }
 
                 val emeraldFg = Color.parseColor(if (night) "#6EE7B7" else "#047857")
                 val emeraldBg = Color.parseColor(if (night) "#0D2B22" else "#ECFDF5")
                 val amberFg = Color.parseColor(if (night) "#FCD34D" else "#92400E")
                 val amberBg = Color.parseColor(if (night) "#2E2009" else "#FFFBEB")
+                val amberBorder = Color.parseColor(if (night) "#92400E" else "#FCD34D")
+                val redFg = Color.parseColor(if (night) "#FCA5A5" else "#B91C1C")
+                val redBg = Color.parseColor(if (night) "#3B1519" else "#FEF2F2")
                 val blueCardBg = Color.parseColor(if (night) "#132138" else "#EFF6FF")
                 val blueCardBorder = Color.parseColor(if (night) "#264675" else "#BFDBFE")
 
@@ -1698,7 +2501,6 @@ object Wave3RoundtableSheetHelper {
                     background = boxBg(dp, cardBg, borderSubtle, 14f)
                     clipToOutline = true
                 }
-                // Top 3dp Emerald Accent Bar
                 cardShell.addView(
                     View(activity).apply { setBackgroundColor(emeraldFg) },
                     LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (3 * dp).toInt().coerceAtLeast(3))
@@ -1719,27 +2521,53 @@ object Wave3RoundtableSheetHelper {
                     LinearLayout.LayoutParams((17 * dp).toInt(), (17 * dp).toInt()).apply { marginEnd = (6 * dp).toInt() }
                 )
                 headRow.addView(TextView(activity).apply {
-                    text = "圆桌讨论结论"
+                    text = "圆桌会议结论"
                     textSize = 14.5f
                     setTypeface(null, Typeface.BOLD)
                     setTextColor(primaryFg)
                 }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                val genTag = when (sc.generatedBy) {
-                    "rule_fallback" -> " · 规则汇总"
-                    "markdown_fallback" -> " · 结构化解析"
-                    else -> ""
-                }
+                val endClock = RoundtableV2Logic.formatAbsoluteSpeakTime(rt.updatedAtMs, refDayMs)
                 headRow.addView(TextView(activity).apply {
-                    text = "共 ${rt.currentRound} 轮 · ${rt.seats.size} 位成员$genTag"
+                    text = buildString {
+                        append("${rt.currentRound.coerceAtLeast(1)} 轮完毕 · ${rt.seats.size} 位成员")
+                        if (endClock.isNotEmpty()) append(" · $endClock")
+                    }
                     textSize = 11f
+                    fontFeatureSettings = "tnum"
                     setTextColor(mutedFg)
                 })
                 sumCard.addView(headRow)
 
-                // Section 1: 达成共识
-                if (sc.consensus.isNotEmpty()) {
-                    sumCard.addView(buildSectionCapsule(activity, dp, "1. 达成共识", emeraldFg, emeraldBg))
-                    sc.consensus.forEachIndexed { idx, line ->
+                // Section 1: 达成一致项 (v3 vote-backed agreedItems -> v2 fallbackConsensus)
+                if (partition.agreedItems.isNotEmpty()) {
+                    sumCard.addView(buildSectionCapsule(activity, dp, "✓\uFE0E 达成一致（可直接执行）", emeraldFg, emeraldBg))
+                    partition.agreedItems.forEachIndexed { idx, item ->
+                        val agRow = LinearLayout(activity).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            setPadding((2 * dp).toInt(), (3 * dp).toInt(), 0, (3 * dp).toInt())
+                        }
+                        agRow.addView(TextView(activity).apply {
+                            text = "${idx + 1}. ${item.topic}"
+                            textSize = 13f
+                            setTextColor(primaryFg)
+                            setLineSpacing(0f, 1.3f)
+                            setTextIsSelectable(true)
+                        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (6 * dp).toInt() })
+                        agRow.addView(TextView(activity).apply {
+                            text = item.outcomeBadgeLabel
+                            textSize = 10.5f
+                            fontFeatureSettings = "tnum"
+                            setTypeface(null, Typeface.BOLD)
+                            setTextColor(emeraldFg)
+                            background = boxBg(dp, emeraldBg, Color.TRANSPARENT, 999f)
+                            setPadding((7 * dp).toInt(), (2 * dp).toInt(), (7 * dp).toInt(), (2 * dp).toInt())
+                        })
+                        sumCard.addView(agRow)
+                    }
+                } else if (partition.fallbackConsensus.isNotEmpty()) {
+                    sumCard.addView(buildSectionCapsule(activity, dp, "✓\uFE0E 达成一致", emeraldFg, emeraldBg))
+                    partition.fallbackConsensus.forEachIndexed { idx, line ->
                         sumCard.addView(TextView(activity).apply {
                             text = "${idx + 1}. $line"
                             textSize = 13f
@@ -1751,18 +2579,196 @@ object Wave3RoundtableSheetHelper {
                     }
                 }
 
-                // Section 2: 保留意见与分歧 (merged divergences + dissents; hidden when empty)
-                val mergedDivs = RoundtableV2Logic.buildMergedDivergenceRows(sc)
-                if (mergedDivs.isNotEmpty()) {
-                    sumCard.addView(buildSectionCapsule(activity, dp, "2. 保留意见与分歧", amberFg, amberBg))
-                    for (divRow in mergedDivs) {
+                // Section 2: 争议保留 · 待你拍板 (hidden when unanimous)
+                if (partition.disputedItems.isNotEmpty()) {
+                    sumCard.addView(buildSectionCapsule(activity, dp, "争议保留 · 待你拍板", amberFg, amberBg))
+                    for (disp in partition.disputedItems) {
+                        val dispCard = LinearLayout(activity).apply {
+                            orientation = LinearLayout.VERTICAL
+                            background = boxBg(dp, amberBg, amberBorder, 10f)
+                            setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt())
+                        }
+                        val dispHead = LinearLayout(activity).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                        }
+                        dispHead.addView(TextView(activity).apply {
+                            text = disp.topic.ifBlank { "争议议题" }
+                            textSize = 13f
+                            setTypeface(null, Typeface.BOLD)
+                            setTextColor(primaryFg)
+                        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (6 * dp).toInt() })
+                        dispHead.addView(TextView(activity).apply {
+                            text = "赞成 ${disp.approveCount} · 保留 ${disp.reserveCount} · 反对 ${disp.rejectCount}"
+                            textSize = 10.5f
+                            fontFeatureSettings = "tnum"
+                            setTypeface(null, Typeface.BOLD)
+                            setTextColor(amberFg)
+                        })
+                        dispCard.addView(dispHead)
+
+                        // Positions or voter breakdown
+                        if (disp.positions.isNotEmpty()) {
+                            for (pos in disp.positions) {
+                                val posLine = LinearLayout(activity).apply {
+                                    orientation = LinearLayout.HORIZONTAL
+                                    gravity = Gravity.TOP
+                                    setPadding(0, (4 * dp).toInt(), 0, (2 * dp).toInt())
+                                }
+                                posLine.addView(
+                                    buildAvatarBadge(pos.seat, "", "", pos.colorSlot, 18),
+                                    LinearLayout.LayoutParams((18 * dp).toInt(), (18 * dp).toInt()).apply {
+                                        marginEnd = (6 * dp).toInt()
+                                        topMargin = (2 * dp).toInt()
+                                    }
+                                )
+                                val prc = UiFormatHelper.resolveRoleColor(activity, pos.colorSlot)
+                                val who = pos.seat.trim().let { if (it.isEmpty()) "成员" else if (it.startsWith("@")) it else "@$it" }
+                                val ssb = android.text.SpannableStringBuilder().apply {
+                                    append(who)
+                                    setSpan(android.text.style.ForegroundColorSpan(prc.fg), 0, who.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                                    setSpan(android.text.style.StyleSpan(Typeface.BOLD), 0, who.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                                    append("：${RoundtableV2Logic.stripMachineProtocolNoise(pos.stance)}")
+                                }
+                                posLine.addView(TextView(activity).apply {
+                                    text = ssb
+                                    textSize = 12.5f
+                                    setTextColor(secFg)
+                                    setLineSpacing(0f, 1.28f)
+                                    setTextIsSelectable(true)
+                                }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                                dispCard.addView(posLine)
+                            }
+                        } else {
+                            val allVoters = disp.approveVoters + disp.reserveVoters + disp.rejectVoters
+                            for (v in allVoters) {
+                                val posLine = LinearLayout(activity).apply {
+                                    orientation = LinearLayout.HORIZONTAL
+                                    gravity = Gravity.TOP
+                                    setPadding(0, (3 * dp).toInt(), 0, (2 * dp).toInt())
+                                }
+                                posLine.addView(
+                                    buildAvatarBadge(v.alias, "", v.seatId, v.colorSlot, 18),
+                                    LinearLayout.LayoutParams((18 * dp).toInt(), (18 * dp).toInt()).apply {
+                                        marginEnd = (6 * dp).toInt()
+                                        topMargin = (2 * dp).toInt()
+                                    }
+                                )
+                                val vChoice = RoundtableV2Logic.normalizeVoteChoice(v.choice)
+                                val who = v.alias.trim().ifEmpty { v.seatId }.let { if (it.startsWith("@")) it else "@$it" }
+                                val reasonPart = RoundtableV2Logic.stripMachineProtocolNoise(v.reason)
+                                posLine.addView(TextView(activity).apply {
+                                    text = if (reasonPart.isNotEmpty()) "$who（${RoundtableV2Logic.voteChoiceLabel(vChoice)}）：$reasonPart" else "$who：${RoundtableV2Logic.voteChoiceLabel(vChoice)}"
+                                    textSize = 12f
+                                    setTextColor(secFg)
+                                    setLineSpacing(0f, 1.26f)
+                                }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                                dispCard.addView(posLine)
+                            }
+                        }
+
+                        if (disp.decisionPrompt.isNotEmpty()) {
+                            dispCard.addView(TextView(activity).apply {
+                                text = "待拍板：${disp.decisionPrompt}"
+                                textSize = 12f
+                                setTypeface(null, Typeface.BOLD)
+                                setTextColor(amberFg)
+                                setPadding(0, (4 * dp).toInt(), 0, (2 * dp).toInt())
+                            })
+                        }
+
+                        // Dispute Decision Action Chips (44dp InsetDrawable touch targets, wrap-safe on 360dp@1.3x)
+                        val actionFlow = FlowChipLayout(activity).apply {
+                            horizontalSpacingPx = (6 * dp).toInt()
+                            verticalSpacingPx = (2 * dp).toInt()
+                        }
+                        val actInsetV = (6 * dp).toInt()
+                        fun makeDisputeChip(label: String, fg: Int, bg: Int, stroke: Int, rippleRes: Int, onTap: () -> Unit): TextView =
+                            TextView(activity).apply {
+                                text = label
+                                textSize = 11.5f
+                                setTypeface(null, Typeface.BOLD)
+                                setTextColor(fg)
+                                gravity = Gravity.CENTER
+                                minHeight = (44 * dp).toInt()
+                                maxLines = 1
+                                background = InsetDrawable(rippleBg(activity, dp, bg, stroke, 999f, rippleRes), 0, actInsetV, 0, actInsetV)
+                                setPadding((10 * dp).toInt(), (9 * dp).toInt(), (10 * dp).toInt(), (9 * dp).toInt())
+                                isClickable = true
+                                isFocusable = true
+                                setOnClickListener { onTap() }
+                            }
+
+                        actionFlow.addView(
+                            makeDisputeChip(
+                                label = "采纳多数意见",
+                                fg = emeraldFg,
+                                bg = emeraldBg,
+                                stroke = Color.parseColor(if (night) "#059669" else "#6EE7B7"),
+                                rippleRes = R.color.fed_ripple_blue
+                            ) {
+                                val prompt = RoundtableV2Logic.buildAdoptMajorityPrompt(disp)
+                                val curPol = RoundtableV2Logic.resolveInterjectPolicy(currentRt)
+                                if (curPol.sendEnabled) {
+                                    triggerInterject(prompt, explicitTargets = emptyList())
+                                } else {
+                                    prefillInterjectText(prompt, "已填入拍板决定，可编辑后发送")
+                                }
+                            }
+                        )
+                        actionFlow.addView(
+                            makeDisputeChip(
+                                label = "点名追问分歧",
+                                fg = accentBlueText,
+                                bg = blueCardBg,
+                                stroke = blueCardBorder,
+                                rippleRes = R.color.fed_ripple_blue
+                            ) {
+                                val prompt = RoundtableV2Logic.buildFollowupDisputePrompt(disp)
+                                prefillInterjectText(prompt, "已预填分歧追问，可微调后发送")
+                            }
+                        )
+                        actionFlow.addView(
+                            makeDisputeChip(
+                                label = "驳回此案",
+                                fg = redFg,
+                                bg = redBg,
+                                stroke = Color.parseColor(if (night) "#7F1D1D" else "#FECACA"),
+                                rippleRes = R.color.fed_ripple_red
+                            ) {
+                                val topicSafe = disp.topic.ifBlank { "该争议议题" }
+                                val prompt = "我拍板驳回「$topicSafe」，暂不采纳该方案，请按此决定调整后续执行。"
+                                val curPol = RoundtableV2Logic.resolveInterjectPolicy(currentRt)
+                                if (curPol.sendEnabled) {
+                                    triggerInterject(prompt, explicitTargets = emptyList())
+                                } else {
+                                    prefillInterjectText(prompt, "已填入驳回决定，可编辑后发送")
+                                }
+                            }
+                        )
+                        dispCard.addView(
+                            actionFlow,
+                            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                topMargin = (4 * dp).toInt()
+                            }
+                        )
+                        sumCard.addView(
+                            dispCard,
+                            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                bottomMargin = (6 * dp).toInt()
+                            }
+                        )
+                    }
+                } else if (partition.fallbackDivergences.isNotEmpty()) {
+                    sumCard.addView(buildSectionCapsule(activity, dp, "争议保留 · 待你拍板", amberFg, amberBg))
+                    for (divRow in partition.fallbackDivergences) {
                         val divCard = LinearLayout(activity).apply {
                             orientation = LinearLayout.VERTICAL
                             background = boxBg(dp, subtleBg, borderSubtle, 10f)
                             setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
                         }
                         divCard.addView(TextView(activity).apply {
-                            text = divRow.point
+                            text = RoundtableV2Logic.stripMachineProtocolNoise(divRow.point)
                             textSize = 13f
                             setTypeface(null, Typeface.BOLD)
                             setTextColor(primaryFg)
@@ -1785,19 +2791,9 @@ object Wave3RoundtableSheetHelper {
                             val ssb = android.text.SpannableStringBuilder().apply {
                                 val head = "${pos.seat.ifBlank { "席位" }} · ${pos.stanceTag}"
                                 append(head)
-                                setSpan(
-                                    android.text.style.ForegroundColorSpan(prc.fg),
-                                    0,
-                                    head.length,
-                                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                                )
-                                setSpan(
-                                    android.text.style.StyleSpan(Typeface.BOLD),
-                                    0,
-                                    head.length,
-                                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                                )
-                                append("：${pos.reason}")
+                                setSpan(android.text.style.ForegroundColorSpan(prc.fg), 0, head.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                                setSpan(android.text.style.StyleSpan(Typeface.BOLD), 0, head.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                                append("：${RoundtableV2Logic.stripMachineProtocolNoise(pos.reason)}")
                             }
                             posLine.addView(TextView(activity).apply {
                                 text = ssb
@@ -1817,21 +2813,49 @@ object Wave3RoundtableSheetHelper {
                     }
                 }
 
-                // Section 3: 待你决策
-                if (sc.decisionsNeeded.isNotEmpty() || sc.recommendedNextAction.isNotBlank()) {
+                // Section 3: 未通过议案 (rejectedItems, shown only if non-empty)
+                if (partition.rejectedItems.isNotEmpty()) {
+                    sumCard.addView(buildSectionCapsule(activity, dp, "✕\uFE0E 未通过议案", redFg, redBg))
+                    partition.rejectedItems.forEachIndexed { idx, item ->
+                        val rejRow = LinearLayout(activity).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            setPadding((2 * dp).toInt(), (2 * dp).toInt(), 0, (2 * dp).toInt())
+                        }
+                        rejRow.addView(TextView(activity).apply {
+                            text = "${idx + 1}. ${item.topic}"
+                            textSize = 12.5f
+                            setTextColor(secFg)
+                            setTextIsSelectable(true)
+                        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (6 * dp).toInt() })
+                        rejRow.addView(TextView(activity).apply {
+                            text = item.outcomeBadgeLabel
+                            textSize = 10.5f
+                            fontFeatureSettings = "tnum"
+                            setTypeface(null, Typeface.BOLD)
+                            setTextColor(redFg)
+                            background = boxBg(dp, redBg, Color.TRANSPARENT, 999f)
+                            setPadding((7 * dp).toInt(), (2 * dp).toInt(), (7 * dp).toInt(), (2 * dp).toInt())
+                        })
+                        sumCard.addView(rejRow)
+                    }
+                }
+
+                // Section 4: 待决策事项 & 建议下一步
+                if (partition.fallbackDecisionsNeeded.isNotEmpty() || partition.recommendedNextAction.isNotBlank()) {
                     val decBox = LinearLayout(activity).apply {
                         orientation = LinearLayout.VERTICAL
                         background = boxBg(dp, blueCardBg, blueCardBorder, 10f)
                         setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
                     }
                     decBox.addView(TextView(activity).apply {
-                        text = "3. 待你决策"
+                        text = "后续行动建议"
                         textSize = 12f
                         setTypeface(null, Typeface.BOLD)
                         setTextColor(accentBlueText)
                         setPadding(0, 0, 0, (4 * dp).toInt())
                     })
-                    sc.decisionsNeeded.forEachIndexed { idx, line ->
+                    partition.fallbackDecisionsNeeded.forEachIndexed { idx, line ->
                         decBox.addView(TextView(activity).apply {
                             text = "${idx + 1}. $line"
                             textSize = 13f
@@ -1841,9 +2865,9 @@ object Wave3RoundtableSheetHelper {
                             setPadding(0, (1 * dp).toInt(), 0, (2 * dp).toInt())
                         })
                     }
-                    if (sc.recommendedNextAction.isNotBlank()) {
+                    if (partition.recommendedNextAction.isNotBlank()) {
                         decBox.addView(TextView(activity).apply {
-                            text = "建议下一步：${sc.recommendedNextAction}"
+                            text = "建议下一步：${partition.recommendedNextAction}"
                             textSize = 12.5f
                             setTypeface(null, Typeface.BOLD)
                             setTextColor(accentBlueText)
@@ -1898,7 +2922,9 @@ object Wave3RoundtableSheetHelper {
                     backgroundTintList = ColorStateList.valueOf(accentBlue)
                     setTextColor(Color.WHITE)
                     setOnClickListener {
-                        val adopted = RoundtableV2Logic.buildFullConclusionMarkdown(currentRt)
+                        val adopted = RoundtableV2Logic.stripMachineProtocolNoise(
+                            RoundtableV2Logic.buildFullConclusionMarkdown(currentRt)
+                        )
                         val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                         cm?.setPrimaryClip(ClipData.newPlainText("roundtable_consensus", adopted))
                         if (onAdoptConsensus != null) {
@@ -1921,11 +2947,11 @@ object Wave3RoundtableSheetHelper {
                 }
                 sumCard.addView(ctaRow)
 
-                val btnCopy = TextView(activity).apply {
-                    text = "复制完整结论（Markdown）"
+                val btnCopyMinutes = TextView(activity).apply {
+                    text = "一键复制完整 Markdown 纪要"
                     textSize = 12f
                     setTypeface(null, Typeface.BOLD)
-                    setTextColor(secFg)
+                    setTextColor(accentBlueText)
                     gravity = Gravity.CENTER
                     minHeight = (44 * dp).toInt()
                     background = InsetDrawable(rippleBg(activity, dp, Color.TRANSPARENT, Color.TRANSPARENT, 8f), 0, (4 * dp).toInt(), 0, (4 * dp).toInt())
@@ -1933,13 +2959,13 @@ object Wave3RoundtableSheetHelper {
                     isClickable = true
                     isFocusable = true
                     setOnClickListener {
-                        val md = RoundtableV2Logic.buildFullConclusionMarkdown(currentRt)
+                        val md = RoundtableV2Logic.buildFullMinutesMarkdown(currentRt)
                         val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        cm?.setPrimaryClip(ClipData.newPlainText("roundtable_conclusion", md))
-                        Toast.makeText(activity, "已复制完整圆桌结论", Toast.LENGTH_SHORT).show()
+                        cm?.setPrimaryClip(ClipData.newPlainText("roundtable_minutes_md", md))
+                        Toast.makeText(activity, "已复制完整 Markdown 纪要", Toast.LENGTH_SHORT).show()
                     }
                 }
-                sumCard.addView(btnCopy, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                sumCard.addView(btnCopyMinutes, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     topMargin = (2 * dp).toInt()
                 })
 
@@ -1948,6 +2974,35 @@ object Wave3RoundtableSheetHelper {
                     cardShell,
                     LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                         bottomMargin = (6 * dp).toInt()
+                    }
+                )
+            } else if ((isDone || rt.status.equals("STOPPED", ignoreCase = true) || rt.status.equals("TIMED_OUT", ignoreCase = true)) &&
+                allTimelineMsgs.isNotEmpty()
+            ) {
+                // Replay copy minutes button even when summaryCard is absent or user filtered by seat
+                val btnCopyReplay = TextView(activity).apply {
+                    text = "一键复制完整 Markdown 纪要"
+                    textSize = 12f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(accentBlueText)
+                    gravity = Gravity.CENTER
+                    minHeight = (44 * dp).toInt()
+                    background = InsetDrawable(rippleBg(activity, dp, cardBg, borderSubtle, 10f), 0, (4 * dp).toInt(), 0, (4 * dp).toInt())
+                    setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        val md = RoundtableV2Logic.buildFullMinutesMarkdown(currentRt)
+                        val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("roundtable_minutes_md", md))
+                        Toast.makeText(activity, "已复制完整 Markdown 纪要", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                streamBox.addView(
+                    btnCopyReplay,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        topMargin = (4 * dp).toInt()
+                        bottomMargin = (4 * dp).toInt()
                     }
                 )
             }
@@ -2184,6 +3239,13 @@ object Wave3RoundtableSheetHelper {
         return sheet
     }
 
+    private data class QuadStyle(
+        val text: String,
+        val fg: Int,
+        val bg: Int,
+        val stroke: Int
+    )
+
     private fun buildSectionCapsule(ctx: Context, dp: Float, title: String, fg: Int, bg: Int): TextView =
         TextView(ctx).apply {
             text = title
@@ -2197,6 +3259,65 @@ object Wave3RoundtableSheetHelper {
                 bottomMargin = (5 * dp).toInt()
             }
         }
+
+    private fun buildR2StanceChipView(
+        ctx: Context,
+        dp: Float,
+        night: Boolean,
+        chip: RoundtableV2Logic.R2StanceChip
+    ): TextView {
+        val (fg, bg) = when (chip.position) {
+            RoundtableV2Logic.R2StancePosition.SUPPORT ->
+                Color.parseColor(if (night) "#6EE7B7" else "#047857") to Color.parseColor(if (night) "#0D2B22" else "#ECFDF5")
+            RoundtableV2Logic.R2StancePosition.OPPOSE ->
+                Color.parseColor(if (night) "#FCA5A5" else "#B91C1C") to Color.parseColor(if (night) "#3B1519" else "#FEF2F2")
+            RoundtableV2Logic.R2StancePosition.RESERVE ->
+                Color.parseColor(if (night) "#FCD34D" else "#92400E") to Color.parseColor(if (night) "#2E2009" else "#FFFBEB")
+        }
+        return TextView(ctx).apply {
+            text = chip.label
+            textSize = 10.5f
+            setTypeface(null, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextColor(fg)
+            background = boxBg(dp, bg, Color.TRANSPARENT, 999f)
+            setPadding((7 * dp).toInt(), (2 * dp).toInt(), (7 * dp).toInt(), (2 * dp).toInt())
+        }
+    }
+
+    private fun buildVoteBadgePillView(
+        ctx: Context,
+        dp: Float,
+        night: Boolean,
+        badge: RoundtableV2Logic.MessageVoteBadge,
+        showTitle: Boolean
+    ): TextView {
+        val (fg, bg) = when (badge.choice) {
+            RoundtableV2Logic.VoteChoice.APPROVE ->
+                Color.parseColor(if (night) "#6EE7B7" else "#047857") to Color.parseColor(if (night) "#0D2B22" else "#ECFDF5")
+            RoundtableV2Logic.VoteChoice.REJECT ->
+                Color.parseColor(if (night) "#FCA5A5" else "#B91C1C") to Color.parseColor(if (night) "#3B1519" else "#FEF2F2")
+            RoundtableV2Logic.VoteChoice.RESERVE ->
+                Color.parseColor(if (night) "#FCD34D" else "#92400E") to Color.parseColor(if (night) "#2E2009" else "#FFFBEB")
+        }
+        val labelText = if (showTitle && badge.title.isNotBlank()) {
+            val shortTitle = if (badge.title.length > 14) badge.title.take(13) + "…" else badge.title
+            "$shortTitle · ${badge.label}"
+        } else {
+            badge.label
+        }
+        return TextView(ctx).apply {
+            text = labelText
+            textSize = 10.5f
+            setTypeface(null, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextColor(fg)
+            background = boxBg(dp, bg, Color.TRANSPARENT, 999f)
+            setPadding((7 * dp).toInt(), (2 * dp).toInt(), (7 * dp).toInt(), (2 * dp).toInt())
+        }
+    }
 
     private fun buildStancePillView(
         ctx: Context,
@@ -2261,13 +3382,54 @@ object Wave3RoundtableSheetHelper {
         }
     }
 
+    private fun seatStageDotColor(stage: RoundtableV2Logic.SeatStage4, night: Boolean): Int = when (stage) {
+        RoundtableV2Logic.SeatStage4.THINKING -> Color.parseColor(if (night) "#60A5FA" else "#2563EB")
+        RoundtableV2Logic.SeatStage4.QUEUED_TO_SPEAK -> Color.parseColor(if (night) "#A5B4FC" else "#4338CA")
+        RoundtableV2Logic.SeatStage4.SPEAKING -> Color.parseColor(if (night) "#34D399" else "#059669")
+        RoundtableV2Logic.SeatStage4.SPOKEN -> Color.parseColor(if (night) "#34D399" else "#047857")
+        RoundtableV2Logic.SeatStage4.ERROR -> Color.parseColor(if (night) "#F87171" else "#DC2626")
+        RoundtableV2Logic.SeatStage4.INACTIVE -> Color.parseColor(if (night) "#64748B" else "#94A3B8")
+    }
+
     private fun seatStatusDotColor(state: String, night: Boolean): Int = when (RoundtableV2Logic.normalizeSeatState(state)) {
         RoundtableV2Logic.SEAT_QUEUED -> Color.parseColor(if (night) "#FBBF24" else "#D97706")
         RoundtableV2Logic.SEAT_THINKING -> Color.parseColor(if (night) "#60A5FA" else "#2563EB")
+        RoundtableV2Logic.SEAT_QUEUED_TO_SPEAK -> Color.parseColor(if (night) "#A5B4FC" else "#4338CA")
+        RoundtableV2Logic.SEAT_SPEAKING -> Color.parseColor(if (night) "#34D399" else "#059669")
         RoundtableV2Logic.SEAT_REPLIED -> Color.parseColor(if (night) "#34D399" else "#047857")
         RoundtableV2Logic.SEAT_FAILED -> Color.parseColor(if (night) "#F87171" else "#DC2626")
         RoundtableV2Logic.SEAT_TIMED_OUT -> Color.parseColor(if (night) "#FBBF24" else "#D97706")
         else -> Color.parseColor(if (night) "#64748B" else "#94A3B8")
+    }
+
+    private fun hubStatusVisual(rt: Wave3AndroidLogic.RoundtableRecord, night: Boolean): Triple<String, Int, Int> {
+        return when (rt.status.trim().uppercase()) {
+            "RUNNING" -> Triple(
+                "进行中 · 第 ${rt.currentRound.coerceAtLeast(1)}/${rt.maxRounds.coerceAtLeast(rt.currentRound).coerceAtLeast(1)} 轮",
+                Color.parseColor(if (night) "#A5B4FC" else "#4338CA"),
+                Color.parseColor(if (night) "#1E1B4B" else "#EEF2FF")
+            )
+            "CONVERGING" -> Triple(
+                "收敛结论中",
+                Color.parseColor(if (night) "#93C5FD" else "#1D4ED8"),
+                Color.parseColor(if (night) "#172554" else "#EFF6FF")
+            )
+            "DONE" -> Triple(
+                "已达成结论",
+                Color.parseColor(if (night) "#6EE7B7" else "#047857"),
+                Color.parseColor(if (night) "#0D2B22" else "#ECFDF5")
+            )
+            "TIMED_OUT" -> Triple(
+                "部分超时",
+                Color.parseColor(if (night) "#FCD34D" else "#92400E"),
+                Color.parseColor(if (night) "#2E2009" else "#FFFBEB")
+            )
+            else -> Triple(
+                "已停止",
+                Color.parseColor(if (night) "#CBD5E1" else "#475569"),
+                Color.parseColor(if (night) "#1E293B" else "#F1F5F9")
+            )
+        }
     }
 
     private fun phaseVisual(rt: Wave3AndroidLogic.RoundtableRecord, night: Boolean): Triple<String, Int, Int> {
@@ -2294,10 +3456,16 @@ object Wave3RoundtableSheetHelper {
                 Color.parseColor(if (night) "#0D2B22" else "#ECFDF5")
             )
             RoundtableV2Logic.PHASE_CROSS_DEBATE,
+            RoundtableV2Logic.PHASE_PREPARING_VOTE,
             RoundtableV2Logic.PHASE_FOLLOWUP -> Triple(
                 label,
                 Color.parseColor(if (night) "#A5B4FC" else "#4338CA"),
                 Color.parseColor(if (night) "#1E1B4B" else "#EEF2FF")
+            )
+            RoundtableV2Logic.PHASE_FORMAL_VOTE -> Triple(
+                label,
+                Color.parseColor(if (night) "#93C5FD" else "#1D4ED8"),
+                Color.parseColor(if (night) "#172554" else "#EFF6FF")
             )
             else -> Triple(
                 label,
