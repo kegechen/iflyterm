@@ -1119,7 +1119,9 @@ data class ChatSnapshot(
     val roundtableRound: Int = 0,
     val roundtableMaxRounds: Int = 0,
     val roundtablePhase: String = "",
-    val roundtableSeatState: String = ""
+    val roundtableSeatState: String = "",
+    val incremental: Boolean = false,
+    val fullResetRequired: Boolean = false
 ) {
     fun effectiveMainRunState(): String = mainRunState.ifBlank { runState.ifBlank { "idle" } }
 
@@ -1969,7 +1971,9 @@ object AgyJsonParser {
             roundtableRound = parsedRtRound,
             roundtableMaxRounds = parsedRtMaxRounds,
             roundtablePhase = parsedRtPhase,
-            roundtableSeatState = parsedRtSeatState
+            roundtableSeatState = parsedRtSeatState,
+            incremental = root.optBoolean("incremental", false),
+            fullResetRequired = root.optBoolean("full_reset_required", false)
         )
     }
 

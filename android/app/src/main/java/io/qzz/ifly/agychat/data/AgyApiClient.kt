@@ -1028,10 +1028,12 @@ class AgyApiClient(
         beforeSeq: Int = 0,
         includeSeq: Int = 0,
         aroundSeq: Int = 0,
-        hostTag: HostTag
+        hostTag: HostTag,
+        afterSeq: Long? = null,
+        afterId: String? = null
     ): ChatSnapshot {
         val base = requireBaseUrl()
-        val qs = buildQuery(conversationId, wtPid, limit, beforeSeq, includeSeq, aroundSeq)
+        val qs = buildQuery(conversationId, wtPid, limit, beforeSeq, includeSeq, aroundSeq, afterSeq, afterId)
         val req = newReq("$base/api/agy/chat?$qs", hostTag).get().build()
         client.newCall(req).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
@@ -1041,7 +1043,7 @@ class AgyApiClient(
             val snap = AgyJsonParser.parseChatSnapshot(body)
             val resolvedCid = snap.conversationId.ifBlank { conversationId }.trim()
             if (resolvedCid.isNotEmpty() && isHostTagCurrent(hostTag)) {
-                if (snap.hasResumeMetaFields || (beforeSeq == 0 && aroundSeq == 0 && snap.type == "snapshot")) {
+                if (snap.hasResumeMetaFields || (beforeSeq == 0 && aroundSeq == 0 && !snap.incremental && snap.type == "snapshot")) {
                     putCachedResumeMeta(hostTag.hostId, resolvedCid, snap.resumeMeta())
                 }
             }
@@ -2799,7 +2801,9 @@ class AgyApiClient(
         limit: Int = 0,
         beforeSeq: Int = 0,
         includeSeq: Int = 0,
-        aroundSeq: Int = 0
+        aroundSeq: Int = 0,
+        afterSeq: Long? = null,
+        afterId: String? = null
     ): String {
         val parts = mutableListOf<String>()
         if (conversationId.isNotBlank()) {
@@ -2817,6 +2821,12 @@ class AgyApiClient(
             parts.add("around_seq=$aroundSeq")
         } else if (includeSeq > 0) {
             parts.add("include_seq=$includeSeq")
+        } else if (afterSeq != null && afterSeq >= 0L) {
+            parts.add("after_seq=$afterSeq")
+            val cleanAfterId = afterId?.trim().orEmpty()
+            if (cleanAfterId.isNotEmpty()) {
+                parts.add("after_id=${URLEncoder.encode(cleanAfterId, "UTF-8")}")
+            }
         }
         return parts.joinToString("&")
     }

@@ -13,6 +13,7 @@ import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.content.ContextCompat
+import io.qzz.ifly.agychat.cache.HostMetadataRamCache
 import io.qzz.ifly.agychat.data.FsCompleteEntry
 import io.qzz.ifly.agychat.data.FsCompletePayload
 import kotlinx.coroutines.CancellationException
@@ -23,6 +24,52 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
+
+/**
+ * Pure-JVM RAM cache helper for `/api/fs/complete` (30s TTL, 64-directory LRU cap in
+ * [HostMetadataRamCache.NS_FS_COMPLETE], zero disk writes, cleared automatically on host switch).
+ */
+internal object PathCompletionCacheLogic {
+    fun buildCacheKey(mode: String, query: String): String {
+        val cleanMode = mode.trim().lowercase(Locale.ROOT).ifEmpty { "dir" }
+        return "fs_complete|$cleanMode|${query.trim().take(1024)}"
+    }
+
+    fun lookupFresh(
+        ramCache: HostMetadataRamCache,
+        hostTag: HostTag,
+        mode: String,
+        query: String
+    ): FsCompletePayload? {
+        return ramCache.getFreshOrNull(
+            hostTag = hostTag,
+            key = buildCacheKey(mode, query),
+            namespace = HostMetadataRamCache.NS_FS_COMPLETE
+        )
+    }
+
+    fun store(
+        ramCache: HostMetadataRamCache,
+        hostTag: HostTag,
+        mode: String,
+        query: String,
+        payload: FsCompletePayload
+    ): Boolean {
+        val estBytes = (512L + payload.entries.size * 192L).coerceAtLeast(512L)
+        return ramCache.put(
+            hostTag = hostTag,
+            key = buildCacheKey(mode, query),
+            value = payload,
+            ttlMs = HostMetadataRamCache.TTL_FS_COMPLETE_MS,
+            namespace = HostMetadataRamCache.NS_FS_COMPLETE,
+            estimatedBytes = estBytes
+        )
+    }
+
+    fun invalidateHost(ramCache: HostMetadataRamCache, hostId: String): Int {
+        return ramCache.invalidateNamespace(hostId, HostMetadataRamCache.NS_FS_COMPLETE)
+    }
+}
 
 /**
  * Reusable BottomSheet-embedded host path completion & browsing panel.
@@ -176,7 +223,16 @@ class PathCompletionHelper(
         }
     }
 
-    private fun scheduleFetch(query: String, debounceMs: Long = 180L, fetchImmediatelyMs: Long? = null) {
+    fun refreshCurrent() {
+        scheduleFetch(editText.text?.toString().orEmpty(), fetchImmediatelyMs = 0L, forceRefresh = true)
+    }
+
+    private fun scheduleFetch(
+        query: String,
+        debounceMs: Long = 180L,
+        fetchImmediatelyMs: Long? = null,
+        forceRefresh: Boolean = false
+    ) {
         val waitMs = fetchImmediatelyMs ?: debounceMs
         if (disposed) return
         fetchJob?.cancel()
@@ -186,6 +242,21 @@ class PathCompletionHelper(
             if (disposed) return@launch
             val app = AgyChatApp.instance
             if (app.currentHostEpoch() != hostTag.epoch || app.getActiveHostId() != hostTag.hostId) return@launch
+            if (!forceRefresh) {
+                val cached = PathCompletionCacheLogic.lookupFresh(
+                    ramCache = app.hostMetadataRamCache,
+                    hostTag = hostTag,
+                    mode = mode,
+                    query = safeQuery
+                )
+                if (cached != null) {
+                    lastPayload = cached
+                    initialFetchFailed = false
+                    renderPayload(cached)
+                    onPayloadLoaded?.invoke(cached)
+                    return@launch
+                }
+            }
             tvStatus.text = "检索电脑路径中..."
             try {
                 val payload = withContext(Dispatchers.IO) {
@@ -194,6 +265,13 @@ class PathCompletionHelper(
                 if (disposed || app.currentHostEpoch() != hostTag.epoch || app.getActiveHostId() != hostTag.hostId) {
                     return@launch
                 }
+                PathCompletionCacheLogic.store(
+                    ramCache = app.hostMetadataRamCache,
+                    hostTag = hostTag,
+                    mode = mode,
+                    query = safeQuery,
+                    payload = payload
+                )
                 lastPayload = payload
                 initialFetchFailed = false
                 renderPayload(payload)

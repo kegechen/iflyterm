@@ -6633,7 +6633,23 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = (56 * dp).toInt()
-            setBackgroundResource(R.drawable.bg_settings_group)
+            val rippleTv = android.util.TypedValue()
+            val rippleColor = if (theme.resolveAttribute(android.R.attr.colorControlHighlight, rippleTv, true)) {
+                if (rippleTv.resourceId != 0) ContextCompat.getColor(this@MainActivity, rippleTv.resourceId) else rippleTv.data
+            } else {
+                ContextCompat.getColor(this@MainActivity, R.color.fed_ripple_blue)
+            }
+            val cardContent = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_settings_group)
+            val rippleMask = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadius = 12f * dp
+                setColor(android.graphics.Color.WHITE)
+            }
+            background = android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(rippleColor),
+                cardContent,
+                rippleMask
+            )
             setPadding((12 * dp).toInt(), (10 * dp).toInt(), (10 * dp).toInt(), (10 * dp).toInt())
             isClickable = true
             isFocusable = true

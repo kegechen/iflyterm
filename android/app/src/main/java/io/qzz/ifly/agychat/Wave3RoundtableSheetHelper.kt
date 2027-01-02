@@ -26,6 +26,9 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
+import io.qzz.ifly.agychat.cache.EncryptedSnapshotCache
+import io.qzz.ifly.agychat.cache.SnapshotNamespace
+import io.qzz.ifly.agychat.cache.SnapshotWriteGuard
 import io.qzz.ifly.agychat.data.AgyTabSummary
 import io.qzz.ifly.agychat.data.ChatSessionStore
 import kotlinx.coroutines.CancellationException
@@ -36,6 +39,615 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.IOException
+
+/**
+ * Pure-JVM encrypted snapshot cache binary codec & lifecycle helper for finished roundtables
+ * ([SnapshotNamespace.ROUNDTABLE_FINISHED]).
+ *
+ * HARD RED-LINES:
+ * - ONLY terminal states (`DONE` / `STOPPED`, verified via [EncryptedSnapshotCache.isRoundtableFinishedState])
+ *   may be written to disk; `RUNNING` / `CONVERGING` / `TIMED_OUT` are strictly rejected.
+ * - Zero `org.json.*`, `AgyJsonParser`, or Android runtime dependencies: encodes/decodes via
+ *   pure-JVM length-prefixed UTF-8 `DataOutputStream` / `DataInputStream` (no `writeUTF` 64KB cap).
+ * - Every mutation (`/interject`, `/retry`, `/next`, `/converge`, `/stop`, delete) MUST call [invalidate].
+ */
+internal object RoundtableSnapshotCacheLogic {
+    const val SNAPSHOT_SCHEMA_VERSION: Int = 1
+
+    private const val CODEC_MAGIC = 0x49465254 // "IFRT"
+    private const val CODEC_VERSION = 1
+    private const val MAX_DECODE_LIST = 2048
+    private const val MAX_DECODE_STRING_BYTES = 2 * 1024 * 1024
+
+    fun buildSnapshotKey(roundtableId: String): String = roundtableId.trim()
+
+    fun tryReadFinishedSnapshot(
+        snapshotCache: EncryptedSnapshotCache,
+        hostTag: HostTag,
+        roundtableId: String
+    ): Wave3AndroidLogic.RoundtableRecord? {
+        val key = buildSnapshotKey(roundtableId)
+        if (key.isEmpty()) return null
+        val snap = snapshotCache.get(
+            hostTag = hostTag,
+            namespace = SnapshotNamespace.ROUNDTABLE_FINISHED,
+            key = key,
+            expectedSchemaVersion = SNAPSHOT_SCHEMA_VERSION
+        ) ?: return null
+        val record = decodeRecordBytes(snap.payloadBytes)
+        if (record == null || !EncryptedSnapshotCache.isRoundtableFinishedState(record.status)) {
+            snapshotCache.remove(hostTag, SnapshotNamespace.ROUNDTABLE_FINISHED, key)
+            return null
+        }
+        return record
+    }
+
+    fun saveIfFinished(
+        snapshotCache: EncryptedSnapshotCache,
+        hostTag: HostTag,
+        rt: Wave3AndroidLogic.RoundtableRecord,
+        writeGuard: SnapshotWriteGuard? = null
+    ): Boolean {
+        val key = buildSnapshotKey(rt.roundtableId)
+        if (key.isEmpty()) return false
+        if (!EncryptedSnapshotCache.isRoundtableFinishedState(rt.status)) {
+            return false
+        }
+        if (rt.messages.isEmpty() && rt.summaryCard == null && rt.seats.isEmpty()) {
+            return false
+        }
+        val payloadBytes = encodeRecordBytes(rt)
+        return snapshotCache.putBytes(
+            hostTag = hostTag,
+            namespace = SnapshotNamespace.ROUNDTABLE_FINISHED,
+            key = key,
+            payloadBytes = payloadBytes,
+            schemaVersion = SNAPSHOT_SCHEMA_VERSION,
+            writeGuard = writeGuard
+        )
+    }
+
+    /**
+     * Synchronizes disk snapshot after receiving an authoritative server [RoundtableRecord]:
+     * - Persists when terminal (`DONE`/`STOPPED`);
+     * - Actively invalidates any previous snapshot if the server record is non-terminal.
+     */
+    fun syncAfterServerFetch(
+        snapshotCache: EncryptedSnapshotCache,
+        hostTag: HostTag,
+        rt: Wave3AndroidLogic.RoundtableRecord,
+        writeGuard: SnapshotWriteGuard? = null
+    ): Boolean {
+        val key = buildSnapshotKey(rt.roundtableId)
+        if (key.isEmpty()) return false
+        return if (EncryptedSnapshotCache.isRoundtableFinishedState(rt.status)) {
+            saveIfFinished(snapshotCache, hostTag, rt, writeGuard)
+        } else {
+            invalidate(snapshotCache, hostTag, key)
+            false
+        }
+    }
+
+    fun invalidate(
+        snapshotCache: EncryptedSnapshotCache,
+        hostTag: HostTag,
+        roundtableId: String
+    ): Boolean {
+        val key = buildSnapshotKey(roundtableId)
+        if (key.isEmpty()) return false
+        return snapshotCache.remove(hostTag, SnapshotNamespace.ROUNDTABLE_FINISHED, key)
+    }
+
+    fun encodeRecordBytes(rt: Wave3AndroidLogic.RoundtableRecord): ByteArray {
+        val baos = ByteArrayOutputStream(2048)
+        val dos = DataOutputStream(baos)
+        dos.writeInt(CODEC_MAGIC)
+        dos.writeInt(CODEC_VERSION)
+        writeStr(dos, rt.roundtableId)
+        writeStr(dos, rt.topic)
+        writeStr(dos, rt.mode)
+        writeStr(dos, rt.status)
+        writeStr(dos, rt.roundPhase)
+        dos.writeInt(rt.currentRound)
+        dos.writeInt(rt.maxRounds)
+        dos.writeBoolean(rt.autoAdvance)
+        dos.writeBoolean(rt.autoConverge)
+        dos.writeInt(rt.interjectCount)
+        dos.writeLong(rt.eventSeq)
+        dos.writeInt(rt.roundTimeoutSec)
+        dos.writeLong(rt.roundDeadlineMs)
+        dos.writeLong(rt.createdAtMs)
+        dos.writeLong(rt.updatedAtMs)
+        dos.writeInt(rt.schemaVersion)
+        writeStrList(dos, rt.speakQueue)
+        writeStr(dos, rt.activeSpeakerSeatId)
+        dos.writeLong(rt.speakPacingMs)
+        dos.writeInt(rt.voteProposals.size)
+        for (p in rt.voteProposals) {
+            writeStr(dos, p.proposalId)
+            writeStr(dos, p.title)
+            writeStr(dos, p.summary)
+        }
+        dos.writeInt(rt.messageCount)
+        writeStr(dos, rt.latestMessagePreview)
+        dos.writeInt(rt.noteInterjectCount)
+        dos.writeInt(rt.seats.size)
+        for (s in rt.seats) {
+            writeSeat(dos, s)
+        }
+        dos.writeInt(rt.messages.size)
+        for (m in rt.messages) {
+            writeMessage(dos, m)
+        }
+        val sc = rt.summaryCard
+        if (sc != null) {
+            dos.writeBoolean(true)
+            writeSummaryCard(dos, sc)
+        } else {
+            dos.writeBoolean(false)
+        }
+        dos.flush()
+        return baos.toByteArray()
+    }
+
+    fun decodeRecordBytes(bytes: ByteArray): Wave3AndroidLogic.RoundtableRecord? {
+        if (bytes.size < 8) return null
+        return try {
+            val dis = DataInputStream(ByteArrayInputStream(bytes))
+            if (dis.readInt() != CODEC_MAGIC) return null
+            if (dis.readInt() != CODEC_VERSION) return null
+            val roundtableId = readStr(dis)
+            if (roundtableId.isBlank()) return null
+            val topic = readStr(dis)
+            val mode = readStr(dis)
+            val status = readStr(dis)
+            val roundPhase = readStr(dis)
+            val currentRound = dis.readInt()
+            val maxRounds = dis.readInt()
+            val autoAdvance = dis.readBoolean()
+            val autoConverge = dis.readBoolean()
+            val interjectCount = dis.readInt()
+            val eventSeq = dis.readLong()
+            val roundTimeoutSec = dis.readInt()
+            val roundDeadlineMs = dis.readLong()
+            val createdAtMs = dis.readLong()
+            val updatedAtMs = dis.readLong()
+            val schemaVersion = dis.readInt()
+            val speakQueue = readStrList(dis)
+            val activeSpeakerSeatId = readStr(dis)
+            val speakPacingMs = dis.readLong()
+            val proposalCount = readListLen(dis)
+            val voteProposals = ArrayList<Wave3AndroidLogic.RoundtableVoteProposal>(proposalCount)
+            repeat(proposalCount) {
+                voteProposals.add(
+                    Wave3AndroidLogic.RoundtableVoteProposal(
+                        proposalId = readStr(dis),
+                        title = readStr(dis),
+                        summary = readStr(dis)
+                    )
+                )
+            }
+            val messageCount = dis.readInt()
+            val latestMessagePreview = readStr(dis)
+            val noteInterjectCount = dis.readInt()
+            val seatCount = readListLen(dis)
+            val seats = ArrayList<Wave3AndroidLogic.RoundtableSeat>(seatCount)
+            repeat(seatCount) {
+                seats.add(readSeat(dis))
+            }
+            val msgCount = readListLen(dis)
+            val messages = ArrayList<Wave3AndroidLogic.RoundtableMessage>(msgCount)
+            repeat(msgCount) {
+                messages.add(readMessage(dis))
+            }
+            val summaryCard = if (dis.readBoolean()) readSummaryCard(dis) else null
+            Wave3AndroidLogic.RoundtableRecord(
+                roundtableId = roundtableId,
+                topic = topic,
+                mode = mode,
+                status = status,
+                roundPhase = roundPhase,
+                currentRound = currentRound,
+                maxRounds = maxRounds,
+                autoAdvance = autoAdvance,
+                autoConverge = autoConverge,
+                interjectCount = interjectCount,
+                eventSeq = eventSeq,
+                roundTimeoutSec = roundTimeoutSec,
+                roundDeadlineMs = roundDeadlineMs,
+                createdAtMs = createdAtMs,
+                updatedAtMs = updatedAtMs,
+                seats = seats,
+                messages = messages,
+                summaryCard = summaryCard,
+                schemaVersion = schemaVersion,
+                speakQueue = speakQueue,
+                activeSpeakerSeatId = activeSpeakerSeatId,
+                speakPacingMs = speakPacingMs,
+                voteProposals = voteProposals,
+                messageCount = messageCount,
+                latestMessagePreview = latestMessagePreview,
+                noteInterjectCount = noteInterjectCount
+            )
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun writeSeat(dos: DataOutputStream, s: Wave3AndroidLogic.RoundtableSeat) {
+        writeStr(dos, s.seatId)
+        dos.writeLong(s.wtPid)
+        writeStr(dos, s.conversationId)
+        writeStr(dos, s.shortCode)
+        writeStr(dos, s.alias)
+        writeStr(dos, s.roleBadge)
+        writeStr(dos, s.colorSlot)
+        writeStr(dos, s.provider)
+        writeStr(dos, s.hostHandle)
+        writeStr(dos, s.state)
+        writeStr(dos, s.errorReason)
+        writeStr(dos, s.lastReqId)
+        dos.writeInt(s.replyCount)
+        dos.writeInt(s.retryCount)
+        dos.writeInt(s.queuePosition)
+        dos.writeLong(s.thinkingStartedAtMs)
+        dos.writeLong(s.thoughtCompletedAtMs)
+        dos.writeLong(s.spokenAtMs)
+        dos.writeLong(s.thinkingDurationMs)
+        dos.writeInt(s.speakOrder)
+    }
+
+    private fun readSeat(dis: DataInputStream): Wave3AndroidLogic.RoundtableSeat {
+        return Wave3AndroidLogic.RoundtableSeat(
+            seatId = readStr(dis),
+            wtPid = dis.readLong(),
+            conversationId = readStr(dis),
+            shortCode = readStr(dis),
+            alias = readStr(dis),
+            roleBadge = readStr(dis),
+            colorSlot = readStr(dis),
+            provider = readStr(dis),
+            hostHandle = readStr(dis),
+            state = readStr(dis),
+            errorReason = readStr(dis),
+            lastReqId = readStr(dis),
+            replyCount = dis.readInt(),
+            retryCount = dis.readInt(),
+            queuePosition = dis.readInt(),
+            thinkingStartedAtMs = dis.readLong(),
+            thoughtCompletedAtMs = dis.readLong(),
+            spokenAtMs = dis.readLong(),
+            thinkingDurationMs = dis.readLong(),
+            speakOrder = dis.readInt()
+        )
+    }
+
+    private fun writeMessage(dos: DataOutputStream, m: Wave3AndroidLogic.RoundtableMessage) {
+        writeStr(dos, m.msgId)
+        dos.writeInt(m.round)
+        writeStr(dos, m.seatId)
+        writeStr(dos, m.alias)
+        writeStr(dos, m.roleBadge)
+        writeStr(dos, m.colorSlot)
+        writeStr(dos, m.kind)
+        writeStr(dos, m.content)
+        writeStr(dos, m.reqId)
+        dos.writeLong(m.createdAtMs)
+        writeStr(dos, m.stance)
+        dos.writeInt(m.speakOrder)
+        dos.writeLong(m.thoughtCompletedAtMs)
+        dos.writeLong(m.spokenAtMs)
+        dos.writeLong(m.thinkingDurationMs)
+        writeStr(dos, m.finalThought)
+        val sec = m.structuredSections
+        if (sec != null) {
+            dos.writeBoolean(true)
+            writeStrList(dos, sec.agrees)
+            writeStrList(dos, sec.disagrees)
+            writeStrList(dos, sec.additions)
+        } else {
+            dos.writeBoolean(false)
+        }
+        dos.writeInt(m.stances.size)
+        for (st in m.stances) {
+            writeStr(dos, st.targetSeat)
+            writeStr(dos, st.position)
+            writeStr(dos, st.reason)
+        }
+        dos.writeInt(m.votes.size)
+        for (v in m.votes) {
+            writeStr(dos, v.proposalId)
+            writeStr(dos, v.title)
+            writeStr(dos, v.choice)
+            writeStr(dos, v.rawStance)
+            writeStr(dos, v.reason)
+        }
+    }
+
+    private fun readMessage(dis: DataInputStream): Wave3AndroidLogic.RoundtableMessage {
+        val msgId = readStr(dis)
+        val round = dis.readInt()
+        val seatId = readStr(dis)
+        val alias = readStr(dis)
+        val roleBadge = readStr(dis)
+        val colorSlot = readStr(dis)
+        val kind = readStr(dis)
+        val content = readStr(dis)
+        val reqId = readStr(dis)
+        val createdAtMs = dis.readLong()
+        val stance = readStr(dis)
+        val speakOrder = dis.readInt()
+        val thoughtCompletedAtMs = dis.readLong()
+        val spokenAtMs = dis.readLong()
+        val thinkingDurationMs = dis.readLong()
+        val finalThought = readStr(dis)
+        val structuredSections = if (dis.readBoolean()) {
+            Wave3AndroidLogic.RoundtableDebateSections(
+                agrees = readStrList(dis),
+                disagrees = readStrList(dis),
+                additions = readStrList(dis)
+            )
+        } else {
+            null
+        }
+        val stanceCount = readListLen(dis)
+        val stances = ArrayList<Wave3AndroidLogic.RoundtableStance>(stanceCount)
+        repeat(stanceCount) {
+            stances.add(
+                Wave3AndroidLogic.RoundtableStance(
+                    targetSeat = readStr(dis),
+                    position = readStr(dis),
+                    reason = readStr(dis)
+                )
+            )
+        }
+        val voteCount = readListLen(dis)
+        val votes = ArrayList<Wave3AndroidLogic.RoundtableVote>(voteCount)
+        repeat(voteCount) {
+            votes.add(
+                Wave3AndroidLogic.RoundtableVote(
+                    proposalId = readStr(dis),
+                    title = readStr(dis),
+                    choice = readStr(dis),
+                    rawStance = readStr(dis),
+                    reason = readStr(dis)
+                )
+            )
+        }
+        return Wave3AndroidLogic.RoundtableMessage(
+            msgId = msgId,
+            round = round,
+            seatId = seatId,
+            alias = alias,
+            roleBadge = roleBadge,
+            colorSlot = colorSlot,
+            kind = kind,
+            content = content,
+            reqId = reqId,
+            createdAtMs = createdAtMs,
+            structuredSections = structuredSections,
+            stance = stance,
+            speakOrder = speakOrder,
+            thoughtCompletedAtMs = thoughtCompletedAtMs,
+            spokenAtMs = spokenAtMs,
+            thinkingDurationMs = thinkingDurationMs,
+            stances = stances,
+            finalThought = finalThought,
+            votes = votes
+        )
+    }
+
+    private fun writeSummaryCard(dos: DataOutputStream, sc: Wave3AndroidLogic.RoundtableSummaryCard) {
+        writeStrList(dos, sc.consensus)
+        dos.writeInt(sc.divergences.size)
+        for (d in sc.divergences) {
+            writeStr(dos, d.point)
+            writePositions(dos, d.positions)
+        }
+        dos.writeInt(sc.dissents.size)
+        for (ds in sc.dissents) {
+            writeStr(dos, ds.seat)
+            writeStr(dos, ds.colorSlot)
+            writeStr(dos, ds.point)
+            writeStr(dos, ds.reason)
+        }
+        writeStrList(dos, sc.decisionsNeeded)
+        writeStr(dos, sc.recommendedNextAction)
+        writeStr(dos, sc.generatedBy)
+        writeVoteTallies(dos, sc.voteTally)
+        writeVoteTallies(dos, sc.agreedItems)
+        writeVoteTallies(dos, sc.disputedItems)
+        writeVoteTallies(dos, sc.rejectedItems)
+    }
+
+    private fun readSummaryCard(dis: DataInputStream): Wave3AndroidLogic.RoundtableSummaryCard {
+        val consensus = readStrList(dis)
+        val divCount = readListLen(dis)
+        val divergences = ArrayList<Wave3AndroidLogic.RoundtableDivergence>(divCount)
+        repeat(divCount) {
+            divergences.add(
+                Wave3AndroidLogic.RoundtableDivergence(
+                    point = readStr(dis),
+                    positions = readPositions(dis)
+                )
+            )
+        }
+        val disCount = readListLen(dis)
+        val dissents = ArrayList<Wave3AndroidLogic.RoundtableDissent>(disCount)
+        repeat(disCount) {
+            dissents.add(
+                Wave3AndroidLogic.RoundtableDissent(
+                    seat = readStr(dis),
+                    colorSlot = readStr(dis),
+                    point = readStr(dis),
+                    reason = readStr(dis)
+                )
+            )
+        }
+        val decisionsNeeded = readStrList(dis)
+        val recommendedNextAction = readStr(dis)
+        val generatedBy = readStr(dis)
+        val voteTally = readVoteTallies(dis)
+        val agreedItems = readVoteTallies(dis)
+        val disputedItems = readVoteTallies(dis)
+        val rejectedItems = readVoteTallies(dis)
+        return Wave3AndroidLogic.RoundtableSummaryCard(
+            consensus = consensus,
+            divergences = divergences,
+            dissents = dissents,
+            decisionsNeeded = decisionsNeeded,
+            recommendedNextAction = recommendedNextAction,
+            generatedBy = generatedBy,
+            voteTally = voteTally,
+            agreedItems = agreedItems,
+            disputedItems = disputedItems,
+            rejectedItems = rejectedItems
+        )
+    }
+
+    private fun writeVoteTallies(dos: DataOutputStream, list: List<Wave3AndroidLogic.RoundtableVoteTally>) {
+        dos.writeInt(list.size)
+        for (t in list) {
+            writeStr(dos, t.proposalId)
+            writeStr(dos, t.topic)
+            dos.writeInt(t.approveCount)
+            dos.writeInt(t.rejectCount)
+            dos.writeInt(t.reserveCount)
+            dos.writeInt(t.totalVoters)
+            writeStrList(dos, t.unvotedSeats)
+            writeStr(dos, t.outcome)
+            writeStr(dos, t.outcomeReason)
+            writeStr(dos, t.decisionPrompt)
+            dos.writeInt(t.voters.size)
+            for (v in t.voters) {
+                writeStr(dos, v.seatId)
+                writeStr(dos, v.alias)
+                writeStr(dos, v.colorSlot)
+                writeStr(dos, v.choice)
+                writeStr(dos, v.reason)
+            }
+            writePositions(dos, t.positions)
+        }
+    }
+
+    private fun readVoteTallies(dis: DataInputStream): List<Wave3AndroidLogic.RoundtableVoteTally> {
+        val count = readListLen(dis)
+        val out = ArrayList<Wave3AndroidLogic.RoundtableVoteTally>(count)
+        repeat(count) {
+            val proposalId = readStr(dis)
+            val topic = readStr(dis)
+            val approveCount = dis.readInt()
+            val rejectCount = dis.readInt()
+            val reserveCount = dis.readInt()
+            val totalVoters = dis.readInt()
+            val unvotedSeats = readStrList(dis)
+            val outcome = readStr(dis)
+            val outcomeReason = readStr(dis)
+            val decisionPrompt = readStr(dis)
+            val voterCount = readListLen(dis)
+            val voters = ArrayList<Wave3AndroidLogic.RoundtableVoterBallot>(voterCount)
+            repeat(voterCount) {
+                voters.add(
+                    Wave3AndroidLogic.RoundtableVoterBallot(
+                        seatId = readStr(dis),
+                        alias = readStr(dis),
+                        colorSlot = readStr(dis),
+                        choice = readStr(dis),
+                        reason = readStr(dis)
+                    )
+                )
+            }
+            val positions = readPositions(dis)
+            out.add(
+                Wave3AndroidLogic.RoundtableVoteTally(
+                    proposalId = proposalId,
+                    topic = topic,
+                    approveCount = approveCount,
+                    rejectCount = rejectCount,
+                    reserveCount = reserveCount,
+                    totalVoters = totalVoters,
+                    unvotedSeats = unvotedSeats,
+                    outcome = outcome,
+                    outcomeReason = outcomeReason,
+                    decisionPrompt = decisionPrompt,
+                    voters = voters,
+                    positions = positions
+                )
+            )
+        }
+        return out
+    }
+
+    private fun writePositions(dos: DataOutputStream, list: List<Wave3AndroidLogic.RoundtablePosition>) {
+        dos.writeInt(list.size)
+        for (p in list) {
+            writeStr(dos, p.seat)
+            writeStr(dos, p.colorSlot)
+            writeStr(dos, p.stance)
+        }
+    }
+
+    private fun readPositions(dis: DataInputStream): List<Wave3AndroidLogic.RoundtablePosition> {
+        val count = readListLen(dis)
+        val out = ArrayList<Wave3AndroidLogic.RoundtablePosition>(count)
+        repeat(count) {
+            out.add(
+                Wave3AndroidLogic.RoundtablePosition(
+                    seat = readStr(dis),
+                    colorSlot = readStr(dis),
+                    stance = readStr(dis)
+                )
+            )
+        }
+        return out
+    }
+
+    private fun writeStrList(dos: DataOutputStream, list: List<String>) {
+        dos.writeInt(list.size)
+        for (s in list) {
+            writeStr(dos, s)
+        }
+    }
+
+    private fun readStrList(dis: DataInputStream): List<String> {
+        val count = readListLen(dis)
+        val out = ArrayList<String>(count)
+        repeat(count) {
+            out.add(readStr(dis))
+        }
+        return out
+    }
+
+    private fun readListLen(dis: DataInputStream): Int {
+        val len = dis.readInt()
+        if (len < 0 || len > MAX_DECODE_LIST) {
+            throw IOException("Invalid list length: $len")
+        }
+        return len
+    }
+
+    private fun writeStr(dos: DataOutputStream, s: String) {
+        val bytes = s.toByteArray(Charsets.UTF_8)
+        dos.writeInt(bytes.size)
+        if (bytes.isNotEmpty()) dos.write(bytes)
+    }
+
+    private fun readStr(dis: DataInputStream): String {
+        val len = dis.readInt()
+        if (len < 0 || len > MAX_DECODE_STRING_BYTES) {
+            throw IOException("Invalid string length: $len")
+        }
+        if (len == 0) return ""
+        val buf = ByteArray(len)
+        dis.readFully(buf)
+        return String(buf, Charsets.UTF_8)
+    }
+}
 
 /**
  * Roundtable 3.0 (Background Ordered Multi-Model Meeting Room) Android UI.
@@ -881,6 +1493,8 @@ object Wave3RoundtableSheetHelper {
         var tickerJob: Job? = null
         var actionJob: Job? = null
         var refreshJob: Job? = null
+        var snapshotHydrateJob: Job? = null
+        var snapshotWriteJob: Job? = null
         val gapBackfill = RoundtableV2Logic.GapBackfillController()
         var roomActionInFlight = false
         var roomRenderSeq = 0L
@@ -1313,12 +1927,20 @@ object Wave3RoundtableSheetHelper {
             actionJob?.cancel()
             roomActionInFlight = true
             setControlsEnabled(false)
+            val actionRtId = currentRt.roundtableId
             if (toastLabel.isNotBlank()) {
                 Toast.makeText(activity, toastLabel, Toast.LENGTH_SHORT).show()
             }
             actionJob = scope.launch {
                 try {
-                    val updated = withContext(Dispatchers.IO) { block() }
+                    val updated = withContext(Dispatchers.IO) {
+                        // Immediately invalidate finished roundtable snapshot on any mutation
+                        // (/interject, /retry, /next, /converge, /stop, delete).
+                        RoundtableSnapshotCacheLogic.invalidate(app.encryptedSnapshotCache, reqTag, actionRtId)
+                        val res = block()
+                        RoundtableSnapshotCacheLogic.invalidate(app.encryptedSnapshotCache, reqTag, actionRtId)
+                        res
+                    }
                     if (!isAlive()) return@launch
                     val (selected, shouldRender) = RoundtableV2Logic.selectMonotonicRoundtable(currentRt, updated)
                     roomRenderSeq++
@@ -3115,8 +3737,18 @@ object Wave3RoundtableSheetHelper {
 
         fun launchBackfillFetch() {
             refreshJob = scope.launch {
+                val writeGuard = app.encryptedSnapshotCache.captureWriteGuard(reqTag)
                 val fresh = try {
-                    withContext(Dispatchers.IO) { app.api.getRoundtable(currentRt.roundtableId, reqTag) }
+                    withContext(Dispatchers.IO) {
+                        val rec = app.api.getRoundtable(currentRt.roundtableId, reqTag)
+                        RoundtableSnapshotCacheLogic.syncAfterServerFetch(
+                            snapshotCache = app.encryptedSnapshotCache,
+                            hostTag = reqTag,
+                            rt = rec,
+                            writeGuard = writeGuard
+                        )
+                        rec
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Throwable) {
@@ -3159,6 +3791,21 @@ object Wave3RoundtableSheetHelper {
                 roomRenderSeq++
                 renderRoom(merged.roundtable, false)
                 ensurePollingActive()
+                if (EncryptedSnapshotCache.isRoundtableFinishedState(merged.roundtable.status) &&
+                    (merged.roundtable.messages.isNotEmpty() || merged.roundtable.summaryCard != null)
+                ) {
+                    val finishedSnap = merged.roundtable
+                    val wsGuard = app.encryptedSnapshotCache.captureWriteGuard(reqTag)
+                    snapshotWriteJob?.cancel()
+                    snapshotWriteJob = scope.launch(Dispatchers.IO) {
+                        RoundtableSnapshotCacheLogic.saveIfFinished(
+                            snapshotCache = app.encryptedSnapshotCache,
+                            hostTag = reqTag,
+                            rt = finishedSnap,
+                            writeGuard = wsGuard
+                        )
+                    }
+                }
             }
             if (merged.needsFullRefresh) {
                 scheduleGapBackfill()
@@ -3175,8 +3822,18 @@ object Wave3RoundtableSheetHelper {
                         if (!isAlive()) break
                         if (!roomActionInFlight && actionJob?.isActive != true && !gapBackfill.inFlight) {
                             val seqBefore = roomRenderSeq
+                            val pollGuard = app.encryptedSnapshotCache.captureWriteGuard(reqTag)
                             runCatching {
-                                val fresh = withContext(Dispatchers.IO) { app.api.getRoundtable(currentRt.roundtableId, reqTag) }
+                                val fresh = withContext(Dispatchers.IO) {
+                                    val rec = app.api.getRoundtable(currentRt.roundtableId, reqTag)
+                                    RoundtableSnapshotCacheLogic.syncAfterServerFetch(
+                                        snapshotCache = app.encryptedSnapshotCache,
+                                        hostTag = reqTag,
+                                        rt = rec,
+                                        writeGuard = pollGuard
+                                    )
+                                    rec
+                                }
                                 if (isAlive() && !roomActionInFlight && !gapBackfill.inFlight &&
                                     ((fresh.eventSeq > 0L && fresh.eventSeq >= currentRt.eventSeq) ||
                                         (fresh.eventSeq == 0L && roomRenderSeq == seqBefore))
@@ -3204,6 +3861,8 @@ object Wave3RoundtableSheetHelper {
             tickerJob?.cancel()
             actionJob?.cancel()
             refreshJob?.cancel()
+            snapshotHydrateJob?.cancel()
+            snapshotWriteJob?.cancel()
         }
 
         renderRoom(currentRt, true)
@@ -3216,6 +3875,28 @@ object Wave3RoundtableSheetHelper {
             )
         ) {
             return null
+        }
+
+        // Instant replay hydration from EncryptedSnapshotCache for finished roundtables (DONE/STOPPED),
+        // followed immediately by authoritative server sync via scheduleGapBackfill().
+        if (currentRt.messages.isEmpty()) {
+            val targetId = currentRt.roundtableId
+            snapshotHydrateJob = scope.launch {
+                val cached = withContext(Dispatchers.IO) {
+                    RoundtableSnapshotCacheLogic.tryReadFinishedSnapshot(
+                        snapshotCache = app.encryptedSnapshotCache,
+                        hostTag = reqTag,
+                        roundtableId = targetId
+                    )
+                }
+                if (cached != null && isAlive() && !roomActionInFlight && currentRt.messages.isEmpty()) {
+                    val (selected, shouldRender) = RoundtableV2Logic.selectMonotonicRoundtable(currentRt, cached)
+                    if (shouldRender && (selected.messages.isNotEmpty() || selected.summaryCard != null)) {
+                        roomRenderSeq++
+                        renderRoom(selected, true)
+                    }
+                }
+            }
         }
 
         RoundtableV2Logic.registerEventListener(wsListener)

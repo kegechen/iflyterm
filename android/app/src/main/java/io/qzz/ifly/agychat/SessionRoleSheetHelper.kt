@@ -36,7 +36,9 @@ import androidx.lifecycle.LifecycleOwner
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.materialswitch.MaterialSwitch
+import io.qzz.ifly.agychat.cache.HostMetadataRamCache
 import io.qzz.ifly.agychat.data.ChatSessionStore
+import io.qzz.ifly.agychat.data.HostStore
 import io.qzz.ifly.agychat.data.SessionRoleDetail
 import io.qzz.ifly.agychat.data.SessionRolePreset
 import io.qzz.ifly.agychat.data.SessionRolePresetsPayload
@@ -48,8 +50,99 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Pure-JVM RAM metadata cache helper for `/api/agy/roles/presets` (5 min TTL) and
+ * `/api/agy/role` (2 min TTL) under [HostMetadataRamCache.NS_CONFIG].
+ * Write operations (save/clear) immediately invalidate the entire `agy_role|` prefix on the host.
+ */
+internal object SessionRoleCacheLogic {
+    const val ROLE_CACHE_KEY_PREFIX = "agy_role|"
+    const val PRESETS_CACHE_KEY = "${ROLE_CACHE_KEY_PREFIX}presets"
+
+    data class RoleDetailCacheBox(val detail: SessionRoleDetail?)
+
+    fun roleDetailKey(conversationId: String, wtPid: Long): String {
+        return "${ROLE_CACHE_KEY_PREFIX}detail|${conversationId.trim()}|$wtPid"
+    }
+
+    fun lookupPresets(
+        ramCache: HostMetadataRamCache,
+        hostTag: HostTag
+    ): SessionRolePresetsPayload? {
+        return ramCache.getFreshOrNull(
+            hostTag = hostTag,
+            key = PRESETS_CACHE_KEY,
+            namespace = HostMetadataRamCache.NS_CONFIG
+        )
+    }
+
+    fun storePresets(
+        ramCache: HostMetadataRamCache,
+        hostTag: HostTag,
+        payload: SessionRolePresetsPayload
+    ): Boolean {
+        val estBytes = (1024L + payload.presets.size * 512L).coerceAtLeast(1024L)
+        return ramCache.put(
+            hostTag = hostTag,
+            key = PRESETS_CACHE_KEY,
+            value = payload,
+            ttlMs = HostMetadataRamCache.TTL_CONFIG_DEFAULT_MS,
+            namespace = HostMetadataRamCache.NS_CONFIG,
+            estimatedBytes = estBytes
+        )
+    }
+
+    fun lookupRoleDetail(
+        ramCache: HostMetadataRamCache,
+        hostTag: HostTag,
+        conversationId: String,
+        wtPid: Long
+    ): RoleDetailCacheBox? {
+        return ramCache.getFreshOrNull(
+            hostTag = hostTag,
+            key = roleDetailKey(conversationId, wtPid),
+            namespace = HostMetadataRamCache.NS_CONFIG
+        )
+    }
+
+    fun storeRoleDetail(
+        ramCache: HostMetadataRamCache,
+        hostTag: HostTag,
+        conversationId: String,
+        wtPid: Long,
+        detail: SessionRoleDetail?
+    ): Boolean {
+        val estBytes = (512L + (detail?.prompt?.length ?: 0) * 2L + (detail?.extraConstraints?.length ?: 0) * 2L)
+            .coerceAtLeast(512L)
+        return ramCache.put(
+            hostTag = hostTag,
+            key = roleDetailKey(conversationId, wtPid),
+            value = RoleDetailCacheBox(detail),
+            ttlMs = HostMetadataRamCache.TTL_CONFIG_SHORT_MS,
+            namespace = HostMetadataRamCache.NS_CONFIG,
+            estimatedBytes = estBytes
+        )
+    }
+
+    fun isDetailConsistentWithSummary(
+        detail: SessionRoleDetail?,
+        summary: SessionRoleSummary?
+    ): Boolean {
+        if (summary == null) return detail == null
+        if (detail == null) return false
+        return detail.roleId.equals(summary.roleId, ignoreCase = true) &&
+            detail.badge == summary.badge &&
+            detail.color.equals(summary.color, ignoreCase = true) &&
+            detail.enforcement.equals(summary.enforcement, ignoreCase = true) &&
+            (detail.extraConstraints.isNotBlank() == summary.hasExtraConstraints)
+    }
+
+    fun invalidateRoleMetadata(ramCache: HostMetadataRamCache, hostId: String): Int {
+        return ramCache.invalidatePrefix(hostId, ROLE_CACHE_KEY_PREFIX, HostMetadataRamCache.NS_CONFIG)
+    }
+}
 
 /**
  * Reusable BottomSheet for configuring or clearing a Session Role from Home cards or ChatActivity.
@@ -121,11 +214,6 @@ object SessionRoleSheetHelper {
         )
     )
 
-    private data class CachedRolePresets(
-        val epoch: Long,
-        val payload: SessionRolePresetsPayload
-    )
-
     private data class SwatchBinding(
         val key: String,
         val view: View,
@@ -140,20 +228,34 @@ object SessionRoleSheetHelper {
             .ifEmpty { DEFAULT_COLORS }
     }
 
-    private const val MAX_CACHED_HOSTS = 16
-    private val cachedPresetsByHost = ConcurrentHashMap<String, CachedRolePresets>()
-
     fun clearHostCache(hostId: String) {
         if (hostId.isBlank()) return
-        cachedPresetsByHost.remove(hostId)
+        runCatching {
+            SessionRoleCacheLogic.invalidateRoleMetadata(AgyChatApp.instance.hostMetadataRamCache, hostId)
+        }
     }
 
     fun clearAllCache() {
-        cachedPresetsByHost.clear()
+        runCatching {
+            val app = AgyChatApp.instance
+            val hostIds = LinkedHashSet<String>()
+            app.getActiveHostId().takeIf { it.isNotBlank() }?.let { hostIds.add(it) }
+            HostStore.listHosts().forEach { hostIds.add(it.id) }
+            for (hid in hostIds) {
+                SessionRoleCacheLogic.invalidateRoleMetadata(app.hostMetadataRamCache, hid)
+            }
+        }
     }
 
     fun getQuickPresets(hostId: String): List<SessionRolePreset> {
-        val fromCache = cachedPresetsByHost[hostId]?.payload?.presets.orEmpty()
+        val fromCache = runCatching {
+            val app = AgyChatApp.instance
+            if (app.getActiveHostId() == hostId) {
+                SessionRoleCacheLogic.lookupPresets(app.hostMetadataRamCache, app.currentHostTag())?.presets
+            } else {
+                null
+            }
+        }.getOrNull().orEmpty()
         val source = if (fromCache.isNotEmpty()) fromCache else OFFLINE_FALLBACK_PRESETS
         return source.filter { !it.roleId.equals("custom", ignoreCase = true) }
     }
@@ -202,8 +304,8 @@ object SessionRoleSheetHelper {
         val reqTag = HostTag(reqHostId, reqEpoch)
         val dp = activity.resources.displayMetrics.density
 
-        val cachedEntry = cachedPresetsByHost[reqHostId]?.takeIf { it.epoch == reqEpoch }
-        val initialPayload = cachedEntry?.payload ?: SessionRolePresetsPayload(
+        val cachedPayload = SessionRoleCacheLogic.lookupPresets(app.hostMetadataRamCache, reqTag)
+        val initialPayload = cachedPayload ?: SessionRolePresetsPayload(
             presets = OFFLINE_FALLBACK_PRESETS,
             colors = DEFAULT_COLORS,
             cliSupport = DEFAULT_CLI_SUPPORT
@@ -1133,52 +1235,65 @@ object SessionRoleSheetHelper {
             updateActionButtonsState()
         }
 
-        // Async 1: Fetch authoritative presets & cli_support
-        presetsJob = scope.launch {
-            try {
-                val loaded = withContext(Dispatchers.IO) {
-                    app.api.fetchRolePresets(hostTag = reqTag)
-                }
-                if (!isContextStillValid()) return@launch
-                if (loaded.presets.isNotEmpty()) {
-                    if (cachedPresetsByHost.size >= MAX_CACHED_HOSTS && !cachedPresetsByHost.containsKey(reqHostId)) {
-                        cachedPresetsByHost.clear()
+        // Async 1: Fetch authoritative presets & cli_support (skip network when RAM cache is fresh)
+        if (cachedPayload == null) {
+            presetsJob = scope.launch {
+                try {
+                    val loaded = withContext(Dispatchers.IO) {
+                        app.api.fetchRolePresets(hostTag = reqTag)
                     }
-                    cachedPresetsByHost[reqHostId] = CachedRolePresets(reqEpoch, loaded)
-                    presets = loaded.presets
-                    if (loaded.colors.isNotEmpty()) {
-                        colors = normalizeAvailableColors(loaded.colors)
-                    }
-                    selectedColor = resolveValidSelectedColor(selectedColor)
-                    if (loaded.cliSupport.isNotEmpty()) cliSupport = loaded.cliSupport
-                    if (!userEditedPrompt && (!detailApplied || userTouchedRole) && !selectedRoleId.equals("custom", ignoreCase = true)) {
-                        val authoritativePrompt = findPreset(selectedRoleId).prompt.take(MAX_CUSTOM_PROMPT_LEN)
-                        if (etPrompt.text?.toString() != authoritativePrompt) {
-                            suppressInputFlags = true
-                            etPrompt.setText(authoritativePrompt)
-                            etPrompt.setSelection(authoritativePrompt.length)
-                            suppressInputFlags = false
+                    if (!isContextStillValid()) return@launch
+                    if (loaded.presets.isNotEmpty()) {
+                        SessionRoleCacheLogic.storePresets(app.hostMetadataRamCache, reqTag, loaded)
+                        presets = loaded.presets
+                        if (loaded.colors.isNotEmpty()) {
+                            colors = normalizeAvailableColors(loaded.colors)
                         }
+                        selectedColor = resolveValidSelectedColor(selectedColor)
+                        if (loaded.cliSupport.isNotEmpty()) cliSupport = loaded.cliSupport
+                        if (!userEditedPrompt && (!detailApplied || userTouchedRole) && !selectedRoleId.equals("custom", ignoreCase = true)) {
+                            val authoritativePrompt = findPreset(selectedRoleId).prompt.take(MAX_CUSTOM_PROMPT_LEN)
+                            if (etPrompt.text?.toString() != authoritativePrompt) {
+                                suppressInputFlags = true
+                                etPrompt.setText(authoritativePrompt)
+                                etPrompt.setSelection(authoritativePrompt.length)
+                                suppressInputFlags = false
+                            }
+                        }
+                        updateCliHintBanner()
+                        renderPresetChips()
+                        renderColorSwatches()
+                        updateRoleSpecificSections()
                     }
-                    updateCliHintBanner()
-                    renderPresetChips()
-                    renderColorSwatches()
-                    updateRoleSpecificSections()
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (t: Throwable) {
-                if (t is HostSwitchingException) return@launch
-                val msg = t.message.orEmpty()
-                if (msg.contains("暂不支持会话角色") || msg.contains("HTTP 404") || msg.contains("HTTP 405")) {
-                    markServerUnsupported(msg)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    if (t is HostSwitchingException) return@launch
+                    val msg = t.message.orEmpty()
+                    if (msg.contains("暂不支持会话角色") || msg.contains("HTTP 404") || msg.contains("HTTP 405")) {
+                        markServerUnsupported(msg)
+                    }
                 }
             }
         }
 
         // Async 2: Fetch current session's full role details (extra_constraints + prompt)
-        fun fetchRoleDetailAsync(lockSaveWhileLoading: Boolean) {
+        fun fetchRoleDetailAsync(lockSaveWhileLoading: Boolean, forceRefresh: Boolean = false) {
             detailJob?.cancel()
+            if (!forceRefresh) {
+                val cachedDetailBox = SessionRoleCacheLogic.lookupRoleDetail(
+                    ramCache = app.hostMetadataRamCache,
+                    hostTag = reqTag,
+                    conversationId = cleanConvId,
+                    wtPid = wtPid
+                )
+                if (cachedDetailBox != null &&
+                    SessionRoleCacheLogic.isDetailConsistentWithSummary(cachedDetailBox.detail, currentRole)
+                ) {
+                    applyFetchedDetail(cachedDetailBox.detail)
+                    return
+                }
+            }
             detailLoading = lockSaveWhileLoading
             detailLoadFailed = false
             if (lockSaveWhileLoading) {
@@ -1193,6 +1308,14 @@ object SessionRoleSheetHelper {
                     val detail = withContext(Dispatchers.IO) {
                         app.api.fetchSessionRole(cleanConvId, wtPid, hostTag = reqTag)
                     }
+                    if (!isContextStillValid()) return@launch
+                    SessionRoleCacheLogic.storeRoleDetail(
+                        ramCache = app.hostMetadataRamCache,
+                        hostTag = reqTag,
+                        conversationId = cleanConvId,
+                        wtPid = wtPid,
+                        detail = detail
+                    )
                     applyFetchedDetail(detail)
                 } catch (e: CancellationException) {
                     throw e
@@ -1221,10 +1344,10 @@ object SessionRoleSheetHelper {
 
         tvSyncRetry.setOnClickListener {
             if (isSubmitting.get() || serverUnsupported) return@setOnClickListener
-            fetchRoleDetailAsync(lockSaveWhileLoading = true)
+            fetchRoleDetailAsync(lockSaveWhileLoading = true, forceRefresh = true)
         }
 
-        fetchRoleDetailAsync(lockSaveWhileLoading = (currentRole != null))
+        fetchRoleDetailAsync(lockSaveWhileLoading = (currentRole != null), forceRefresh = false)
 
         // Bottom button actions with strict duplicate-click lock & hostEpoch verification
         btnClearOrCancel.setOnClickListener {
@@ -1252,6 +1375,7 @@ object SessionRoleSheetHelper {
                             hostTag = reqTag
                         )
                     }
+                    SessionRoleCacheLogic.invalidateRoleMetadata(app.hostMetadataRamCache, reqHostId)
                     if (!isContextStillValid()) return@launch
                     ChatSessionStore.syncSessionRoleAcrossCaches(
                         hostId = reqHostId,
@@ -1327,6 +1451,7 @@ object SessionRoleSheetHelper {
                             hostTag = reqTag
                         )
                     }
+                    SessionRoleCacheLogic.invalidateRoleMetadata(app.hostMetadataRamCache, reqHostId)
                     if (!isContextStillValid()) return@launch
                     val savedSummary = result.summary ?: result.role?.toSummary() ?: SessionRoleSummary(
                         roleId = selectedRoleId,

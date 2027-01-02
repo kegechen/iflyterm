@@ -22,12 +22,57 @@ import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
+import io.qzz.ifly.agychat.cache.HostMetadataRamCache
+import io.qzz.ifly.agychat.cache.RamCacheLookup
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+/**
+ * Pure-JVM RAM SWR helper for `GET /api/doctor` (60s TTL in [HostMetadataRamCache.NS_DOCTOR]).
+ *
+ * HARD RED-LINE: `/api/doctor/bundle` diagnostic bundle exports MUST NEVER be cached in RAM or disk.
+ */
+internal object DoctorCacheLogic {
+    const val REPORT_CACHE_KEY = "doctor_report_v1"
+    const val SWR_STALE_WINDOW_MS: Long = 10L * 60_000L
+
+    fun lookupSwr(
+        ramCache: HostMetadataRamCache,
+        hostTag: HostTag
+    ): RamCacheLookup<Wave3AndroidLogic.DoctorReport> {
+        return ramCache.get(
+            hostTag = hostTag,
+            key = REPORT_CACHE_KEY,
+            namespace = HostMetadataRamCache.NS_DOCTOR,
+            allowStale = true
+        )
+    }
+
+    fun store(
+        ramCache: HostMetadataRamCache,
+        hostTag: HostTag,
+        report: Wave3AndroidLogic.DoctorReport
+    ): Boolean {
+        val estBytes = (1024L + report.checks.size * 384L).coerceAtLeast(1024L)
+        return ramCache.put(
+            hostTag = hostTag,
+            key = REPORT_CACHE_KEY,
+            value = report,
+            ttlMs = HostMetadataRamCache.TTL_DOCTOR_MS,
+            namespace = HostMetadataRamCache.NS_DOCTOR,
+            estimatedBytes = estBytes,
+            staleWindowMs = SWR_STALE_WINDOW_MS
+        )
+    }
+
+    fun invalidate(ramCache: HostMetadataRamCache, hostId: String): Int {
+        return ramCache.invalidateNamespace(hostId, HostMetadataRamCache.NS_DOCTOR)
+    }
+}
 
 /**
  * Wave 3 W3-B: 5-Item One-Tap Health Diagnostics & Safe Auto-Fix BottomSheet (`DoctorEngine`).
@@ -511,20 +556,38 @@ object Wave3DoctorSheetHelper {
             }
         }
 
-        fun loadDoctor(refresh: Boolean, force: Boolean = false) {
+        fun loadDoctor(refresh: Boolean, force: Boolean = false, backgroundSwr: Boolean = false) {
             if (isBusy && !force) return
             activeJob?.cancel()
-            renderLoading("正在巡检 5 项核心链路…")
+            if (backgroundSwr && lastReport != null) {
+                isBusy = true
+                summarySpinner.visibility = View.VISIBLE
+                summaryIcon.visibility = View.GONE
+                btnRefresh.isEnabled = false
+                btnRefresh.alpha = 0.5f
+            } else {
+                renderLoading("正在巡检 5 项核心链路…")
+            }
             activeJob = scope.launch {
                 try {
                     val report = withContext(Dispatchers.IO) { app.api.fetchDoctorReport(refresh, reqTag) }
                     if (!isAlive()) return@launch
+                    if (refresh) {
+                        DoctorCacheLogic.invalidate(app.hostMetadataRamCache, reqTag.hostId)
+                    }
+                    DoctorCacheLogic.store(app.hostMetadataRamCache, reqTag, report)
                     renderReport(report)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (t: Throwable) {
                     if (t is HostSwitchingException || !isAlive()) return@launch
-                    renderError(t.message?.take(80) ?: "网络异常")
+                    val prev = lastReport
+                    if (backgroundSwr && prev != null) {
+                        renderReport(prev)
+                        Toast.makeText(activity, "后台刷新失败，当前显示缓存自检结果", Toast.LENGTH_SHORT).show()
+                    } else {
+                        renderError(t.message?.take(80) ?: "网络异常")
+                    }
                 }
             }
         }
@@ -538,6 +601,8 @@ object Wave3DoctorSheetHelper {
                         val res = withContext(Dispatchers.IO) {
                             app.api.runDoctorFix(actionIds, confirmHighImpact, reqTag)
                         }
+                        // Immediately invalidate NS_DOCTOR after fix even if sheet was dismissed mid-flight.
+                        DoctorCacheLogic.invalidate(app.hostMetadataRamCache, reqTag.hostId)
                         if (!isAlive()) return@launch
                         val okCount = res.results.count { it.ok }
                         val msgSummary = res.results.joinToString("；") { it.message.ifBlank { "已执行修复" } }
@@ -547,9 +612,10 @@ object Wave3DoctorSheetHelper {
                             Toast.LENGTH_LONG
                         ).show()
                         if (res.report != null) {
+                            DoctorCacheLogic.store(app.hostMetadataRamCache, reqTag, res.report)
                             renderReport(res.report)
                         } else {
-                            loadDoctor(refresh = true, force = true)
+                            loadDoctor(refresh = true, force = true, backgroundSwr = false)
                         }
                     } catch (e: CancellationException) {
                         throw e
@@ -562,9 +628,13 @@ object Wave3DoctorSheetHelper {
             }
         }
 
-        btnRefresh.setOnClickListener { loadDoctor(refresh = true) }
+        btnRefresh.setOnClickListener {
+            DoctorCacheLogic.invalidate(app.hostMetadataRamCache, reqTag.hostId)
+            loadDoctor(refresh = true, force = true, backgroundSwr = false)
+        }
         btnFixAllSafe.setOnClickListener { executeFix(listOf("all_safe"), false) }
         btnCopyBundle.setOnClickListener {
+            // HARD RED-LINE: /api/doctor/bundle MUST NEVER be cached in RAM or disk.
             bundleJob?.cancel()
             btnCopyBundle.isEnabled = false
             btnCopyBundle.text = "生成中…"
@@ -601,7 +671,17 @@ object Wave3DoctorSheetHelper {
             closed = true
             return null
         }
-        loadDoctor(refresh = initialRefresh)
+
+        // Pure-RAM SWR (60s TTL, zero disk persistence): render cached report immediately and refresh silently.
+        val swrHit = DoctorCacheLogic.lookupSwr(app.hostMetadataRamCache, reqTag)
+        if (swrHit is RamCacheLookup.Hit) {
+            renderReport(swrHit.value)
+            if (!swrHit.fresh || initialRefresh) {
+                loadDoctor(refresh = initialRefresh, force = true, backgroundSwr = true)
+            }
+        } else {
+            loadDoctor(refresh = initialRefresh, force = false, backgroundSwr = false)
+        }
         return sheet
     }
 }

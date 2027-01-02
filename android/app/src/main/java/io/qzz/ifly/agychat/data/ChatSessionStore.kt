@@ -9,11 +9,19 @@ import io.qzz.ifly.agychat.AgyChatApp
 import io.qzz.ifly.agychat.HostTag
 import io.qzz.ifly.agychat.PendingQuote
 import io.qzz.ifly.agychat.UiFormatHelper
+import io.qzz.ifly.agychat.cache.EncryptedSnapshotCache
+import io.qzz.ifly.agychat.cache.SnapshotNamespace
+import io.qzz.ifly.agychat.cache.SnapshotWriteGuard
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -452,6 +460,647 @@ internal object OptimisticPromptReconciler {
     }
 }
 
+data class IncrementalSyncAnchor(
+    val afterSeq: Long,
+    val afterId: String
+)
+
+data class CachedChatTailPayload(
+    val conversationId: String,
+    val title: String,
+    val hasMore: Boolean,
+    val items: List<AgyChatItem>,
+    val provider: String = ""
+)
+
+data class DiskHydrationGuard(
+    val hostTag: HostTag,
+    val keyEpoch: Int,
+    val hostGen: Long
+)
+
+/**
+ * Pure-JVM chat cold-start disk hydration isolation, incremental `/api/agy/chat?after_seq=&after_id=`
+ * anchor/merge logic, and binary snapshot codec (zero `org.json.*` / Android runtime dependencies).
+ */
+object ChatIncrementalSyncLogic {
+    const val MAX_PERSISTED_TAIL_ITEMS = 40
+    const val MAX_PERSISTED_TAIL_BYTES = 2 * 1024 * 1024
+    const val TAIL_SCHEMA_VERSION = 1
+    const val HISTORY_PAGE_SCHEMA_VERSION = 1
+
+    private const val CODEC_MAGIC = 0x49464354 // "IFCT"
+    private const val CODEC_VERSION = 1
+    private const val MAX_DECODE_ITEMS = 256
+    private const val MAX_DECODE_TOOLS = 64
+    private const val MAX_DECODE_STRING_BYTES = 2 * 1024 * 1024
+
+    fun tailSnapshotKey(conversationId: String): String = "chat_tail:${conversationId.trim()}"
+
+    fun historyPageSnapshotKey(conversationId: String, beforeSeq: Int, limit: Int): String =
+        "chat_page:${conversationId.trim()}:$beforeSeq:$limit"
+
+    fun isItemRunning(item: AgyChatItem): Boolean {
+        if (item.status.equals("running", ignoreCase = true)) return true
+        return item.tools.any { it.status.equals("running", ignoreCase = true) }
+    }
+
+    fun isViewingDeepHistory(session: ChatSessionStore.WarmSession): Boolean {
+        return session.historyWindowMode.equals("around_seq", ignoreCase = true) && session.historyHasMoreNewer
+    }
+
+    fun createOptimisticPrompt(
+        session: ChatSessionStore.WarmSession,
+        text: String,
+        steer: Boolean
+    ): OptimisticPrompt {
+        // Never calibrate optimistic baseline against a deep-history around_seq slice
+        // or a disk-hydrated snapshot (`hydratedFromDiskCache == true` / `!initialized`);
+        // defer calibration until the authoritative network tail snapshot lands.
+        val canTrustItems = !isViewingDeepHistory(session) &&
+            !session.baselineStaleAfterHistoryExit &&
+            !session.hydratedFromDiskCache
+        val baselineKnown = canTrustItems &&
+            session.initialized &&
+            (session.conversationId.isNotBlank() || session.items.isNotEmpty())
+        val baselineSeq = if (baselineKnown) (session.items.maxOfOrNull { it.seq } ?: -1) else -1
+        return OptimisticPrompt(
+            text = text,
+            status = "sending",
+            isSteer = steer,
+            baselineLastSeq = baselineSeq,
+            baselineKnown = baselineKnown
+        )
+    }
+
+    /**
+     * Computes `(after_seq, after_id)` matching PC server `sliceChatItemsAfterAnchor`
+     * (`server/agy_chat.go`):
+     * - Returns `null` for empty lists or `astudio` (which always resets on the server).
+     * - If any item is still `running`, anchors before `earliestRunningSeq`: prefers exact
+     *   `seq == min(earliestRunningSeq - 1, lastSeq)` with its `id`, otherwise falls back to the
+     *   nearest visible predecessor `seq < earliestRunningSeq` (so sparse seq transcripts do not
+     *   falsely trigger `full_reset_required`), or `(targetSeq, "")` when the running card is the
+     *   very first item in the local window (failing closed to `full_reset_required` on server).
+     * - Otherwise anchors on the latest item's `(seq, id)`.
+     */
+    fun computeIncrementalSyncAnchor(
+        items: List<AgyChatItem>,
+        provider: String = ""
+    ): IncrementalSyncAnchor? {
+        if (items.isEmpty()) return null
+        if (provider.trim().equals("astudio", ignoreCase = true)) return null
+
+        val lastValid = items
+            .filter { it.seq >= 0 && it.id.isNotBlank() }
+            .maxByOrNull { it.seq }
+            ?: return null
+
+        val earliestRunningSeq = items
+            .filter { isItemRunning(it) }
+            .minOfOrNull { it.seq }
+
+        if (earliestRunningSeq != null) {
+            if (earliestRunningSeq <= 0) {
+                return IncrementalSyncAnchor(afterSeq = 0L, afterId = "")
+            }
+            val targetSeq = minOf(earliestRunningSeq - 1, lastValid.seq).coerceAtLeast(0)
+            val exact = items.lastOrNull { it.seq == targetSeq && it.id.isNotBlank() }
+            if (exact != null) {
+                return IncrementalSyncAnchor(afterSeq = targetSeq.toLong(), afterId = exact.id)
+            }
+            val predecessor = items
+                .filter { it.seq in 0..targetSeq && it.id.isNotBlank() }
+                .maxByOrNull { it.seq }
+            if (predecessor != null) {
+                return IncrementalSyncAnchor(afterSeq = predecessor.seq.toLong(), afterId = predecessor.id)
+            }
+            return IncrementalSyncAnchor(afterSeq = targetSeq.toLong(), afterId = "")
+        }
+
+        return IncrementalSyncAnchor(
+            afterSeq = lastValid.seq.toLong(),
+            afterId = lastValid.id
+        )
+    }
+
+    /**
+     * Hard invariant: when `incremental == true && !fullResetRequired`, the server's `has_more`
+     * only reflects whether the delta slice itself was truncated (always `false` on success) and
+     * MUST NEVER overwrite local `session.hasMore`.
+     */
+    fun resolveMergedHasMore(
+        existingHasMore: Boolean,
+        respHasMore: Boolean,
+        incremental: Boolean,
+        fullResetRequired: Boolean
+    ): Boolean {
+        return if (incremental && !fullResetRequired) {
+            existingHasMore
+        } else {
+            respHasMore
+        }
+    }
+
+    /**
+     * Merges incremental delta items into [existing]: updates running/changed cards in place by
+     * `id` (or positive `seq` fallback) and appends new items in deterministic `seq` order with
+     * zero duplicates.
+     */
+    fun mergeIncrementalChatItems(
+        existing: List<AgyChatItem>,
+        delta: List<AgyChatItem>
+    ): List<AgyChatItem> {
+        if (delta.isEmpty()) return existing.toList()
+        if (existing.isEmpty()) return delta.sortedBy { it.seq }
+        val merged = ArrayList<AgyChatItem>(existing.size + delta.size)
+        merged.addAll(existing)
+        val idxById = HashMap<String, Int>(merged.size * 2)
+        val idxBySeq = HashMap<Int, Int>(merged.size * 2)
+        for (i in merged.indices) {
+            val item = merged[i]
+            if (item.id.isNotBlank()) idxById[item.id] = i
+            if (item.seq > 0) idxBySeq[item.seq] = i
+        }
+        for (incoming in delta) {
+            val matchIdx = (if (incoming.id.isNotBlank()) idxById[incoming.id] else null)
+                ?: (if (incoming.seq > 0) idxBySeq[incoming.seq] else null)
+            if (matchIdx != null) {
+                val prev = merged[matchIdx]
+                if (prev.id.isNotBlank() && prev.id != incoming.id) {
+                    idxById.remove(prev.id)
+                }
+                if (prev.seq > 0 && prev.seq != incoming.seq) {
+                    idxBySeq.remove(prev.seq)
+                }
+                merged[matchIdx] = incoming
+                if (incoming.id.isNotBlank()) idxById[incoming.id] = matchIdx
+                if (incoming.seq > 0) idxBySeq[incoming.seq] = matchIdx
+            } else {
+                val newIdx = merged.size
+                merged.add(incoming)
+                if (incoming.id.isNotBlank()) idxById[incoming.id] = newIdx
+                if (incoming.seq > 0) idxBySeq[incoming.seq] = newIdx
+            }
+        }
+        merged.sortBy { it.seq }
+        return merged
+    }
+
+    /**
+     * 4-way hydration gate + session state isolation guard before applying an async decrypted
+     * disk snapshot onto a cold `WarmSession`.
+     */
+    fun canApplyDiskHydration(
+        session: ChatSessionStore.WarmSession,
+        payload: CachedChatTailPayload,
+        guard: DiskHydrationGuard,
+        currentHostId: String,
+        currentHostEpoch: Long,
+        currentHostGen: Long,
+        currentKeyEpoch: Int,
+        isDiskAllowed: Boolean
+    ): Boolean {
+        if (payload.items.isEmpty()) return false
+        if (guard.hostTag.hostId.isBlank()) return false
+        if (currentHostEpoch != guard.hostTag.epoch) return false
+        if (currentHostId != guard.hostTag.hostId || session.hostId != guard.hostTag.hostId) return false
+        if (currentHostGen != guard.hostGen) return false
+        if (currentKeyEpoch != guard.keyEpoch) return false
+        if (!isDiskAllowed) return false
+        if (session.initialized) return false
+        if (isViewingDeepHistory(session) || session.baselineStaleAfterHistoryExit) return false
+        if (session.items.isNotEmpty()) return false
+        val sessConv = session.conversationId.trim()
+        val payConv = payload.conversationId.trim()
+        if (sessConv.isNotEmpty() && payConv.isNotEmpty() && sessConv != payConv) return false
+        return true
+    }
+
+    /**
+     * Applies cold-start disk snapshot strictly filling ONLY `items`, `hasMore`, `title`,
+     * while enforcing `initialized = false`, `needsStateResync = true`, `hydratedFromDiskCache = true`.
+     * NEVER mutates `runState`, `authoritativeSnapshotSeq`, notifications, or sounds.
+     */
+    fun applyDiskHydration(
+        session: ChatSessionStore.WarmSession,
+        payload: CachedChatTailPayload,
+        guard: DiskHydrationGuard,
+        currentHostId: String,
+        currentHostEpoch: Long,
+        currentHostGen: Long,
+        currentKeyEpoch: Int,
+        isDiskAllowed: Boolean
+    ): Boolean {
+        if (!canApplyDiskHydration(
+                session = session,
+                payload = payload,
+                guard = guard,
+                currentHostId = currentHostId,
+                currentHostEpoch = currentHostEpoch,
+                currentHostGen = currentHostGen,
+                currentKeyEpoch = currentKeyEpoch,
+                isDiskAllowed = isDiskAllowed
+            )
+        ) {
+            return false
+        }
+        session.items.clear()
+        session.items.addAll(payload.items)
+        session.hasMore = payload.hasMore
+        if (payload.title.isNotBlank() && (session.title.isBlank() || session.title == "终端对话")) {
+            session.title = payload.title
+        }
+        if (session.provider.isBlank() && payload.provider.isNotBlank()) {
+            session.provider = payload.provider
+        }
+        session.initialized = false
+        session.needsStateResync = true
+        session.hydratedFromDiskCache = true
+        return true
+    }
+
+    /**
+     * Applies authoritative network snapshot items (incremental delta, full reset, WS reconnect
+     * overlap, or live tail push) onto [session] and returns `isIncremental` for listener rendering.
+     */
+    fun applyNetworkSnapshotItems(
+        session: ChatSessionStore.WarmSession,
+        snap: ChatSnapshot,
+        fromReconcile: Boolean = false,
+        authoritativeTailReset: Boolean = false,
+        promotedFromBlank: Boolean = false,
+        snapCleared: Boolean = false
+    ): Boolean {
+        val preserveDeepHistory = isViewingDeepHistory(session) && !snapCleared && !promotedFromBlank
+        val awaitingAuthoritativeTail = session.baselineStaleAfterHistoryExit &&
+            !authoritativeTailReset &&
+            !snapCleared &&
+            !promotedFromBlank
+        if (preserveDeepHistory || awaitingAuthoritativeTail) {
+            return true
+        }
+
+        val isVerifiedIncremental = snap.incremental &&
+            !snap.fullResetRequired &&
+            !authoritativeTailReset &&
+            !promotedFromBlank &&
+            !snapCleared
+
+        if (isVerifiedIncremental) {
+            val merged = mergeIncrementalChatItems(session.items, snap.items)
+            session.items.clear()
+            session.items.addAll(merged)
+            session.hasMore = resolveMergedHasMore(
+                existingHasMore = session.hasMore,
+                respHasMore = snap.hasMore,
+                incremental = true,
+                fullResetRequired = false
+            )
+            session.initialized = true
+            session.hydratedFromDiskCache = false
+            session.needsStateResync = false
+            return true
+        }
+
+        val canMergeReconnectSnapshot = !authoritativeTailReset &&
+            session.initialized &&
+            !session.hydratedFromDiskCache &&
+            !snap.fullResetRequired &&
+            snap.type == "snapshot" &&
+            !fromReconcile &&
+            !promotedFromBlank &&
+            !snapCleared &&
+            session.items.isNotEmpty() &&
+            snap.items.isNotEmpty()
+
+        if (canMergeReconnectSnapshot) {
+            val firstSnapSeq = snap.items.first().seq
+            val lastLocalSeq = session.items.last().seq
+            val preservedOlder = if (firstSnapSeq <= lastLocalSeq) {
+                session.items.filter { it.seq < firstSnapSeq }
+            } else {
+                emptyList()
+            }
+            return if (preservedOlder.isNotEmpty()) {
+                val merged = ArrayList<AgyChatItem>(preservedOlder.size + snap.items.size)
+                merged.addAll(preservedOlder)
+                merged.addAll(snap.items)
+                session.items.clear()
+                session.items.addAll(merged)
+                session.hydratedFromDiskCache = false
+                true
+            } else {
+                session.items.clear()
+                session.items.addAll(snap.items)
+                session.hasMore = snap.hasMore
+                session.hydratedFromDiskCache = false
+                false
+            }
+        }
+
+        val isFullReplacement = authoritativeTailReset ||
+            !session.initialized ||
+            snap.fullResetRequired ||
+            (snap.type == "snapshot" && !fromReconcile) ||
+            promotedFromBlank ||
+            snapCleared
+
+        if (isFullReplacement) {
+            if (authoritativeTailReset || promotedFromBlank || snapCleared) {
+                session.baselineStaleAfterHistoryExit = false
+            }
+            session.items.clear()
+            session.items.addAll(snap.items)
+            session.hasMore = resolveMergedHasMore(
+                existingHasMore = session.hasMore,
+                respHasMore = snap.hasMore,
+                incremental = false,
+                fullResetRequired = snap.fullResetRequired
+            )
+            session.initialized = true
+            session.hydratedFromDiskCache = false
+            session.needsStateResync = false
+            return false
+        }
+
+        // Live WS `tail` update (or reconcile) when already initialized.
+        val idxById = HashMap<String, Int>(session.items.size)
+        for (i in session.items.indices) {
+            idxById[session.items[i].id] = i
+        }
+        for (incoming in snap.items) {
+            val idx = idxById[incoming.id]
+            if (idx != null) {
+                session.items[idx] = incoming
+            } else {
+                session.items.add(incoming)
+            }
+        }
+        if (!snap.hasMore) {
+            session.hasMore = false
+        }
+        session.hydratedFromDiskCache = false
+        return true
+    }
+
+    fun encodeTailPayload(
+        payload: CachedChatTailPayload,
+        maxItems: Int = MAX_PERSISTED_TAIL_ITEMS
+    ): ByteArray {
+        val cap = maxItems.coerceAtLeast(1)
+        val trimmed = payload.items.size > cap
+        val persistedItems = if (trimmed) payload.items.takeLast(cap) else payload.items
+        val persistedHasMore = payload.hasMore || trimmed
+
+        val baos = ByteArrayOutputStream(2048)
+        val dos = DataOutputStream(baos)
+        dos.writeInt(CODEC_MAGIC)
+        dos.writeInt(CODEC_VERSION)
+        writeStr(dos, payload.conversationId)
+        writeStr(dos, payload.title)
+        writeStr(dos, payload.provider)
+        dos.writeBoolean(persistedHasMore)
+        dos.writeInt(persistedItems.size)
+        for (item in persistedItems) {
+            dos.writeInt(item.seq)
+            writeStr(dos, item.id)
+            writeStr(dos, item.role)
+            writeStr(dos, item.content)
+            writeStr(dos, item.thinking)
+            writeStr(dos, item.status)
+            writeStr(dos, item.createdAt)
+            writeStr(dos, item.model)
+            dos.writeInt(item.tools.size)
+            for (tool in item.tools) {
+                writeStr(dos, tool.name)
+                writeStr(dos, tool.summary)
+                writeStr(dos, tool.argsPreview)
+                writeStr(dos, tool.outputPreview)
+                if (tool.exitCode != null) {
+                    dos.writeBoolean(true)
+                    dos.writeInt(tool.exitCode)
+                } else {
+                    dos.writeBoolean(false)
+                }
+                writeStr(dos, tool.status)
+            }
+            val rt = item.roundtableMeta
+            if (rt != null) {
+                dos.writeBoolean(true)
+                writeStr(dos, rt.roundtableId)
+                writeStr(dos, rt.topic)
+                dos.writeInt(rt.round)
+                dos.writeInt(rt.maxRounds)
+                writeStr(dos, rt.phaseLabel)
+                writeStr(dos, rt.seatId)
+                writeStr(dos, rt.kind)
+                writeStr(dos, rt.summary)
+                dos.writeBoolean(rt.collapsedByDefault)
+            } else {
+                dos.writeBoolean(false)
+            }
+        }
+        dos.flush()
+        return baos.toByteArray()
+    }
+
+    fun decodeTailPayload(bytes: ByteArray): CachedChatTailPayload? {
+        return try {
+            val dis = DataInputStream(ByteArrayInputStream(bytes))
+            if (dis.readInt() != CODEC_MAGIC) return null
+            if (dis.readInt() != CODEC_VERSION) return null
+            val convId = readStr(dis)
+            val title = readStr(dis)
+            val provider = readStr(dis)
+            val hasMore = dis.readBoolean()
+            val itemCount = dis.readInt()
+            if (itemCount < 0 || itemCount > MAX_DECODE_ITEMS) return null
+            val items = ArrayList<AgyChatItem>(itemCount)
+            for (i in 0 until itemCount) {
+                val seq = dis.readInt()
+                val id = readStr(dis)
+                val role = readStr(dis)
+                val content = readStr(dis)
+                val thinking = readStr(dis)
+                val status = readStr(dis)
+                val createdAt = readStr(dis)
+                val model = readStr(dis)
+                val toolCount = dis.readInt()
+                if (toolCount < 0 || toolCount > MAX_DECODE_TOOLS) return null
+                val tools = ArrayList<AgyChatTool>(toolCount)
+                for (j in 0 until toolCount) {
+                    val tName = readStr(dis)
+                    val tSummary = readStr(dis)
+                    val tArgs = readStr(dis)
+                    val tOutput = readStr(dis)
+                    val hasExit = dis.readBoolean()
+                    val exitCode = if (hasExit) dis.readInt() else null
+                    val tStatus = readStr(dis)
+                    tools.add(
+                        AgyChatTool(
+                            name = tName,
+                            summary = tSummary,
+                            argsPreview = tArgs,
+                            outputPreview = tOutput,
+                            exitCode = exitCode,
+                            status = tStatus
+                        )
+                    )
+                }
+                val hasRt = dis.readBoolean()
+                val rtMeta = if (hasRt) {
+                    RoundtableChatMeta(
+                        roundtableId = readStr(dis),
+                        topic = readStr(dis),
+                        round = dis.readInt(),
+                        maxRounds = dis.readInt(),
+                        phaseLabel = readStr(dis),
+                        seatId = readStr(dis),
+                        kind = readStr(dis),
+                        summary = readStr(dis),
+                        collapsedByDefault = dis.readBoolean()
+                    )
+                } else null
+                items.add(
+                    AgyChatItem(
+                        seq = seq,
+                        id = id,
+                        role = role,
+                        content = content,
+                        thinking = thinking,
+                        status = status,
+                        createdAt = createdAt,
+                        model = model,
+                        tools = tools,
+                        roundtableMeta = rtMeta
+                    )
+                )
+            }
+            CachedChatTailPayload(
+                conversationId = convId,
+                title = title,
+                hasMore = hasMore,
+                items = items,
+                provider = provider
+            )
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun persistTailSnapshot(
+        cache: EncryptedSnapshotCache,
+        hostTag: HostTag,
+        payload: CachedChatTailPayload,
+        writeGuard: SnapshotWriteGuard? = null
+    ): Boolean {
+        val cid = payload.conversationId.trim()
+        if (cid.isEmpty() || payload.items.isEmpty()) return false
+        var limit = minOf(payload.items.size, MAX_PERSISTED_TAIL_ITEMS)
+        var encoded = encodeTailPayload(payload, maxItems = limit)
+        while (encoded.size > MAX_PERSISTED_TAIL_BYTES && limit > 4) {
+            limit = (limit / 2).coerceAtLeast(4)
+            encoded = encodeTailPayload(payload, maxItems = limit)
+        }
+        if (encoded.size > MAX_PERSISTED_TAIL_BYTES) return false
+        return cache.putBytes(
+            hostTag = hostTag,
+            namespace = SnapshotNamespace.CHAT_TAIL,
+            key = tailSnapshotKey(cid),
+            payloadBytes = encoded,
+            schemaVersion = TAIL_SCHEMA_VERSION,
+            writeGuard = writeGuard
+        )
+    }
+
+    fun readTailSnapshot(
+        cache: EncryptedSnapshotCache,
+        hostTag: HostTag,
+        conversationId: String
+    ): CachedChatTailPayload? {
+        val cid = conversationId.trim()
+        if (cid.isEmpty()) return null
+        val res = cache.get(
+            hostTag = hostTag,
+            namespace = SnapshotNamespace.CHAT_TAIL,
+            key = tailSnapshotKey(cid),
+            expectedSchemaVersion = TAIL_SCHEMA_VERSION
+        ) ?: return null
+        return decodeTailPayload(res.payloadBytes)
+    }
+
+    fun persistHistoryPage(
+        cache: EncryptedSnapshotCache,
+        hostTag: HostTag,
+        conversationId: String,
+        beforeSeq: Int,
+        limit: Int,
+        items: List<AgyChatItem>,
+        hasMore: Boolean,
+        writeGuard: SnapshotWriteGuard? = null
+    ): Boolean {
+        val cid = conversationId.trim()
+        if (cid.isEmpty() || beforeSeq <= 0 || limit <= 0 || items.isEmpty()) return false
+        if (cid.startsWith("astudio:")) return false
+        if (items.any { isItemRunning(it) }) return false
+        val encoded = encodeTailPayload(
+            CachedChatTailPayload(
+                conversationId = cid,
+                title = "",
+                hasMore = hasMore,
+                items = items
+            ),
+            maxItems = items.size
+        )
+        if (encoded.size > MAX_PERSISTED_TAIL_BYTES) return false
+        return cache.putBytes(
+            hostTag = hostTag,
+            namespace = SnapshotNamespace.CHAT_HISTORY_PAGE,
+            key = historyPageSnapshotKey(cid, beforeSeq, limit),
+            payloadBytes = encoded,
+            schemaVersion = HISTORY_PAGE_SCHEMA_VERSION,
+            writeGuard = writeGuard
+        )
+    }
+
+    fun readHistoryPage(
+        cache: EncryptedSnapshotCache,
+        hostTag: HostTag,
+        conversationId: String,
+        beforeSeq: Int,
+        limit: Int
+    ): CachedChatTailPayload? {
+        val cid = conversationId.trim()
+        if (cid.isEmpty() || beforeSeq <= 0 || limit <= 0) return null
+        if (cid.startsWith("astudio:")) return null
+        val res = cache.get(
+            hostTag = hostTag,
+            namespace = SnapshotNamespace.CHAT_HISTORY_PAGE,
+            key = historyPageSnapshotKey(cid, beforeSeq, limit),
+            expectedSchemaVersion = HISTORY_PAGE_SCHEMA_VERSION
+        ) ?: return null
+        return decodeTailPayload(res.payloadBytes)
+    }
+
+    private fun writeStr(dos: DataOutputStream, s: String) {
+        val bytes = s.toByteArray(Charsets.UTF_8)
+        dos.writeInt(bytes.size)
+        if (bytes.isNotEmpty()) dos.write(bytes)
+    }
+
+    private fun readStr(dis: DataInputStream): String {
+        val len = dis.readInt()
+        if (len < 0 || len > MAX_DECODE_STRING_BYTES) {
+            throw IOException("Invalid string length: $len")
+        }
+        if (len == 0) return ""
+        val buf = ByteArray(len)
+        dis.readFully(buf)
+        return String(buf, Charsets.UTF_8)
+    }
+}
+
 /**
  * Application-scoped in-memory cache + warm WebSocket pool (60s idle TTL)
  * + persistent per-host/per-session drafts + editable/deletable/steerable send queue.
@@ -467,6 +1116,7 @@ object ChatSessionStore {
     private const val OPTIMISTIC_RUNNING_GRACE_MS = 22_000L
     private const val MAX_OPTIMISTIC_RECONCILE_RETRIES = 2
     private const val MAX_PENDING_WS_SENDS = 32
+    private const val TAIL_PERSIST_THROTTLE_MS = 3_000L
     /** Wait budget (10s) after WS send before falling back to HTTP with the SAME client_msg_id. */
     const val WS_SEND_HTTP_FALLBACK_TIMEOUT_MS = 10_000L
 
@@ -479,6 +1129,9 @@ object ChatSessionStore {
     }
     private val reconcileExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "agy-opt-reconcile").apply { isDaemon = true }
+    }
+    private val diskCacheExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "agy-chat-disk-cache").apply { isDaemon = true }
     }
 
     private val draftUnsupportedHostEpochs = ConcurrentHashMap<String, Long>()
@@ -1523,6 +2176,10 @@ object ChatSessionStore {
         var historyHasMoreNewer: Boolean = false
         var baselineStaleAfterHistoryExit: Boolean = false
         var initialized: Boolean = false
+        var hydratedFromDiskCache: Boolean = false
+        @Volatile
+        var diskHydrationInFlight: Boolean = false
+        var lastTailPersistAtMs: Long = 0L
         var pendingQuestion: AgyPendingQuestion? = null
         var pendingAuthPrompt: PendingAuthPrompt? = null
         var contextStats: AgyContextStats? = null
@@ -2617,20 +3274,7 @@ object ChatSessionStore {
         text: String,
         steer: Boolean
     ): OptimisticPrompt {
-        // Never calibrate optimistic baseline against a deep-history around_seq slice;
-        // defer calibration until the authoritative tail snapshot lands.
-        val canTrustItems = !isViewingDeepHistory(session) && !session.baselineStaleAfterHistoryExit
-        val baselineKnown = canTrustItems &&
-            session.initialized &&
-            (session.conversationId.isNotBlank() || session.items.isNotEmpty())
-        val baselineSeq = if (baselineKnown) (session.items.maxOfOrNull { it.seq } ?: -1) else -1
-        return OptimisticPrompt(
-            text = text,
-            status = "sending",
-            isSteer = steer,
-            baselineLastSeq = baselineSeq,
-            baselineKnown = baselineKnown
-        )
+        return ChatIncrementalSyncLogic.createOptimisticPrompt(session, text, steer)
     }
 
     /** Immediately sends text (normal Enter or Alt+M steer) with strict HostTag isolation. */
@@ -3183,12 +3827,13 @@ object ChatSessionStore {
         }
         if (!session.initialized && session.items.isNotEmpty()) {
             session.initialized = true
+            session.hydratedFromDiskCache = false
         }
         return toAdd.size
     }
 
     fun isViewingDeepHistory(session: WarmSession): Boolean {
-        return session.historyWindowMode.equals("around_seq", ignoreCase = true) && session.historyHasMoreNewer
+        return ChatIncrementalSyncLogic.isViewingDeepHistory(session)
     }
 
     fun enterAroundSeqWindow(session: WarmSession, snap: ChatSnapshot) {
@@ -3200,6 +3845,7 @@ object ChatSessionStore {
         session.historyHasMoreNewer = snap.hasMoreNewer
         session.baselineStaleAfterHistoryExit = false
         session.initialized = true
+        session.hydratedFromDiskCache = false
     }
 
     fun exitAroundSeqWindow(session: WarmSession, tailSnap: ChatSnapshot? = null) {
@@ -3207,6 +3853,7 @@ object ChatSessionStore {
         session.historyWindowMode = ""
         session.historyAnchorSeq = 0
         session.historyHasMoreNewer = false
+        session.hydratedFromDiskCache = false
         if (tailSnap != null) {
             session.baselineStaleAfterHistoryExit = false
             // Force full tail replacement rather than merging deep-history items with tail items.
@@ -3219,6 +3866,111 @@ object ChatSessionStore {
             session.baselineStaleAfterHistoryExit = true
             session.items.clear()
             session.hasMore = false
+        }
+    }
+
+    /**
+     * Asynchronously pre-hydrates a cold `WarmSession` from encrypted `CHAT_TAIL` disk cache.
+     * Captures `(hostTag, keyEpoch, hostGen)` before reading and re-verifies the full 4-way gate
+     * + `!initialized` on the main thread before mutating `session`. NEVER calls `applySnapshot()`
+     * and strictly preserves `initialized = false`, `needsStateResync = true`, `hydratedFromDiskCache = true`.
+     */
+    fun hydrateFromDiskCacheAsync(session: WarmSession, hostTag: HostTag) {
+        val convId = session.conversationId.trim()
+        if (convId.isEmpty()) return
+        if (session.initialized || session.hydratedFromDiskCache || session.items.isNotEmpty()) return
+        if (isViewingDeepHistory(session) || session.baselineStaleAfterHistoryExit) return
+        if (session.diskHydrationInFlight) return
+
+        val app = AgyChatApp.instance
+        if (hostTag.hostId != session.hostId ||
+            app.getActiveHostId() != hostTag.hostId ||
+            app.currentHostEpoch() != hostTag.epoch
+        ) {
+            return
+        }
+        if (!app.cachePrivacyConfig.isDiskAllowed(hostTag.hostId)) return
+
+        val guard = DiskHydrationGuard(
+            hostTag = hostTag,
+            keyEpoch = app.cacheCrypto.currentKeyEpoch,
+            hostGen = app.encryptedSnapshotCache.currentHostGen(hostTag.hostId)
+        )
+        session.diskHydrationInFlight = true
+        diskCacheExecutor.execute {
+            val payload = runCatching {
+                ChatIncrementalSyncLogic.readTailSnapshot(
+                    cache = app.encryptedSnapshotCache,
+                    hostTag = hostTag,
+                    conversationId = convId
+                )
+            }.getOrNull()
+            mainHandler.post {
+                session.diskHydrationInFlight = false
+                if (payload == null) return@post
+                val active = resolveActiveSession(session)
+                val stillTracked = synchronized(sessionsLock) { sessions[active.key] === active }
+                if (!stillTracked) return@post
+                val applied = ChatIncrementalSyncLogic.applyDiskHydration(
+                    session = active,
+                    payload = payload,
+                    guard = guard,
+                    currentHostId = app.getActiveHostId(),
+                    currentHostEpoch = app.currentHostEpoch(),
+                    currentHostGen = app.encryptedSnapshotCache.currentHostGen(guard.hostTag.hostId),
+                    currentKeyEpoch = app.cacheCrypto.currentKeyEpoch,
+                    isDiskAllowed = app.cachePrivacyConfig.isDiskAllowed(guard.hostTag.hostId)
+                )
+                if (applied) {
+                    active.listener?.onSessionUpdated(active, isIncremental = false)
+                }
+            }
+        }
+    }
+
+    /**
+     * Asynchronously persists the authoritative tail window (`<= 40` items) into encrypted
+     * `CHAT_TAIL` storage guarded by `EncryptedSnapshotCache.captureWriteGuard(hostTag)`.
+     */
+    fun persistTailSnapshotAsync(session: WarmSession, force: Boolean = false) {
+        if (!session.initialized || session.hydratedFromDiskCache) return
+        if (isViewingDeepHistory(session) || session.baselineStaleAfterHistoryExit) return
+        val convId = session.conversationId.trim()
+        if (convId.isEmpty() || session.items.isEmpty()) return
+
+        val now = System.currentTimeMillis()
+        if (!force && now - session.lastTailPersistAtMs < TAIL_PERSIST_THROTTLE_MS) return
+
+        val app = AgyChatApp.instance
+        if (app.getActiveHostId() != session.hostId) return
+        if (!app.cachePrivacyConfig.isDiskAllowed(session.hostId)) return
+
+        val hostTag = HostTag(session.hostId, app.currentHostEpoch())
+        val writeGuard = app.encryptedSnapshotCache.captureWriteGuard(hostTag)
+        val totalItems = session.items.size
+        val trimmed = totalItems > ChatIncrementalSyncLogic.MAX_PERSISTED_TAIL_ITEMS
+        val tailCopy = if (trimmed) {
+            session.items.takeLast(ChatIncrementalSyncLogic.MAX_PERSISTED_TAIL_ITEMS)
+        } else {
+            session.items.toList()
+        }
+        val payload = CachedChatTailPayload(
+            conversationId = convId,
+            title = session.title,
+            hasMore = session.hasMore || trimmed,
+            items = tailCopy,
+            provider = session.provider
+        )
+        session.lastTailPersistAtMs = now
+        diskCacheExecutor.execute {
+            runCatching {
+                ChatIncrementalSyncLogic.persistTailSnapshot(
+                    cache = app.encryptedSnapshotCache,
+                    hostTag = hostTag,
+                    payload = payload,
+                    writeGuard = writeGuard
+                )
+            }
         }
     }
 
@@ -3825,76 +4577,27 @@ object ChatSessionStore {
             session.baselineStaleAfterHistoryExit = false
         }
         val preserveDeepHistory = isViewingDeepHistory(session) && !snapCleared && !promotedFromBlank
-        // While awaiting authoritative HTTP tail after exiting deep history (e.g. send-from-history),
-        // refuse ordinary WS/reconcile tail frames from overwriting items or prematurely clearing the
-        // stale-baseline guard; only an authoritative tail reset (or snapCleared/promotedFromBlank) unlocks it.
         val awaitingAuthoritativeTail = session.baselineStaleAfterHistoryExit &&
             !authoritativeTailReset &&
             !snapCleared &&
             !promotedFromBlank
-        val incremental: Boolean
-        val canMergeReconnectSnapshot = !preserveDeepHistory &&
-            !awaitingAuthoritativeTail &&
-            !authoritativeTailReset &&
-            session.initialized &&
-            snap.type == "snapshot" &&
-            !fromReconcile &&
-            !promotedFromBlank &&
-            !snapCleared &&
-            session.items.isNotEmpty() &&
-            snap.items.isNotEmpty()
-        if (preserveDeepHistory || awaitingAuthoritativeTail) {
-            // Deep history window (around_seq) or pending authoritative tail exit:
-            // keep metadata synced but do NOT let live WS/reconcile overwrite items or clear stale guard.
-            incremental = true
-        } else if (canMergeReconnectSnapshot) {
-            // Preserve older paginated items ONLY when snap overlaps existing items (no offline gap).
-            val firstSnapSeq = snap.items.first().seq
-            val lastLocalSeq = session.items.last().seq
-            val preservedOlder = if (firstSnapSeq <= lastLocalSeq) {
-                session.items.filter { it.seq < firstSnapSeq }
-            } else {
-                emptyList()
-            }
-            if (preservedOlder.isNotEmpty()) {
-                val merged = ArrayList<AgyChatItem>(preservedOlder.size + snap.items.size)
-                merged.addAll(preservedOlder)
-                merged.addAll(snap.items)
-                session.items.clear()
-                session.items.addAll(merged)
-                incremental = true
-            } else {
-                session.items.clear()
-                session.items.addAll(snap.items)
-                session.hasMore = snap.hasMore
-                incremental = false
-            }
-        } else if (authoritativeTailReset || !session.initialized || (snap.type == "snapshot" && !fromReconcile) || promotedFromBlank || snapCleared) {
-            if (authoritativeTailReset || promotedFromBlank || snapCleared) {
-                session.baselineStaleAfterHistoryExit = false
-            }
-            session.items.clear()
-            session.items.addAll(snap.items)
-            session.hasMore = snap.hasMore
-            session.initialized = true
-            incremental = false
-        } else {
-            val idxById = HashMap<String, Int>(session.items.size)
-            for (i in session.items.indices) {
-                idxById[session.items[i].id] = i
-            }
-            for (incoming in snap.items) {
-                val idx = idxById[incoming.id]
-                if (idx != null) {
-                    session.items[idx] = incoming
-                } else {
-                    session.items.add(incoming)
-                }
-            }
-            if (!snap.hasMore) {
-                session.hasMore = false
-            }
-            incremental = true
+        val incremental = ChatIncrementalSyncLogic.applyNetworkSnapshotItems(
+            session = session,
+            snap = snap,
+            fromReconcile = fromReconcile,
+            authoritativeTailReset = authoritativeTailReset,
+            promotedFromBlank = promotedFromBlank,
+            snapCleared = snapCleared
+        )
+        if (!preserveDeepHistory && !awaitingAuthoritativeTail && !snapCleared &&
+            session.initialized && session.items.isNotEmpty()
+        ) {
+            val forcePersist = !wasInitialized ||
+                snap.type == "snapshot" ||
+                snap.incremental ||
+                snap.fullResetRequired ||
+                snap.runState != "running"
+            persistTailSnapshotAsync(session, force = forcePersist)
         }
 
         if (snap.hasServerDraft) {

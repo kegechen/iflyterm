@@ -9,7 +9,14 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.LruCache
 import androidx.core.content.FileProvider
+import io.qzz.ifly.agychat.cache.CacheLookupResult
+import io.qzz.ifly.agychat.cache.CachePrivacyConfig
+import io.qzz.ifly.agychat.cache.CachePrivacyMode
+import io.qzz.ifly.agychat.cache.CacheSensitivityGuard
+import io.qzz.ifly.agychat.cache.CacheVariant
+import io.qzz.ifly.agychat.cache.ContentCategory
 import io.qzz.ifly.agychat.data.AgyApiClient
+import io.qzz.ifly.agychat.data.ConditionalFileResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -25,6 +32,7 @@ import java.io.InputStream
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class PreparedUploadImage(
     val bytes: ByteArray,
@@ -33,9 +41,84 @@ data class PreparedUploadImage(
 )
 
 /**
+ * Pure-JVM cache decision helpers for [ChatImageHelper] (L1 sizing, resolution-bucket key
+ * isolation, and server thumbnail variant routing). Zero Android runtime dependencies.
+ */
+object ChatImageCacheLogic {
+    const val MIN_L1_THUMB_CACHE_BYTES: Int = 4 * 1024 * 1024
+    const val MAX_L1_THUMB_CACHE_BYTES: Int = 16 * 1024 * 1024
+
+    /**
+     * Computes L1 thumbnail LruCache budget: 1/12 of JVM max heap, clamped to [4 MiB, 16 MiB].
+     */
+    fun computeL1ThumbCacheBudgetBytes(maxHeapBytes: Long): Int {
+        if (maxHeapBytes <= 0L) return MIN_L1_THUMB_CACHE_BYTES
+        val twelfth = maxHeapBytes / 12L
+        return twelfth.coerceIn(MIN_L1_THUMB_CACHE_BYTES.toLong(), MAX_L1_THUMB_CACHE_BYTES.toLong()).toInt()
+    }
+
+    /**
+     * Normalizes requested [maxSidePx] into discrete resolution buckets so 144px list icons
+     * never pollute 360px grid cells or 420px chat bubbles.
+     */
+    fun resolveResolutionBucketPx(maxSidePx: Int): Int {
+        val px = maxSidePx.coerceAtLeast(1)
+        return when {
+            px <= 144 -> 144
+            px <= 360 -> 360
+            px <= 420 -> 420
+            px <= 480 -> 480
+            else -> px.coerceAtMost(2560)
+        }
+    }
+
+    /**
+     * Builds resolution-isolated L1 Bitmap cache key: `"$hostId|$remotePath|$bucketPx"`.
+     */
+    fun buildThumbCacheKey(hostId: String, remotePath: String, maxSidePx: Int): String {
+        val bucket = resolveResolutionBucketPx(maxSidePx)
+        return "$hostId|$remotePath|$bucket"
+    }
+
+    /**
+     * Selects the server `?thumb=` variant tier matching [maxSidePx].
+     */
+    fun selectPreferredThumbVariant(maxSidePx: Int): CacheVariant {
+        val px = maxSidePx.coerceAtLeast(1)
+        return when {
+            px <= 144 -> CacheVariant.THUMB_144
+            px <= 360 -> CacheVariant.THUMB_360
+            else -> CacheVariant.THUMB_480
+        }
+    }
+
+    /**
+     * Resolves which [CacheVariant] bucket a thumbnail HTTP 200 response may be stored into:
+     * - When `X-iFlyTerm-Thumb` matches [requestedVariant.thumbPx], stores into [requestedVariant].
+     * - When `X-iFlyTerm-Thumb` is absent (`responseThumbPx == 0`), the server fell back to streaming
+     *   the full original (e.g., WebP/GIF/oversize); only store into [CacheVariant.ORIG] (NEVER
+     *   pollute a `THUMB_*` bucket without matching `X-iFlyTerm-Thumb`).
+     * - When `X-iFlyTerm-Thumb` carries a different valid tier, routes to that exact tier; otherwise
+     *   returns `null` (do not store).
+     */
+    fun resolveStorageVariantForThumbResponse(
+        requestedVariant: CacheVariant,
+        responseThumbPx: Int
+    ): CacheVariant? {
+        if (responseThumbPx == 0) {
+            return CacheVariant.ORIG
+        }
+        if (requestedVariant.isThumb && responseThumbPx == requestedVariant.thumbPx) {
+            return requestedVariant
+        }
+        return CacheVariant.fromThumbPx(responseThumbPx)
+    }
+}
+
+/**
  * Handles mobile image preparation (safe downscaling without OOM), prompt formatting for
  * multimodal CLI agents (agy / claude / codex / pi), user bubble parsing, and host-scoped
- * thumbnail caching.
+ * thumbnail caching backed by [io.qzz.ifly.agychat.cache.LocalContentCache].
  */
 object ChatImageHelper {
     private const val MAX_DIMENSION = 2048
@@ -49,10 +132,42 @@ object ChatImageHelper {
     private val pastedFileNameRe = Regex("""^pasted_([0-9a-f]{16})_[0-9a-f]{8}\.[a-z0-9]+$""")
 
     private val attachedImageLineRe = Regex("""^\[附图路径:\s*(.+?)]\s*$""")
+    private val privacyListenerRegistered = AtomicBoolean(false)
 
-    // 8 MiB host-scoped thumbnail cache keyed by "hostId|remotePath".
-    private val thumbCache = object : LruCache<String, Bitmap>(8 * 1024 * 1024) {
+    // L1 Bitmap cache: 1/12 of heap capped at 16 MiB, keyed by "hostId|remotePath|bucketPx".
+    private val thumbCache = object : LruCache<String, Bitmap>(
+        ChatImageCacheLogic.computeL1ThumbCacheBudgetBytes(Runtime.getRuntime().maxMemory())
+    ) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
+
+    private val privacyListener = object : CachePrivacyConfig.Listener {
+        override fun onPrivacyConfigChanged(
+            previousMode: CachePrivacyMode,
+            newMode: CachePrivacyMode,
+            newQuotaBytes: Long
+        ) {
+            if (newMode == CachePrivacyMode.DISABLED) {
+                clearAllThumbnails()
+            }
+        }
+    }
+
+    private fun ensurePrivacyListenerRegistered() {
+        if (privacyListenerRegistered.get()) return
+        val app = runCatching { AgyChatApp.instance }.getOrNull() ?: return
+        if (privacyListenerRegistered.compareAndSet(false, true)) {
+            runCatching { app.cachePrivacyConfig.addListener(privacyListener) }
+        }
+    }
+
+    private fun isMemoryCachingAllowed(hostId: String): Boolean {
+        val app = runCatching { AgyChatApp.instance }.getOrNull() ?: return true
+        return runCatching { app.cachePrivacyConfig.isMemoryAllowed(hostId) }.getOrDefault(true)
+    }
+
+    fun clearAllThumbnails() {
+        thumbCache.evictAll()
     }
 
     fun clearHostThumbnails(hostId: String) {
@@ -63,45 +178,268 @@ object ChatImageHelper {
         }
     }
 
-    fun getCachedThumbnail(hostId: String, remotePath: String): Bitmap? =
-        thumbCache.get("$hostId|$remotePath")
+    fun clearPathThumbnails(hostId: String, remotePath: String) {
+        if (hostId.isBlank() || remotePath.isBlank()) return
+        val prefix = "$hostId|$remotePath|"
+        for (k in thumbCache.snapshot().keys) {
+            if (k.startsWith(prefix)) thumbCache.remove(k)
+        }
+    }
+
+    fun getCachedThumbnail(
+        hostId: String,
+        remotePath: String,
+        maxSidePx: Int = 420
+    ): Bitmap? {
+        ensurePrivacyListenerRegistered()
+        if (hostId.isBlank() || remotePath.isBlank()) return null
+        if (!isMemoryCachingAllowed(hostId)) {
+            clearHostThumbnails(hostId)
+            return null
+        }
+        val key = ChatImageCacheLogic.buildThumbCacheKey(hostId, remotePath, maxSidePx)
+        return thumbCache.get(key)
+    }
 
     suspend fun loadRemoteThumbnail(
         api: AgyApiClient,
         hostTag: HostTag,
         remotePath: String,
-        maxSidePx: Int = 420
+        maxSidePx: Int = 420,
+        knownMtimeMs: Long = -1L,
+        knownSizeBytes: Long = -1L
     ): Bitmap? {
-        val key = "${hostTag.hostId}|$remotePath"
-        thumbCache.get(key)?.let { return it }
+        ensurePrivacyListenerRegistered()
+        if (hostTag.hostId.isBlank() || remotePath.isBlank()) return null
+
+        val l1Key = ChatImageCacheLogic.buildThumbCacheKey(hostTag.hostId, remotePath, maxSidePx)
+        val allowMemory = isMemoryCachingAllowed(hostTag.hostId)
+        if (!allowMemory) {
+            clearHostThumbnails(hostTag.hostId)
+        } else {
+            thumbCache.get(l1Key)?.let { return it }
+        }
+
+        val app = runCatching { AgyChatApp.instance }.getOrNull()
+        val contentCache = app?.localContentCache
+        val preferredThumb = ChatImageCacheLogic.selectPreferredThumbVariant(maxSidePx)
+        val sensitive = CacheSensitivityGuard.isSensitivePath(remotePath)
+
         return withContext(Dispatchers.IO) {
-            val raw = runCatching {
-                val baos = ByteArrayOutputStream()
-                var written = 0
-                val cappedOut = object : java.io.OutputStream() {
-                    override fun write(b: Int) {
-                        if (written >= MAX_THUMB_FETCH_BYTES) throw IOException("thumb_too_large")
-                        baos.write(b)
-                        written++
-                    }
-                    override fun write(b: ByteArray, off: Int, len: Int) {
-                        if (written + len > MAX_THUMB_FETCH_BYTES) throw IOException("thumb_too_large")
-                        baos.write(b, off, len)
-                        written += len
+            // 1. Check unified encrypted LocalContentCache: ORIG first (zero network reuse), then preferred THUMB_*.
+            if (contentCache != null && allowMemory && !sensitive) {
+                val origHit = contentCache.lookup(
+                    hostTag = hostTag,
+                    remotePath = remotePath,
+                    variant = CacheVariant.ORIG,
+                    knownSizeBytes = knownSizeBytes,
+                    knownMtimeMs = knownMtimeMs,
+                    categoryOverride = ContentCategory.STATIC_MEDIA
+                )
+                if (origHit is CacheLookupResult.Hit) {
+                    val bytes = contentCache.readDecryptedBytes(origHit)
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        val bmp = decodeOrientedBitmap(bytes, maxSidePx) ?: decodeSampledBitmap(bytes, maxSidePx)
+                        if (bmp != null) {
+                            if (isMemoryCachingAllowed(hostTag.hostId)) {
+                                thumbCache.put(l1Key, bmp)
+                            }
+                            if (!origHit.fresh) {
+                                revalidateThumbnailAsync(api, hostTag, remotePath, origHit)
+                            }
+                            return@withContext bmp
+                        }
                     }
                 }
-                api.downloadFile(
+
+                val bestHit = contentCache.lookupBestForThumbnail(
+                    hostTag = hostTag,
                     remotePath = remotePath,
-                    outputFactory = { _, _ -> cappedOut },
-                    onProgress = { _, _ -> },
-                    hostTag = hostTag
+                    preferredThumb = preferredThumb,
+                    knownSizeBytes = knownSizeBytes,
+                    knownMtimeMs = knownMtimeMs
                 )
-                baos.toByteArray()
+                if (bestHit is CacheLookupResult.Hit) {
+                    val bytes = contentCache.readDecryptedBytes(bestHit)
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        val bmp = decodeOrientedBitmap(bytes, maxSidePx) ?: decodeSampledBitmap(bytes, maxSidePx)
+                        if (bmp != null) {
+                            if (isMemoryCachingAllowed(hostTag.hostId)) {
+                                thumbCache.put(l1Key, bmp)
+                            }
+                            if (!bestHit.fresh) {
+                                revalidateThumbnailAsync(api, hostTag, remotePath, bestHit)
+                            }
+                            return@withContext bmp
+                        }
+                    }
+                }
+            }
+
+            // 2. Cache miss (or privacy disabled): conditional fetch with Single-Flight deduplication.
+            val fetchBlock: suspend () -> Pair<ByteArray, Boolean>? = {
+                // Re-check local cache in case a concurrent single-flight leader just populated it.
+                var existingBytes: ByteArray? = null
+                if (contentCache != null && isMemoryCachingAllowed(hostTag.hostId) && !sensitive) {
+                    val reHit = contentCache.lookupBestForThumbnail(
+                        hostTag = hostTag,
+                        remotePath = remotePath,
+                        preferredThumb = preferredThumb,
+                        knownSizeBytes = knownSizeBytes,
+                        knownMtimeMs = knownMtimeMs
+                    )
+                    if (reHit is CacheLookupResult.Hit) {
+                        existingBytes = contentCache.readDecryptedBytes(reHit)
+                    }
+                }
+                if (existingBytes != null && existingBytes.isNotEmpty()) {
+                    existingBytes to false
+                } else {
+                    val writeGuard = contentCache?.captureWriteGuard(hostTag)
+                    val baos = ByteArrayOutputStream()
+                    val res = api.fetchFileConditional(
+                        remotePath = remotePath,
+                        hostTag = hostTag,
+                        output = baos,
+                        ifNoneMatch = null,
+                        thumbPx = preferredThumb.thumbPx,
+                        maxBytes = MAX_THUMB_FETCH_BYTES.toLong()
+                    )
+                    when (res) {
+                        is ConditionalFileResult.GoneOrForbidden -> {
+                            contentCache?.evictOnGoneOrForbidden(hostTag, remotePath)
+                            clearPathThumbnails(hostTag.hostId, remotePath)
+                            null
+                        }
+                        is ConditionalFileResult.Ok -> {
+                            val bytes = baos.toByteArray()
+                            if (res.noCache || sensitive) {
+                                contentCache?.evictAllVariants(hostTag, remotePath)
+                                clearPathThumbnails(hostTag.hostId, remotePath)
+                                if (bytes.isEmpty() || res.truncated) null else (bytes to true)
+                            } else {
+                                if (bytes.isNotEmpty() && !res.truncated && contentCache != null && isMemoryCachingAllowed(hostTag.hostId)) {
+                                    val targetVariant = ChatImageCacheLogic.resolveStorageVariantForThumbResponse(
+                                        requestedVariant = preferredThumb,
+                                        responseThumbPx = res.thumbPx
+                                    )
+                                    if (targetVariant != null) {
+                                        contentCache.putBytes(
+                                            hostTag = hostTag,
+                                            remotePath = remotePath,
+                                            bytes = bytes,
+                                            variant = targetVariant,
+                                            etag = res.etag,
+                                            remoteMtimeMs = res.mtimeMs.coerceAtLeast(0L),
+                                            contentType = res.contentType,
+                                            truncated = res.truncated,
+                                            expectedContentLength = res.contentLength,
+                                            noCacheHeader = res.noCache,
+                                            responseThumbPx = if (res.thumbPx > 0) res.thumbPx else null,
+                                            requireThumbHeaderForThumbVariant = targetVariant.isThumb,
+                                            writeGuard = writeGuard
+                                        )
+                                    }
+                                }
+                                if (bytes.isEmpty() || res.truncated) null else (bytes to false)
+                            }
+                        }
+                        is ConditionalFileResult.NotModified,
+                        is ConditionalFileResult.Error -> null
+                    }
+                }
+            }
+
+            val fetched = runCatching {
+                if (contentCache != null) {
+                    contentCache.singleFlight(hostTag, remotePath, preferredThumb) { fetchBlock() }
+                } else {
+                    fetchBlock()
+                }
             }.getOrNull() ?: return@withContext null
 
-            val bmp = decodeSampledBitmap(raw, maxSidePx) ?: return@withContext null
-            thumbCache.put(key, bmp)
+            val (raw, noCacheResp) = fetched
+            val bmp = decodeOrientedBitmap(raw, maxSidePx) ?: decodeSampledBitmap(raw, maxSidePx)
+                ?: return@withContext null
+            if (!sensitive && !noCacheResp && isMemoryCachingAllowed(hostTag.hostId)) {
+                thumbCache.put(l1Key, bmp)
+            }
             bmp
+        }
+    }
+
+    private fun revalidateThumbnailAsync(
+        api: AgyApiClient,
+        hostTag: HostTag,
+        remotePath: String,
+        staleHit: CacheLookupResult.Hit
+    ) {
+        val app = runCatching { AgyChatApp.instance }.getOrNull() ?: return
+        val contentCache = app.localContentCache
+        val variant = staleHit.entry.variant
+        val reqThumbPx = if (variant.isThumb) variant.thumbPx else 0
+        cleanupScope.launch {
+            runCatching {
+                contentCache.singleFlight(hostTag, remotePath, variant) {
+                    val writeGuard = contentCache.captureWriteGuard(hostTag)
+                    val baos = ByteArrayOutputStream()
+                    val res = api.fetchFileConditional(
+                        remotePath = remotePath,
+                        hostTag = hostTag,
+                        output = baos,
+                        ifNoneMatch = staleHit.entry.etag.ifBlank { null },
+                        thumbPx = reqThumbPx,
+                        maxBytes = MAX_THUMB_FETCH_BYTES.toLong()
+                    )
+                    when (res) {
+                        is ConditionalFileResult.NotModified -> {
+                            contentCache.markVerifiedNotModified(
+                                hostTag = hostTag,
+                                remotePath = remotePath,
+                                variant = variant,
+                                newRemoteMtimeMs = res.mtimeMs,
+                                newEtag = res.etag
+                            )
+                        }
+                        is ConditionalFileResult.GoneOrForbidden -> {
+                            contentCache.evictOnGoneOrForbidden(hostTag, remotePath)
+                            clearPathThumbnails(hostTag.hostId, remotePath)
+                        }
+                        is ConditionalFileResult.Ok -> {
+                            if (res.noCache || CacheSensitivityGuard.isSensitivePath(remotePath)) {
+                                contentCache.evictAllVariants(hostTag, remotePath)
+                                clearPathThumbnails(hostTag.hostId, remotePath)
+                            } else if (!res.truncated) {
+                                val bytes = baos.toByteArray()
+                                val targetVariant = if (variant.isThumb) {
+                                    ChatImageCacheLogic.resolveStorageVariantForThumbResponse(variant, res.thumbPx)
+                                } else {
+                                    CacheVariant.ORIG
+                                }
+                                if (bytes.isNotEmpty() && targetVariant != null) {
+                                    contentCache.putBytes(
+                                        hostTag = hostTag,
+                                        remotePath = remotePath,
+                                        bytes = bytes,
+                                        variant = targetVariant,
+                                        etag = res.etag,
+                                        remoteMtimeMs = res.mtimeMs.coerceAtLeast(0L),
+                                        contentType = res.contentType,
+                                        truncated = false,
+                                        expectedContentLength = res.contentLength,
+                                        noCacheHeader = false,
+                                        responseThumbPx = if (res.thumbPx > 0) res.thumbPx else null,
+                                        requireThumbHeaderForThumbVariant = targetVariant.isThumb,
+                                        writeGuard = writeGuard
+                                    )
+                                    clearPathThumbnails(hostTag.hostId, remotePath)
+                                }
+                            }
+                        }
+                        is ConditionalFileResult.Error -> Unit
+                    }
+                }
+            }
         }
     }
 

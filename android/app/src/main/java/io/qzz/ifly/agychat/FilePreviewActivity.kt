@@ -2,25 +2,31 @@ package io.qzz.ifly.agychat
 
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
+import android.graphics.drawable.RippleDrawable
 import android.graphics.pdf.PdfRenderer
 import android.media.AudioAttributes
+import android.media.MediaDataSource
 import android.media.MediaPlayer
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
-import android.os.Environment
 import android.os.ParcelFileDescriptor
+import android.text.TextUtils
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.MimeTypeMap
 import android.widget.FrameLayout
+import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.MediaController
@@ -38,7 +44,6 @@ import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.PagerSnapHelper
 import androidx.recyclerview.widget.RecyclerView
@@ -47,6 +52,13 @@ import io.noties.markwon.Markwon
 import io.noties.markwon.MarkwonConfiguration
 import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
 import com.google.android.material.snackbar.Snackbar
+import io.qzz.ifly.agychat.cache.CacheHitSource
+import io.qzz.ifly.agychat.cache.CacheLookupResult
+import io.qzz.ifly.agychat.cache.CacheSensitivityGuard
+import io.qzz.ifly.agychat.cache.CacheVariant
+import io.qzz.ifly.agychat.cache.ContentCategory
+import io.qzz.ifly.agychat.cache.LocalContentCache
+import io.qzz.ifly.agychat.data.ConditionalFileResult
 import io.qzz.ifly.agychat.data.DownloadTaskStore
 import io.qzz.ifly.agychat.databinding.ActivityFilePreviewBinding
 import kotlinx.coroutines.CancellationException
@@ -62,13 +74,119 @@ import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.util.Collections
 import java.util.Locale
-import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Pure-JVM decision helpers for [FilePreviewActivity] SWR cache flow, anti-truncation ORIG gate,
+ * and 304/200/403-404 revalidation routing. Strictly zero Android runtime dependencies.
+ */
+object FilePreviewCacheLogic {
+    enum class InitialLoadAction {
+        SHOW_FRESH_CACHE_NO_NET,
+        SHOW_STALE_CACHE_AND_REVALIDATE,
+        FETCH_FROM_NETWORK
+    }
+
+    enum class SwrRevalidateAction {
+        SILENT_MARK_VERIFIED,
+        SHOW_UPDATE_BANNER,
+        APPLY_IMMEDIATELY,
+        EVICT_AND_SHOW_GONE,
+        KEEP_CURRENT_ON_ERROR
+    }
+
+    fun decideInitialLoad(hit: CacheLookupResult?, forceRefresh: Boolean): InitialLoadAction {
+        if (forceRefresh) return InitialLoadAction.FETCH_FROM_NETWORK
+        return when (hit) {
+            is CacheLookupResult.Hit -> if (hit.fresh) {
+                InitialLoadAction.SHOW_FRESH_CACHE_NO_NET
+            } else {
+                InitialLoadAction.SHOW_STALE_CACHE_AND_REVALIDATE
+            }
+            else -> InitialLoadAction.FETCH_FROM_NETWORK
+        }
+    }
+
+    fun decideSwrOutcome(result: ConditionalFileResult, isManualRefresh: Boolean): SwrRevalidateAction {
+        return when (result) {
+            is ConditionalFileResult.NotModified -> SwrRevalidateAction.SILENT_MARK_VERIFIED
+            is ConditionalFileResult.Ok -> if (isManualRefresh) {
+                SwrRevalidateAction.APPLY_IMMEDIATELY
+            } else {
+                SwrRevalidateAction.SHOW_UPDATE_BANNER
+            }
+            is ConditionalFileResult.GoneOrForbidden -> SwrRevalidateAction.EVICT_AND_SHOW_GONE
+            is ConditionalFileResult.Error -> SwrRevalidateAction.KEEP_CURRENT_ON_ERROR
+        }
+    }
+
+    /**
+     * Hard gate preventing truncated previews (e.g., >1 MB truncated text) or `X-iFlyTerm-No-Cache`
+     * responses from ever polluting the `ORIG` bucket.
+     */
+    fun shouldPersistOrig(
+        truncated: Boolean,
+        noCache: Boolean,
+        contentLength: Long,
+        writtenBytes: Long,
+        maxDiskEntryBytes: Long = LocalContentCache.MAX_DISK_ENTRY_BYTES
+    ): Boolean {
+        if (truncated || noCache) return false
+        if (writtenBytes <= 0L || writtenBytes > maxDiskEntryBytes) return false
+        if (contentLength >= 0L && writtenBytes != contentLength) return false
+        return true
+    }
+
+    fun resolveFreshnessCategory(
+        isImg: Boolean,
+        isAudio: Boolean,
+        isVideo: Boolean,
+        isPdf: Boolean,
+        remotePath: String
+    ): ContentCategory {
+        return if (isImg || isAudio || isVideo || isPdf) {
+            ContentCategory.STATIC_MEDIA
+        } else {
+            ContentCategory.fromPath(remotePath)
+        }
+    }
+}
+
+private class PreviewMemoryMediaDataSource(bytes: ByteArray) : MediaDataSource() {
+    private val lock = Any()
+    private var data: ByteArray? = bytes
+
+    override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+        if (position < 0L || offset < 0 || size < 0 || offset > buffer.size - size) {
+            throw IllegalArgumentException("Invalid readAt arguments")
+        }
+        if (size == 0) return 0
+        synchronized(lock) {
+            val arr = data ?: return -1
+            if (position >= arr.size) return -1
+            val pos = position.toInt()
+            val len = minOf(size, arr.size - pos)
+            if (len <= 0) return -1
+            System.arraycopy(arr, pos, buffer, offset, len)
+            return len
+        }
+    }
+
+    override fun getSize(): Long = synchronized(lock) { data?.size?.toLong() ?: -1L }
+
+    override fun close() {
+        synchronized(lock) {
+            data?.fill(0)
+            data = null
+        }
+    }
+}
 
 class FilePreviewActivity : AppCompatActivity() {
     companion object {
@@ -82,29 +200,42 @@ class FilePreviewActivity : AppCompatActivity() {
         const val EXTRA_GALLERY_REMOTE_PATHS = "gallery_remote_paths"
         const val EXTRA_GALLERY_LOCAL_URIS = "gallery_local_uris"
         const val EXTRA_GALLERY_INDEX = "gallery_index"
+        const val EXTRA_KNOWN_MTIME_MS = "extra_known_mtime_ms"
+        const val EXTRA_KNOWN_SIZE_BYTES = "extra_known_size_bytes"
         private const val STATE_GALLERY_INDEX = "state_gallery_index"
         private const val MAX_GALLERY_ITEMS = 24
         private const val MAX_GALLERY_PREFETCH_DISTANCE = 1
         private const val MAX_TEXT_PREVIEW_BYTES = 1024 * 1024 // 1 MB cap for smooth mobile rendering
         private const val MAX_IMAGE_PREVIEW_BYTES = 12 * 1024 * 1024 // 12 MB cap for safe image decoding
         private const val MAX_AUDIO_PREVIEW_BYTES = 50 * 1024 * 1024 // 50 MB cap for audio preview
+        private const val MAX_AUDIO_RAM_PLAYBACK_BYTES = 16 * 1024 * 1024 // 16 MB in-memory audio cap
         private const val MAX_VIDEO_PREVIEW_BYTES = 80 * 1024 * 1024 // 80 MB cap for video preview
         private const val MAX_PDF_PREVIEW_BYTES = 40 * 1024 * 1024 // 40 MB cap for PDF preview
         private const val MAX_PDF_PREVIEW_PAGES = 40
         private const val MAX_SINGLE_IMAGE_EDGE_PX = 2560
         private const val MAX_GALLERY_IMAGE_EDGE_PX = 2048
         private const val MAX_GALLERY_IMAGE_PIXELS = 4_200_000
-        private const val PREVIEW_TMP_DIR = "preview_tmp"
         private val previewCleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     }
 
-    private data class ReadResult(val bytes: ByteArray, val truncated: Boolean)
+    private data class ReadResult(
+        val bytes: ByteArray,
+        val truncated: Boolean,
+        val etag: String = "",
+        val fromCache: Boolean = false,
+        val staleHit: CacheLookupResult.Hit? = null,
+        val goneOrForbidden: Boolean = false
+    )
 
     private data class TempFileDownloadResult(
         val file: File,
         val byteSize: Long,
-        val truncated: Boolean
+        val truncated: Boolean,
+        val etag: String = "",
+        val staleHit: CacheLookupResult.Hit? = null
     )
+
+    private class RemoteGoneOrForbiddenException(val httpCode: Int, message: String) : IOException(message)
 
     private data class GalleryItem(
         val remotePath: String = "",
@@ -118,9 +249,10 @@ class FilePreviewActivity : AppCompatActivity() {
             val bitmap: android.graphics.Bitmap,
             val resolvedName: String,
             val byteSize: Long,
-            val tempFile: File?
+            val tempFile: File?,
+            val etag: String = ""
         ) : GalleryPageState()
-        data class Error(val message: String) : GalleryPageState()
+        data class Error(val message: String, val goneOrForbidden: Boolean = false) : GalleryPageState()
     }
 
     private data class ShareFileSnapshot(
@@ -144,6 +276,9 @@ class FilePreviewActivity : AppCompatActivity() {
     private var fileName: String = "文件"
     private var forceImage: Boolean = false
     private var allowQuote: Boolean = false
+    private var knownMtimeMs: Long = -1L
+    private var knownSizeBytes: Long = -1L
+    private var currentEtag: String = ""
     private var imageBaseMeta: String = ""
     private var rawText: String = ""
     private var loadedBytes: ByteArray? = null
@@ -153,10 +288,17 @@ class FilePreviewActivity : AppCompatActivity() {
     private var showMarkdownRendered: Boolean = true
     private var highlightedCache: CharSequence? = null
 
+    // Dynamic UI controls (48dp toolbar refresh, SWR update banner, 403/404 gone card)
+    private var btnPreviewRefresh: ImageButton? = null
+    private var swrUpdateBanner: LinearLayout? = null
+    private var goneStateOverlay: LinearLayout? = null
+    private var pendingSwrApplyAction: (() -> Unit)? = null
+
     // Rich media (audio / video / PDF) preview state
     private var mediaPreviewTempFile: File? = null
     private var mediaPreviewByteSize: Long = -1L
     private var audioPlayer: MediaPlayer? = null
+    private var audioDataSource: MediaDataSource? = null
     private var audioProgressJob: Job? = null
     private var audioUserSeeking: Boolean = false
     private var pdfPfd: ParcelFileDescriptor? = null
@@ -175,13 +317,62 @@ class FilePreviewActivity : AppCompatActivity() {
     private val galleryStates = HashMap<Int, GalleryPageState>()
     private val galleryLoadJobs = HashMap<Int, Job>()
     private var loadFileJob: Job? = null
+    private var swrValidateJob: Job? = null
     private val previewTempFiles = Collections.synchronizedSet(LinkedHashSet<File>())
+
+    private fun currentHostTag(): HostTag = HostTag(boundHostId, boundEpoch)
+
+    private fun createTrackedEphemeralTempFile(suffix: String): File {
+        val safeSuffix = suffix.filter { it.isLetterOrDigit() }.lowercase(Locale.ROOT).ifBlank { "tmp" }
+        val file = AgyChatApp.instance.localContentCache.createEphemeralTempFile(cacheDir, ".$safeSuffix")
+        previewTempFiles.add(file)
+        return file
+    }
 
     private fun deleteTempFileAsync(file: File?) {
         if (file == null) return
         previewTempFiles.remove(file)
         previewCleanupScope.launch {
             runCatching { file.delete() }
+        }
+    }
+
+    private fun cleanupActiveMediaResources() {
+        audioProgressJob?.cancel()
+        audioProgressJob = null
+        runCatching {
+            audioPlayer?.let { mp ->
+                if (mp.isPlaying) mp.stop()
+                mp.release()
+            }
+        }
+        audioPlayer = null
+        runCatching { audioDataSource?.close() }
+        audioDataSource = null
+        runCatching {
+            binding.videoPreviewView.setMediaController(null)
+            binding.videoPreviewView.stopPlayback()
+        }
+        val rendererToClose = pdfRenderer
+        val pfdToClose = pdfPfd
+        pdfRenderer = null
+        pdfPfd = null
+        runCatching { binding.rvPdfPages.adapter = null }
+        synchronized(pdfPageBitmaps) {
+            pdfPageBitmaps.clear()
+        }
+        val oldTemp = mediaPreviewTempFile
+        mediaPreviewTempFile = null
+        mediaPreviewByteSize = -1L
+        if (rendererToClose != null || pfdToClose != null || oldTemp != null) {
+            if (oldTemp != null) previewTempFiles.remove(oldTemp)
+            previewCleanupScope.launch {
+                pdfMutex.withLock {
+                    runCatching { rendererToClose?.close() }
+                    runCatching { pfdToClose?.close() }
+                }
+                oldTemp?.let { runCatching { it.delete() } }
+            }
         }
     }
 
@@ -203,6 +394,8 @@ class FilePreviewActivity : AppCompatActivity() {
         localUriStr = intent.getStringExtra(EXTRA_LOCAL_URI).orEmpty()
         forceImage = intent.getBooleanExtra(EXTRA_FORCE_IMAGE, false)
         allowQuote = intent.getBooleanExtra(EXTRA_ALLOW_QUOTE, false)
+        knownMtimeMs = intent.getLongExtra(EXTRA_KNOWN_MTIME_MS, -1L)
+        knownSizeBytes = intent.getLongExtra(EXTRA_KNOWN_SIZE_BYTES, -1L)
         initScopedGalleryFromIntent(savedInstanceState)
         if (hasRemoteSource()) {
             boundHostId = intent.getStringExtra(EXTRA_HOST_ID).orEmpty().ifBlank { app.getActiveHostId() }
@@ -216,8 +409,10 @@ class FilePreviewActivity : AppCompatActivity() {
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
         ThemeHelper.applySystemBars(this)
+        ThemeHelper.applyScreenSecurity(this)
         binding = ActivityFilePreviewBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        installDynamicCacheUiControls()
 
         val baseTop = binding.appBarPreview.paddingTop
         ViewCompat.setOnApplyWindowInsetsListener(binding.rootPreview) { _, insets ->
@@ -254,7 +449,7 @@ class FilePreviewActivity : AppCompatActivity() {
         binding.btnPreviewDownload.setOnClickListener { saveRemoteFileToDownloads() }
         binding.btnPreviewShare.setOnClickListener { shareCurrentFile() }
         binding.btnPreviewMore.setOnClickListener { showPreviewMoreMenu() }
-        binding.btnPreviewRetry.setOnClickListener { loadFileContent() }
+        binding.btnPreviewRetry.setOnClickListener { loadFileContent(forceRefresh = true) }
         binding.btnToggleMode.setOnClickListener {
             showMarkdownRendered = !showMarkdownRendered
             renderTextContent()
@@ -299,8 +494,259 @@ class FilePreviewActivity : AppCompatActivity() {
         if (galleryItems.size > 1) {
             setupMultiImageGallery()
         } else {
-            loadFileContent()
+            loadFileContent(forceRefresh = false)
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        ThemeHelper.applyScreenSecurity(this)
+    }
+
+    private fun installDynamicCacheUiControls() {
+        val dp = resources.displayMetrics.density
+        fun px(v: Int): Int = (v * dp).toInt()
+        val night = ThemeHelper.isNightMode(this)
+
+        // 1. Toolbar 48dp manual force-refresh button (zero bare emoji, WCAG AA dual-theme).
+        val borderlessRipple = TypedValue().also {
+            theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, it, true)
+        }.resourceId
+        val refreshBtn = ImageButton(this).apply {
+            setImageResource(R.drawable.ic_refresh)
+            setColorFilter(ContextCompat.getColor(this@FilePreviewActivity, R.color.icon_secondary))
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            contentDescription = "重新获取最新版本"
+            if (borderlessRipple != 0) setBackgroundResource(borderlessRipple)
+            setPadding(px(13), px(13), px(13), px(13))
+            visibility = if (hasRemoteSource()) View.VISIBLE else View.GONE
+            setOnClickListener { onManualForceRefresh() }
+        }
+        val insertIdx = binding.appBarPreview.indexOfChild(binding.btnPreviewDownload)
+            .takeIf { it >= 0 } ?: binding.appBarPreview.childCount
+        binding.appBarPreview.addView(
+            refreshBtn,
+            insertIdx,
+            LinearLayout.LayoutParams(px(48), px(48))
+        )
+        btnPreviewRefresh = refreshBtn
+
+        // 2. SWR non-blocking update banner directly below appBarPreview (never steals scroll pos).
+        val bannerBgColor = Color.parseColor(if (night) "#172554" else "#EFF6FF")
+        val bannerBorderColor = Color.parseColor(if (night) "#1E3A8A" else "#BFDBFE")
+        val bannerFgColor = Color.parseColor(if (night) "#93C5FD" else "#1D4ED8")
+        val bannerDrawable = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            setColor(bannerBgColor)
+            setStroke(px(1).coerceAtLeast(1), bannerBorderColor)
+        }
+        val banner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = px(44)
+            background = bannerDrawable
+            setPadding(px(12), px(2), px(4), px(2))
+            visibility = View.GONE
+        }
+        val ivBannerIcon = ImageView(this).apply {
+            setImageResource(R.drawable.ic_refresh)
+            setColorFilter(bannerFgColor)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        val tvBannerMsg = TextView(this).apply {
+            text = "文件已更新"
+            textSize = 12.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(bannerFgColor)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val btnApplyRefresh = TextView(this).apply {
+            text = "点击刷新"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            maxLines = 1
+            minimumHeight = px(44)
+            val pillFill = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 999f * dp
+                setColor(Color.parseColor("#2563EB"))
+            }
+            val pillMask = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 999f * dp
+                setColor(Color.WHITE)
+            }
+            val ripple = RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), pillFill, pillMask)
+            background = InsetDrawable(ripple, 0, px(7), 0, px(7))
+            // Restore padding AFTER setting InsetDrawable background!
+            setPadding(px(12), px(6), px(12), px(6))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                val action = pendingSwrApplyAction
+                hideSwrUpdateBanner()
+                action?.invoke()
+            }
+        }
+        val btnDismissBanner = TextView(this).apply {
+            text = "✕\uFE0E"
+            textSize = 13.5f
+            setTextColor(bannerFgColor)
+            gravity = Gravity.CENTER
+            contentDescription = "忽略本次更新提示"
+            if (borderlessRipple != 0) setBackgroundResource(borderlessRipple)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { hideSwrUpdateBanner() }
+        }
+        banner.addView(ivBannerIcon, LinearLayout.LayoutParams(px(15), px(15)).apply {
+            marginEnd = px(6)
+        })
+        banner.addView(tvBannerMsg, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = px(8)
+        })
+        banner.addView(btnApplyRefresh, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, px(44)))
+        banner.addView(btnDismissBanner, LinearLayout.LayoutParams(px(44), px(44)))
+        binding.rootPreview.addView(
+            banner,
+            1,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        swrUpdateBanner = banner
+
+        // 3. 403/404 Gone-or-Forbidden state overlay inside Body FrameLayout (hides stale preview).
+        val bodyFrame = binding.viewPreviewLoading.parent as? FrameLayout
+        if (bodyFrame != null) {
+            val goneWrap = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setBackgroundColor(ContextCompat.getColor(this@FilePreviewActivity, R.color.bg_root))
+                setPadding(px(28), px(24), px(28), px(24))
+                visibility = View.GONE
+            }
+            val ivWarn = ImageView(this).apply {
+                setImageResource(R.drawable.ic_fed_warn)
+                setColorFilter(Color.parseColor(if (night) "#FBBF24" else "#D97706"))
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
+            val tvTitle = TextView(this).apply {
+                text = "远端文件已失效或无权限"
+                textSize = 15.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(ContextCompat.getColor(this@FilePreviewActivity, R.color.text_primary))
+                gravity = Gravity.CENTER
+                setPadding(0, px(12), 0, px(6))
+            }
+            val tvSub = TextView(this).apply {
+                text = "已自动清理本机加密缓存，请确认电脑端文件是否存在或权限是否变更"
+                textSize = 12.5f
+                setTextColor(ContextCompat.getColor(this@FilePreviewActivity, R.color.text_secondary))
+                gravity = Gravity.CENTER
+                setLineSpacing(0f, 1.35f)
+            }
+            val outlineColor = ContextCompat.getColor(this, R.color.text_secondary)
+            val outlineBg = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 10f * dp
+                setColor(Color.TRANSPARENT)
+                setStroke(px(1).coerceAtLeast(1), ContextCompat.getColor(this@FilePreviewActivity, R.color.border_subtle))
+            }
+            val outlineMask = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 10f * dp
+                setColor(Color.WHITE)
+            }
+            val btnBack = TextView(this).apply {
+                text = "返回上一页"
+                textSize = 13.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(outlineColor)
+                gravity = Gravity.CENTER
+                minimumHeight = px(48)
+                background = RippleDrawable(
+                    ColorStateList.valueOf(Color.argb(32, Color.red(outlineColor), Color.green(outlineColor), Color.blue(outlineColor))),
+                    outlineBg,
+                    outlineMask
+                )
+                setPadding(px(24), px(10), px(24), px(10))
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { finish() }
+            }
+            goneWrap.addView(ivWarn, LinearLayout.LayoutParams(px(32), px(32)))
+            goneWrap.addView(tvTitle)
+            goneWrap.addView(tvSub)
+            goneWrap.addView(
+                btnBack,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = px(18)
+                }
+            )
+            bodyFrame.addView(
+                goneWrap,
+                FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            )
+            goneStateOverlay = goneWrap
+        }
+    }
+
+    private fun showSwrUpdateBanner(onApply: () -> Unit) {
+        if (isFinishing || isDestroyed) return
+        pendingSwrApplyAction = onApply
+        swrUpdateBanner?.visibility = View.VISIBLE
+    }
+
+    private fun hideSwrUpdateBanner() {
+        pendingSwrApplyAction = null
+        swrUpdateBanner?.visibility = View.GONE
+    }
+
+    private fun showGoneOrForbiddenState() {
+        if (isFinishing || isDestroyed) return
+        swrValidateJob?.cancel()
+        loadFileJob?.cancel()
+        hideSwrUpdateBanner()
+        cleanupActiveMediaResources()
+        loadedBytes = null
+        loadedTruncated = false
+        rawText = ""
+        highlightedCache = null
+        currentEtag = ""
+
+        binding.viewPreviewLoading.visibility = View.GONE
+        binding.scrollMarkdown.visibility = View.GONE
+        binding.scrollCodeVertical.visibility = View.GONE
+        binding.imagePreviewContainer.visibility = View.GONE
+        binding.audioPreviewContainer.visibility = View.GONE
+        binding.videoPreviewContainer.visibility = View.GONE
+        binding.pdfPreviewContainer.visibility = View.GONE
+        binding.btnPreviewCopy.visibility = View.GONE
+        binding.btnPreviewDownload.visibility = View.GONE
+        binding.btnPreviewShare.visibility = View.GONE
+        binding.btnToggleMode.visibility = View.GONE
+        btnPreviewRefresh?.visibility = View.GONE
+        binding.tvPreviewMeta.text = "文件不可访问"
+        goneStateOverlay?.visibility = View.VISIBLE
+    }
+
+    private fun onManualForceRefresh() {
+        if (isFinishing || isDestroyed) return
+        if (galleryItems.size > 1) {
+            hideSwrUpdateBanner()
+            ensureGalleryPageLoaded(
+                index = currentGalleryIndex,
+                forceRetry = true,
+                notifyLoading = false,
+                forceRefresh = true
+            )
+            return
+        }
+        if (remotePath.isBlank()) return
+        hideSwrUpdateBanner()
+        loadFileContent(forceRefresh = true)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -336,6 +782,8 @@ class FilePreviewActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        swrValidateJob?.cancel()
+        loadFileJob?.cancel()
         audioProgressJob?.cancel()
         audioProgressJob = null
         runCatching {
@@ -345,6 +793,8 @@ class FilePreviewActivity : AppCompatActivity() {
             }
         }
         audioPlayer = null
+        runCatching { audioDataSource?.close() }
+        audioDataSource = null
         runCatching {
             binding.videoPreviewView.setMediaController(null)
             binding.videoPreviewView.stopPlayback()
@@ -557,9 +1007,11 @@ class FilePreviewActivity : AppCompatActivity() {
 
         loadedBytes = null
         loadedTruncated = false
+        hideSwrUpdateBanner()
 
         binding.tvPreviewTitle.text = fileName
         binding.btnPreviewDownload.visibility = if (remotePath.isNotBlank()) View.VISIBLE else View.GONE
+        btnPreviewRefresh?.visibility = if (remotePath.isNotBlank()) View.VISIBLE else View.GONE
         binding.tvImageIndexBadge.text = "${index + 1} / ${galleryItems.size}"
         updateGalleryHeaderMeta(index, 1f)
 
@@ -614,30 +1066,34 @@ class FilePreviewActivity : AppCompatActivity() {
     private fun ensureGalleryPageLoaded(
         index: Int,
         forceRetry: Boolean = false,
-        notifyLoading: Boolean = false
+        notifyLoading: Boolean = false,
+        forceRefresh: Boolean = false
     ) {
         if (index !in galleryItems.indices) return
         val existing = galleryStates[index]
-        if (!forceRetry && (existing is GalleryPageState.Ready || galleryLoadJobs[index]?.isActive == true)) {
+        if (!forceRetry && !forceRefresh && (existing is GalleryPageState.Ready || galleryLoadJobs[index]?.isActive == true)) {
             return
         }
         galleryLoadJobs[index]?.cancel()
-        if (existing is GalleryPageState.Ready) {
-            deleteTempFileAsync(existing.tempFile)
-        }
-        galleryStates[index] = GalleryPageState.Loading
-        if (notifyLoading) {
-            safeNotifyGalleryItemChanged(index)
-        }
-        if (index == currentGalleryIndex) {
-            updateGalleryHeaderMeta(index, 1f)
+        val existingEtag = (existing as? GalleryPageState.Ready)?.etag.orEmpty()
+        if (!forceRefresh) {
+            if (existing is GalleryPageState.Ready) {
+                deleteTempFileAsync(existing.tempFile)
+            }
+            galleryStates[index] = GalleryPageState.Loading
+            if (notifyLoading) {
+                safeNotifyGalleryItemChanged(index)
+            }
+            if (index == currentGalleryIndex) {
+                updateGalleryHeaderMeta(index, 1f)
+            }
         }
 
         val item = galleryItems[index]
         var job: Job? = null
         job = scope.launch {
-            var downloadedTempFile: File? = null
             try {
+                var staleHitForReval: CacheLookupResult.Hit? = null
                 val ready: GalleryPageState.Ready = if (item.localUriStr.isNotBlank()) {
                     val uri = Uri.parse(item.localUriStr)
                     withContext(Dispatchers.IO) {
@@ -656,29 +1112,86 @@ class FilePreviewActivity : AppCompatActivity() {
                         GalleryPageState.Ready(bmp, resolvedName, sz, null)
                     }
                 } else {
-                    val dlRes = withContext(Dispatchers.IO) {
-                        downloadRemoteImageToTempFile(item.remotePath, MAX_IMAGE_PREVIEW_BYTES)
-                    }
-                    downloadedTempFile = dlRes.file
-                    if (dlRes.truncated) {
-                        deleteTempFileAsync(dlRes.file)
-                        downloadedTempFile = null
-                        throw IOException("图片超过 12 MB，请点击右上角下载保存后查看")
-                    }
-                    val bmp = withContext(Dispatchers.Default) {
-                        ChatImageHelper.decodeOrientedBitmapFromUri(
-                            this@FilePreviewActivity,
-                            Uri.fromFile(dlRes.file),
-                            MAX_GALLERY_IMAGE_EDGE_PX,
-                            MAX_GALLERY_IMAGE_PIXELS
+                    if (forceRefresh && existing is GalleryPageState.Ready) {
+                        // Manual force refresh for current gallery image via conditional request.
+                        val fetched = withContext(Dispatchers.IO) {
+                            fetchRemoteBytesIntoCache(
+                                srcRemotePath = item.remotePath,
+                                maxBytes = MAX_IMAGE_PREVIEW_BYTES,
+                                ifNoneMatch = existingEtag.ifBlank { null },
+                                persistOrig = true
+                            )
+                        }
+                        when (fetched) {
+                            is RemoteBytesFetchOutcome.NotModified -> {
+                                if (index == currentGalleryIndex && !isFinishing && !isDestroyed) {
+                                    Toast.makeText(this@FilePreviewActivity, "已是最新版本", Toast.LENGTH_SHORT).show()
+                                }
+                                return@launch
+                            }
+                            is RemoteBytesFetchOutcome.GoneOrForbidden -> {
+                                throw RemoteGoneOrForbiddenException(fetched.httpCode, "远端图片已失效或无权限")
+                            }
+                            is RemoteBytesFetchOutcome.Error -> {
+                                if (index == currentGalleryIndex && !isFinishing && !isDestroyed) {
+                                    Toast.makeText(this@FilePreviewActivity, "刷新失败：${fetched.message}", Toast.LENGTH_SHORT).show()
+                                }
+                                return@launch
+                            }
+                            is RemoteBytesFetchOutcome.Ok -> {
+                                if (fetched.truncated) {
+                                    throw IOException("图片超过 12 MB，请点击右上角下载保存后查看")
+                                }
+                                val bmp = withContext(Dispatchers.Default) {
+                                    ChatImageHelper.decodeOrientedBitmap(
+                                        fetched.bytes,
+                                        MAX_GALLERY_IMAGE_EDGE_PX,
+                                        MAX_GALLERY_IMAGE_PIXELS
+                                    )
+                                } ?: throw IOException("无法解码该图片格式")
+                                GalleryPageState.Ready(
+                                    bitmap = bmp,
+                                    resolvedName = item.displayName,
+                                    byteSize = fetched.bytes.size.toLong(),
+                                    tempFile = null,
+                                    etag = fetched.etag
+                                )
+                            }
+                        }
+                    } else {
+                        val readRes = withContext(Dispatchers.IO) {
+                            readRemoteBytesWithCache(
+                                srcRemotePath = item.remotePath,
+                                maxBytes = MAX_IMAGE_PREVIEW_BYTES,
+                                category = ContentCategory.STATIC_MEDIA,
+                                knownSize = -1L,
+                                knownMtime = -1L,
+                                forceRefresh = forceRefresh,
+                                persistOrig = true
+                            )
+                        }
+                        if (readRes.goneOrForbidden) {
+                            throw RemoteGoneOrForbiddenException(404, "远端图片已失效或无权限")
+                        }
+                        if (readRes.truncated) {
+                            throw IOException("图片超过 12 MB，请点击右上角下载保存后查看")
+                        }
+                        staleHitForReval = readRes.staleHit
+                        val bmp = withContext(Dispatchers.Default) {
+                            ChatImageHelper.decodeOrientedBitmap(
+                                readRes.bytes,
+                                MAX_GALLERY_IMAGE_EDGE_PX,
+                                MAX_GALLERY_IMAGE_PIXELS
+                            )
+                        } ?: throw IOException("无法解码该图片格式")
+                        GalleryPageState.Ready(
+                            bitmap = bmp,
+                            resolvedName = item.displayName,
+                            byteSize = readRes.bytes.size.toLong(),
+                            tempFile = null,
+                            etag = readRes.etag
                         )
                     }
-                    if (bmp == null) {
-                        deleteTempFileAsync(dlRes.file)
-                        downloadedTempFile = null
-                        throw IOException("无法解码该图片格式")
-                    }
-                    GalleryPageState.Ready(bmp, item.displayName, dlRes.byteSize, dlRes.file)
                 }
 
                 if (isFinishing || isDestroyed || abs(index - currentGalleryIndex) > MAX_GALLERY_PREFETCH_DISTANCE) {
@@ -693,23 +1206,30 @@ class FilePreviewActivity : AppCompatActivity() {
                     deleteTempFileAsync(prev.tempFile)
                 }
                 galleryStates[index] = ready
-                downloadedTempFile = null
                 safeNotifyGalleryItemChanged(index)
                 if (index == currentGalleryIndex) {
                     fileName = item.displayName
                     loadedBytes = null
                     loadedTruncated = false
+                    currentEtag = ready.etag
                     binding.tvPreviewTitle.text = fileName
                     updateGalleryHeaderMeta(index, 1f)
                 }
                 evictDistantGalleryCache(currentGalleryIndex)
+
+                val stale = staleHitForReval
+                if (stale != null && item.remotePath.isNotBlank()) {
+                    launchGalleryPageSwrRevalidate(index, item, stale)
+                }
             } catch (e: CancellationException) {
-                deleteTempFileAsync(downloadedTempFile)
                 throw e
             } catch (t: Throwable) {
-                deleteTempFileAsync(downloadedTempFile)
                 if (isFinishing || isDestroyed || t is HostSwitchingException) return@launch
-                galleryStates[index] = GalleryPageState.Error(t.message.orEmpty().ifBlank { "图片加载失败" })
+                val isGone = t is RemoteGoneOrForbiddenException
+                galleryStates[index] = GalleryPageState.Error(
+                    message = t.message.orEmpty().ifBlank { "图片加载失败" },
+                    goneOrForbidden = isGone
+                )
                 safeNotifyGalleryItemChanged(index)
                 if (index == currentGalleryIndex) {
                     updateGalleryHeaderMeta(index, 1f)
@@ -721,6 +1241,70 @@ class FilePreviewActivity : AppCompatActivity() {
             }
         }
         galleryLoadJobs[index] = job
+    }
+
+    private fun launchGalleryPageSwrRevalidate(
+        index: Int,
+        item: GalleryItem,
+        staleHit: CacheLookupResult.Hit
+    ) {
+        scope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                fetchRemoteBytesIntoCache(
+                    srcRemotePath = item.remotePath,
+                    maxBytes = MAX_IMAGE_PREVIEW_BYTES,
+                    ifNoneMatch = staleHit.entry.etag.ifBlank { null },
+                    persistOrig = true
+                )
+            }
+            if (isFinishing || isDestroyed) return@launch
+            when (outcome) {
+                is RemoteBytesFetchOutcome.NotModified,
+                is RemoteBytesFetchOutcome.Error -> Unit
+                is RemoteBytesFetchOutcome.GoneOrForbidden -> {
+                    galleryStates[index] = GalleryPageState.Error(
+                        message = "远端图片已失效或无权限（已清理本地缓存）",
+                        goneOrForbidden = true
+                    )
+                    safeNotifyGalleryItemChanged(index)
+                    if (index == currentGalleryIndex) {
+                        updateGalleryHeaderMeta(index, 1f)
+                    }
+                }
+                is RemoteBytesFetchOutcome.Ok -> {
+                    if (outcome.truncated) return@launch
+                    val newBmp = withContext(Dispatchers.Default) {
+                        ChatImageHelper.decodeOrientedBitmap(
+                            outcome.bytes,
+                            MAX_GALLERY_IMAGE_EDGE_PX,
+                            MAX_GALLERY_IMAGE_PIXELS
+                        )
+                    } ?: return@launch
+                    if (isFinishing || isDestroyed) return@launch
+                    val applyUpdated: () -> Unit = {
+                        if (index in galleryItems.indices && galleryItems[index].remotePath == item.remotePath) {
+                            galleryStates[index] = GalleryPageState.Ready(
+                                bitmap = newBmp,
+                                resolvedName = item.displayName,
+                                byteSize = outcome.bytes.size.toLong(),
+                                tempFile = null,
+                                etag = outcome.etag
+                            )
+                            safeNotifyGalleryItemChanged(index)
+                            if (index == currentGalleryIndex) {
+                                currentEtag = outcome.etag
+                                updateGalleryHeaderMeta(index, 1f)
+                            }
+                        }
+                    }
+                    if (index == currentGalleryIndex) {
+                        showSwrUpdateBanner(applyUpdated)
+                    } else {
+                        applyUpdated()
+                    }
+                }
+            }
+        }
     }
 
     private class ImageGalleryAdapter(
@@ -844,17 +1428,347 @@ class FilePreviewActivity : AppCompatActivity() {
         }
     }
 
-    private fun loadFileContent() {
+    private sealed class RemoteBytesFetchOutcome {
+        data class NotModified(val etag: String, val mtimeMs: Long) : RemoteBytesFetchOutcome()
+        data class Ok(
+            val bytes: ByteArray,
+            val truncated: Boolean,
+            val etag: String,
+            val mtimeMs: Long,
+            val noCache: Boolean
+        ) : RemoteBytesFetchOutcome()
+        data class GoneOrForbidden(val httpCode: Int, val message: String) : RemoteBytesFetchOutcome()
+        data class Error(val message: String) : RemoteBytesFetchOutcome()
+    }
+
+    private sealed class RemoteTempFetchOutcome {
+        data class NotModified(val etag: String, val mtimeMs: Long) : RemoteTempFetchOutcome()
+        data class Ok(
+            val file: File,
+            val byteSize: Long,
+            val truncated: Boolean,
+            val etag: String,
+            val mtimeMs: Long,
+            val noCache: Boolean
+        ) : RemoteTempFetchOutcome()
+        data class GoneOrForbidden(val httpCode: Int, val message: String) : RemoteTempFetchOutcome()
+        data class Error(val message: String) : RemoteTempFetchOutcome()
+    }
+
+    private suspend fun fetchRemoteBytesIntoCache(
+        srcRemotePath: String,
+        maxBytes: Int,
+        ifNoneMatch: String?,
+        persistOrig: Boolean
+    ): RemoteBytesFetchOutcome {
+        val app = AgyChatApp.instance
+        val cache = app.localContentCache
+        val hostTag = currentHostTag()
+        val sensitive = CacheSensitivityGuard.isSensitivePath(srcRemotePath)
+        val writeGuard = cache.captureWriteGuard(hostTag)
+        val parentJob = currentCoroutineContext()[Job]
+        val activeCallRef = AtomicReference<okhttp3.Call?>(null)
+        val cancelHandle = parentJob?.invokeOnCompletion {
+            activeCallRef.get()?.cancel()
+        }
+        return try {
+            val baos = ByteArrayOutputStream()
+            val res = app.api.fetchFileConditional(
+                remotePath = srcRemotePath,
+                hostTag = hostTag,
+                output = baos,
+                ifNoneMatch = ifNoneMatch,
+                thumbPx = 0,
+                maxBytes = maxBytes.toLong(),
+                onCallCreated = { call ->
+                    activeCallRef.set(call)
+                    if (parentJob?.isActive == false) {
+                        call.cancel()
+                    }
+                }
+            )
+            currentCoroutineContext().ensureActive()
+            when (res) {
+                is ConditionalFileResult.NotModified -> {
+                    cache.markVerifiedNotModified(
+                        hostTag = hostTag,
+                        remotePath = srcRemotePath,
+                        variant = CacheVariant.ORIG,
+                        newRemoteMtimeMs = res.mtimeMs,
+                        newEtag = res.etag
+                    )
+                    RemoteBytesFetchOutcome.NotModified(res.etag, res.mtimeMs)
+                }
+                is ConditionalFileResult.GoneOrForbidden -> {
+                    cache.evictOnGoneOrForbidden(hostTag, srcRemotePath)
+                    ChatImageHelper.clearPathThumbnails(hostTag.hostId, srcRemotePath)
+                    RemoteBytesFetchOutcome.GoneOrForbidden(res.httpCode, res.message)
+                }
+                is ConditionalFileResult.Error -> {
+                    RemoteBytesFetchOutcome.Error(res.message.ifBlank { "网络异常" })
+                }
+                is ConditionalFileResult.Ok -> {
+                    val bytes = baos.toByteArray()
+                    if (res.noCache || sensitive) {
+                        cache.evictAllVariants(hostTag, srcRemotePath)
+                        ChatImageHelper.clearPathThumbnails(hostTag.hostId, srcRemotePath)
+                    } else if (persistOrig && FilePreviewCacheLogic.shouldPersistOrig(
+                            truncated = res.truncated,
+                            noCache = res.noCache,
+                            contentLength = res.contentLength,
+                            writtenBytes = res.writtenBytes
+                        )
+                    ) {
+                        cache.putBytes(
+                            hostTag = hostTag,
+                            remotePath = srcRemotePath,
+                            bytes = bytes,
+                            variant = CacheVariant.ORIG,
+                            etag = res.etag,
+                            remoteMtimeMs = res.mtimeMs.coerceAtLeast(0L),
+                            contentType = res.contentType,
+                            truncated = false,
+                            expectedContentLength = res.contentLength,
+                            noCacheHeader = false,
+                            writeGuard = writeGuard
+                        )
+                    }
+                    RemoteBytesFetchOutcome.Ok(
+                        bytes = bytes,
+                        truncated = res.truncated,
+                        etag = res.etag,
+                        mtimeMs = res.mtimeMs,
+                        noCache = res.noCache
+                    )
+                }
+            }
+        } finally {
+            cancelHandle?.dispose()
+        }
+    }
+
+    private suspend fun fetchRemoteToEphemeralAndCache(
+        srcRemotePath: String,
+        maxBytes: Int,
+        suffix: String,
+        ifNoneMatch: String?
+    ): RemoteTempFetchOutcome {
+        val app = AgyChatApp.instance
+        val cache = app.localContentCache
+        val hostTag = currentHostTag()
+        val sensitive = CacheSensitivityGuard.isSensitivePath(srcRemotePath)
+        val writeGuard = cache.captureWriteGuard(hostTag)
+        val tmpFile = createTrackedEphemeralTempFile(suffix)
+        val parentJob = currentCoroutineContext()[Job]
+        val activeCallRef = AtomicReference<okhttp3.Call?>(null)
+        val cancelHandle = parentJob?.invokeOnCompletion {
+            activeCallRef.get()?.cancel()
+        }
+        try {
+            val res = FileOutputStream(tmpFile).use { fos ->
+                app.api.fetchFileConditional(
+                    remotePath = srcRemotePath,
+                    hostTag = hostTag,
+                    output = fos,
+                    ifNoneMatch = ifNoneMatch,
+                    thumbPx = 0,
+                    maxBytes = maxBytes.toLong(),
+                    onCallCreated = { call ->
+                        activeCallRef.set(call)
+                        if (parentJob?.isActive == false) {
+                            call.cancel()
+                        }
+                    }
+                )
+            }
+            currentCoroutineContext().ensureActive()
+            return when (res) {
+                is ConditionalFileResult.NotModified -> {
+                    deleteTempFileAsync(tmpFile)
+                    cache.markVerifiedNotModified(
+                        hostTag = hostTag,
+                        remotePath = srcRemotePath,
+                        variant = CacheVariant.ORIG,
+                        newRemoteMtimeMs = res.mtimeMs,
+                        newEtag = res.etag
+                    )
+                    RemoteTempFetchOutcome.NotModified(res.etag, res.mtimeMs)
+                }
+                is ConditionalFileResult.GoneOrForbidden -> {
+                    deleteTempFileAsync(tmpFile)
+                    cache.evictOnGoneOrForbidden(hostTag, srcRemotePath)
+                    ChatImageHelper.clearPathThumbnails(hostTag.hostId, srcRemotePath)
+                    RemoteTempFetchOutcome.GoneOrForbidden(res.httpCode, res.message)
+                }
+                is ConditionalFileResult.Error -> {
+                    deleteTempFileAsync(tmpFile)
+                    RemoteTempFetchOutcome.Error(res.message.ifBlank { "网络异常" })
+                }
+                is ConditionalFileResult.Ok -> {
+                    if (res.noCache || sensitive) {
+                        cache.evictAllVariants(hostTag, srcRemotePath)
+                        ChatImageHelper.clearPathThumbnails(hostTag.hostId, srcRemotePath)
+                    } else if (FilePreviewCacheLogic.shouldPersistOrig(
+                            truncated = res.truncated,
+                            noCache = res.noCache,
+                            contentLength = res.contentLength,
+                            writtenBytes = res.writtenBytes
+                        )
+                    ) {
+                        runCatching {
+                            FileInputStream(tmpFile).use { fis ->
+                                cache.putStream(
+                                    hostTag = hostTag,
+                                    remotePath = srcRemotePath,
+                                    input = fis,
+                                    knownPlainSize = res.writtenBytes,
+                                    variant = CacheVariant.ORIG,
+                                    etag = res.etag,
+                                    remoteMtimeMs = res.mtimeMs.coerceAtLeast(0L),
+                                    contentType = res.contentType,
+                                    truncated = false,
+                                    expectedContentLength = res.contentLength,
+                                    noCacheHeader = false,
+                                    writeGuard = writeGuard
+                                )
+                            }
+                        }
+                    }
+                    RemoteTempFetchOutcome.Ok(
+                        file = tmpFile,
+                        byteSize = res.writtenBytes,
+                        truncated = res.truncated,
+                        etag = res.etag,
+                        mtimeMs = res.mtimeMs,
+                        noCache = res.noCache
+                    )
+                }
+            }
+        } catch (t: Throwable) {
+            deleteTempFileAsync(tmpFile)
+            throw t
+        } finally {
+            cancelHandle?.dispose()
+        }
+    }
+
+    private suspend fun readRemoteBytesWithCache(
+        srcRemotePath: String,
+        maxBytes: Int,
+        category: ContentCategory,
+        knownSize: Long,
+        knownMtime: Long,
+        forceRefresh: Boolean,
+        persistOrig: Boolean
+    ): ReadResult {
+        val app = AgyChatApp.instance
+        val cache = app.localContentCache
+        val hostTag = currentHostTag()
+        val hit = if (!forceRefresh) {
+            cache.lookup(
+                hostTag = hostTag,
+                remotePath = srcRemotePath,
+                variant = CacheVariant.ORIG,
+                knownSizeBytes = knownSize,
+                knownMtimeMs = knownMtime,
+                categoryOverride = category
+            )
+        } else {
+            CacheLookupResult.Miss
+        }
+
+        when (FilePreviewCacheLogic.decideInitialLoad(hit, forceRefresh)) {
+            FilePreviewCacheLogic.InitialLoadAction.SHOW_FRESH_CACHE_NO_NET -> {
+                val h = hit as CacheLookupResult.Hit
+                val bytes = cache.readDecryptedBytes(h)
+                if (bytes != null) {
+                    val overCap = bytes.size > maxBytes
+                    val displayBytes = if (overCap) bytes.copyOf(maxBytes) else bytes
+                    return ReadResult(
+                        bytes = displayBytes,
+                        truncated = overCap,
+                        etag = h.entry.etag,
+                        fromCache = true,
+                        staleHit = null
+                    )
+                }
+            }
+            FilePreviewCacheLogic.InitialLoadAction.SHOW_STALE_CACHE_AND_REVALIDATE -> {
+                val h = hit as CacheLookupResult.Hit
+                val bytes = cache.readDecryptedBytes(h)
+                if (bytes != null) {
+                    val overCap = bytes.size > maxBytes
+                    val displayBytes = if (overCap) bytes.copyOf(maxBytes) else bytes
+                    return ReadResult(
+                        bytes = displayBytes,
+                        truncated = overCap,
+                        etag = h.entry.etag,
+                        fromCache = true,
+                        staleHit = h
+                    )
+                }
+            }
+            FilePreviewCacheLogic.InitialLoadAction.FETCH_FROM_NETWORK -> Unit
+        }
+
+        val outcome = cache.singleFlight(hostTag, srcRemotePath, CacheVariant.ORIG) {
+            fetchRemoteBytesIntoCache(
+                srcRemotePath = srcRemotePath,
+                maxBytes = maxBytes,
+                ifNoneMatch = null,
+                persistOrig = persistOrig
+            )
+        }
+        return when (outcome) {
+            is RemoteBytesFetchOutcome.Ok -> ReadResult(
+                bytes = outcome.bytes,
+                truncated = outcome.truncated,
+                etag = outcome.etag,
+                fromCache = false
+            )
+            is RemoteBytesFetchOutcome.GoneOrForbidden -> ReadResult(
+                bytes = ByteArray(0),
+                truncated = false,
+                goneOrForbidden = true
+            )
+            is RemoteBytesFetchOutcome.NotModified -> {
+                throw IOException("文件校验响应异常，请重试")
+            }
+            is RemoteBytesFetchOutcome.Error -> {
+                throw IOException(outcome.message)
+            }
+        }
+    }
+
+    private fun loadFileContent(forceRefresh: Boolean = false) {
         loadFileJob?.cancel()
-        binding.viewPreviewLoading.visibility = View.VISIBLE
-        binding.pbPreviewLoading.visibility = View.VISIBLE
-        binding.btnPreviewRetry.visibility = View.GONE
-        binding.tvLoadingHint.text = "正在读取文件内容..."
-        binding.tvLoadingHint.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
-        binding.tvPreviewMeta.text = "加载中..."
-        binding.scrollMarkdown.visibility = View.GONE
-        binding.scrollCodeVertical.visibility = View.GONE
-        binding.imagePreviewContainer.visibility = View.GONE
+        swrValidateJob?.cancel()
+        hideSwrUpdateBanner()
+        goneStateOverlay?.visibility = View.GONE
+        val hasExistingVisual = forceRefresh && (
+            binding.scrollMarkdown.visibility == View.VISIBLE ||
+                binding.scrollCodeVertical.visibility == View.VISIBLE ||
+                binding.imagePreviewContainer.visibility == View.VISIBLE ||
+                binding.audioPreviewContainer.visibility == View.VISIBLE ||
+                binding.videoPreviewContainer.visibility == View.VISIBLE ||
+                binding.pdfPreviewContainer.visibility == View.VISIBLE
+            )
+        if (!hasExistingVisual) {
+            cleanupActiveMediaResources()
+            binding.viewPreviewLoading.visibility = View.VISIBLE
+            binding.pbPreviewLoading.visibility = View.VISIBLE
+            binding.btnPreviewRetry.visibility = View.GONE
+            binding.tvLoadingHint.text = "正在读取文件内容..."
+            binding.tvLoadingHint.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
+            binding.tvPreviewMeta.text = "加载中..."
+            binding.scrollMarkdown.visibility = View.GONE
+            binding.scrollCodeVertical.visibility = View.GONE
+            binding.imagePreviewContainer.visibility = View.GONE
+            binding.audioPreviewContainer.visibility = View.GONE
+            binding.videoPreviewContainer.visibility = View.GONE
+            binding.pdfPreviewContainer.visibility = View.GONE
+        }
+
         loadFileJob = scope.launch {
             try {
                 if (remotePath.isBlank() && localUriStr.isBlank()) {
@@ -876,15 +1790,15 @@ class FilePreviewActivity : AppCompatActivity() {
                     localMime.equals("application/pdf", ignoreCase = true))
 
                 if (isAudio) {
-                    loadAudioPreview()
+                    loadAudioPreview(forceRefresh = forceRefresh, hasExistingVisual = hasExistingVisual)
                     return@launch
                 }
                 if (isVideo) {
-                    loadVideoPreview()
+                    loadVideoPreview(forceRefresh = forceRefresh, hasExistingVisual = hasExistingVisual)
                     return@launch
                 }
                 if (isPdf) {
-                    loadPdfPreview()
+                    loadPdfPreview(forceRefresh = forceRefresh, hasExistingVisual = hasExistingVisual)
                     return@launch
                 }
 
@@ -917,48 +1831,104 @@ class FilePreviewActivity : AppCompatActivity() {
                 }
 
                 val maxBytes = if (isImg) MAX_IMAGE_PREVIEW_BYTES else MAX_TEXT_PREVIEW_BYTES
-                val readRes = withContext(Dispatchers.IO) { readFileBytesCapped(maxBytes) }
-                val bytes = readRes.bytes
-                loadedBytes = bytes
-                loadedTruncated = readRes.truncated
-                binding.viewPreviewLoading.visibility = View.GONE
-
-                if (isImg) {
-                    if (readRes.truncated) {
-                        throw IOException("图片体积超过 12 MB，请点击右上角下载保存后使用系统相册查看")
+                if (forceRefresh && hasExistingVisual && remotePath.isNotBlank()) {
+                    // Manual force refresh while keeping current content visible until response arrives.
+                    val outcome = withContext(Dispatchers.IO) {
+                        fetchRemoteBytesIntoCache(
+                            srcRemotePath = remotePath,
+                            maxBytes = maxBytes,
+                            ifNoneMatch = currentEtag.ifBlank { null },
+                            persistOrig = true
+                        )
                     }
-                    val bmp = withContext(Dispatchers.Default) {
-                        ChatImageHelper.decodeOrientedBitmap(bytes, MAX_SINGLE_IMAGE_EDGE_PX)
-                    }
-                    if (bmp != null) {
-                        showImageBitmap(bmp, bytes.size.toLong())
-                        return@launch
-                    } else if (forceImage || localMime.startsWith("image/", ignoreCase = true)) {
-                        throw IOException("无法解码该图片格式")
+                    when (outcome) {
+                        is RemoteBytesFetchOutcome.NotModified -> {
+                            Toast.makeText(this@FilePreviewActivity, "已是最新版本", Toast.LENGTH_SHORT).show()
+                            return@launch
+                        }
+                        is RemoteBytesFetchOutcome.GoneOrForbidden -> {
+                            showGoneOrForbiddenState()
+                            return@launch
+                        }
+                        is RemoteBytesFetchOutcome.Error -> {
+                            Toast.makeText(this@FilePreviewActivity, "刷新失败：${outcome.message}", Toast.LENGTH_SHORT).show()
+                            return@launch
+                        }
+                        is RemoteBytesFetchOutcome.Ok -> {
+                            applyBytesPreviewPayload(
+                                bytes = outcome.bytes,
+                                truncated = outcome.truncated,
+                                etag = outcome.etag,
+                                isImg = isImg,
+                                localMime = localMime,
+                                preserveScroll = true
+                            )
+                            Toast.makeText(this@FilePreviewActivity, "已更新至最新版本", Toast.LENGTH_SHORT).show()
+                            return@launch
+                        }
                     }
                 }
 
-                val truncated = readRes.truncated
-                rawText = String(bytes, StandardCharsets.UTF_8)
-                val lineCount = rawText.count { it == '\n' } + 1
-                val ext = CodeHighlighter.extOf(fileName).uppercase(Locale.ROOT).ifBlank { "TEXT" }
-                binding.tvPreviewMeta.text = buildString {
-                    append("$ext · $lineCount 行 · ${formatSize(bytes.size.toLong())}")
-                    if (truncated) append("（已截断前 1MB）")
+                val category = FilePreviewCacheLogic.resolveFreshnessCategory(
+                    isImg = isImg,
+                    isAudio = false,
+                    isVideo = false,
+                    isPdf = false,
+                    remotePath = remotePath
+                )
+                val readRes = withContext(Dispatchers.IO) {
+                    if (remotePath.isNotBlank()) {
+                        readRemoteBytesWithCache(
+                            srcRemotePath = remotePath,
+                            maxBytes = maxBytes,
+                            category = category,
+                            knownSize = knownSizeBytes,
+                            knownMtime = knownMtimeMs,
+                            forceRefresh = forceRefresh,
+                            persistOrig = true
+                        )
+                    } else {
+                        readLocalUriBytesCapped(localUriStr, maxBytes)
+                    }
                 }
+                if (readRes.goneOrForbidden) {
+                    showGoneOrForbiddenState()
+                    return@launch
+                }
+                applyBytesPreviewPayload(
+                    bytes = readRes.bytes,
+                    truncated = readRes.truncated,
+                    etag = readRes.etag,
+                    isImg = isImg,
+                    localMime = localMime,
+                    preserveScroll = false
+                )
 
-                if (isMarkdownFile) {
-                    binding.btnToggleMode.visibility = View.VISIBLE
-                    showMarkdownRendered = true
-                } else {
-                    binding.btnToggleMode.visibility = View.GONE
-                    showMarkdownRendered = false
+                val staleHit = readRes.staleHit
+                if (staleHit != null && remotePath.isNotBlank()) {
+                    launchBytesSwrRevalidate(
+                        staleHit = staleHit,
+                        maxBytes = maxBytes,
+                        isImg = isImg,
+                        localMime = localMime
+                    )
                 }
-                renderTextContent()
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: RemoteGoneOrForbiddenException) {
+                if (!isFinishing && !isDestroyed) {
+                    showGoneOrForbiddenState()
+                }
             } catch (t: Throwable) {
                 if (isFinishing || isDestroyed || t is HostSwitchingException) return@launch
+                if (hasExistingVisual) {
+                    Toast.makeText(
+                        this@FilePreviewActivity,
+                        "刷新失败：${t.message.orEmpty().ifBlank { "网络异常" }}",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    return@launch
+                }
                 binding.viewPreviewLoading.visibility = View.VISIBLE
                 binding.pbPreviewLoading.visibility = View.GONE
                 binding.tvLoadingHint.text = "加载失败：${t.message.orEmpty().ifBlank { "无法读取文件内容" }}"
@@ -969,7 +1939,113 @@ class FilePreviewActivity : AppCompatActivity() {
         }
     }
 
-    private class PreviewCapReachedException : IOException("preview_cap_reached")
+    private suspend fun applyBytesPreviewPayload(
+        bytes: ByteArray,
+        truncated: Boolean,
+        etag: String,
+        isImg: Boolean,
+        localMime: String,
+        preserveScroll: Boolean
+    ) {
+        val savedMdScrollY = if (preserveScroll) binding.scrollMarkdown.scrollY else 0
+        val savedCodeScrollY = if (preserveScroll) binding.scrollCodeVertical.scrollY else 0
+        loadedBytes = bytes
+        loadedTruncated = truncated
+        if (etag.isNotBlank()) currentEtag = etag
+        binding.viewPreviewLoading.visibility = View.GONE
+
+        if (isImg) {
+            if (truncated) {
+                throw IOException("图片体积超过 12 MB，请点击右上角下载保存后使用系统相册查看")
+            }
+            val bmp = withContext(Dispatchers.Default) {
+                ChatImageHelper.decodeOrientedBitmap(bytes, MAX_SINGLE_IMAGE_EDGE_PX)
+            }
+            if (bmp != null) {
+                showImageBitmap(bmp, bytes.size.toLong())
+                return
+            } else if (forceImage || localMime.startsWith("image/", ignoreCase = true)) {
+                throw IOException("无法解码该图片格式")
+            }
+        }
+
+        rawText = String(bytes, StandardCharsets.UTF_8)
+        highlightedCache = null
+        val lineCount = rawText.count { it == '\n' } + 1
+        val ext = CodeHighlighter.extOf(fileName).uppercase(Locale.ROOT).ifBlank { "TEXT" }
+        binding.tvPreviewMeta.text = buildString {
+            append("$ext · $lineCount 行 · ${formatSize(bytes.size.toLong())}")
+            if (truncated) append("（已截断前 1MB）")
+        }
+
+        if (isMarkdownFile) {
+            binding.btnToggleMode.visibility = View.VISIBLE
+            if (!preserveScroll) {
+                showMarkdownRendered = true
+            }
+        } else {
+            binding.btnToggleMode.visibility = View.GONE
+            showMarkdownRendered = false
+        }
+        renderTextContent()
+        if (preserveScroll) {
+            binding.scrollMarkdown.post { binding.scrollMarkdown.scrollTo(0, savedMdScrollY) }
+            binding.scrollCodeVertical.post { binding.scrollCodeVertical.scrollTo(0, savedCodeScrollY) }
+        }
+    }
+
+    private fun launchBytesSwrRevalidate(
+        staleHit: CacheLookupResult.Hit,
+        maxBytes: Int,
+        isImg: Boolean,
+        localMime: String
+    ) {
+        swrValidateJob?.cancel()
+        val expectedPath = remotePath
+        swrValidateJob = scope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                AgyChatApp.instance.localContentCache.singleFlight(
+                    currentHostTag(),
+                    expectedPath,
+                    CacheVariant.ORIG
+                ) {
+                    fetchRemoteBytesIntoCache(
+                        srcRemotePath = expectedPath,
+                        maxBytes = maxBytes,
+                        ifNoneMatch = staleHit.entry.etag.ifBlank { null },
+                        persistOrig = true
+                    )
+                }
+            }
+            if (isFinishing || isDestroyed || remotePath != expectedPath) return@launch
+            when (outcome) {
+                is RemoteBytesFetchOutcome.NotModified,
+                is RemoteBytesFetchOutcome.Error -> Unit
+                is RemoteBytesFetchOutcome.GoneOrForbidden -> {
+                    showGoneOrForbiddenState()
+                }
+                is RemoteBytesFetchOutcome.Ok -> {
+                    val freshBytes = outcome.bytes
+                    val freshTruncated = outcome.truncated
+                    val freshEtag = outcome.etag
+                    showSwrUpdateBanner {
+                        scope.launch {
+                            runCatching {
+                                applyBytesPreviewPayload(
+                                    bytes = freshBytes,
+                                    truncated = freshTruncated,
+                                    etag = freshEtag,
+                                    isImg = isImg,
+                                    localMime = localMime,
+                                    preserveScroll = true
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     private fun showImageBitmap(bmp: android.graphics.Bitmap, byteSize: Long) {
         imageBaseMeta = if (byteSize >= 0L) {
@@ -990,88 +2066,14 @@ class FilePreviewActivity : AppCompatActivity() {
         binding.ivPreviewImage.setImageBitmap(bmp)
     }
 
-    private suspend fun readFileBytesCapped(maxBytes: Int): ReadResult =
-        readFileBytesCappedForSource(remotePath, localUriStr, maxBytes)
-
-    private suspend fun downloadRemoteCappedToStream(
-        srcRemotePath: String,
+    private suspend fun downloadSourceToEphemeralFile(
         maxBytes: Int,
-        targetOut: java.io.OutputStream
-    ): Pair<Long, Boolean> {
-        val parentJob = currentCoroutineContext()[Job]
-        val activeCallRef = AtomicReference<okhttp3.Call?>(null)
-        val cancelHandle = parentJob?.invokeOnCompletion {
-            activeCallRef.get()?.cancel()
-        }
-        var truncated = false
-        var written = 0L
-        val cappedOut = object : java.io.OutputStream() {
-            override fun write(b: Int) {
-                if (parentJob?.isActive == false) {
-                    activeCallRef.get()?.cancel()
-                    throw CancellationException("preview_download_cancelled")
-                }
-                if (written >= maxBytes) {
-                    truncated = true
-                    activeCallRef.get()?.cancel()
-                    throw PreviewCapReachedException()
-                }
-                targetOut.write(b)
-                written++
-            }
-
-            override fun write(b: ByteArray, off: Int, len: Int) {
-                if (parentJob?.isActive == false) {
-                    activeCallRef.get()?.cancel()
-                    throw CancellationException("preview_download_cancelled")
-                }
-                val remaining = (maxBytes.toLong() - written).toInt()
-                if (len > remaining) {
-                    if (remaining > 0) {
-                        targetOut.write(b, off, remaining)
-                        written += remaining
-                    }
-                    truncated = true
-                    activeCallRef.get()?.cancel()
-                    throw PreviewCapReachedException()
-                }
-                targetOut.write(b, off, len)
-                written += len
-            }
-        }
-        try {
-            AgyChatApp.instance.api.downloadFile(
-                remotePath = srcRemotePath,
-                outputFactory = { _, _ -> cappedOut },
-                onProgress = { _, _ -> },
-                onCallCreated = { call ->
-                    activeCallRef.set(call)
-                    if (parentJob?.isActive == false) {
-                        call.cancel()
-                    }
-                },
-                hostTag = HostTag(boundHostId, boundEpoch)
-            )
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: PreviewCapReachedException) {
-            // Intentionally stopped early once preview cap reached.
-        } catch (t: Throwable) {
-            currentCoroutineContext().ensureActive()
-            if (!truncated) throw t
-        } finally {
-            cancelHandle?.dispose()
-        }
-        return written to truncated
-    }
-
-    private suspend fun downloadSourceToTempFile(maxBytes: Int, suffix: String): TempFileDownloadResult {
-        val tmpDir = File(cacheDir, PREVIEW_TMP_DIR).apply { mkdirs() }
-        val safeSuffix = suffix.filter { it.isLetterOrDigit() }.lowercase(Locale.ROOT).ifBlank { "bin" }
-        val tmpFile = File(tmpDir, "media_${UUID.randomUUID().toString().replace("-", "")}.$safeSuffix")
-        previewTempFiles.add(tmpFile)
-        try {
-            if (localUriStr.isNotBlank()) {
+        suffix: String,
+        forceRefresh: Boolean
+    ): TempFileDownloadResult {
+        if (localUriStr.isNotBlank()) {
+            val tmpFile = createTrackedEphemeralTempFile(suffix)
+            try {
                 val uri = Uri.parse(localUriStr)
                 var written = 0L
                 var truncated = false
@@ -1097,19 +2099,73 @@ class FilePreviewActivity : AppCompatActivity() {
                     }
                 } ?: throw IOException("无法读取本地文件")
                 return TempFileDownloadResult(tmpFile, written, truncated)
+            } catch (t: Throwable) {
+                deleteTempFileAsync(tmpFile)
+                throw t
             }
-            if (remotePath.isNotBlank()) {
-                val (written, truncated) = FileOutputStream(tmpFile).use { fos ->
-                    downloadRemoteCappedToStream(remotePath, maxBytes, fos)
-                }
-                return TempFileDownloadResult(tmpFile, written, truncated)
-            }
-            throw IOException("未指定文件路径")
-        } catch (t: Throwable) {
-            previewTempFiles.remove(tmpFile)
-            runCatching { tmpFile.delete() }
-            throw t
         }
+        if (remotePath.isNotBlank()) {
+            val app = AgyChatApp.instance
+            val cache = app.localContentCache
+            val hostTag = currentHostTag()
+            val hit = if (!forceRefresh) {
+                cache.lookup(
+                    hostTag = hostTag,
+                    remotePath = remotePath,
+                    variant = CacheVariant.ORIG,
+                    knownSizeBytes = knownSizeBytes,
+                    knownMtimeMs = knownMtimeMs,
+                    categoryOverride = ContentCategory.STATIC_MEDIA
+                )
+            } else {
+                CacheLookupResult.Miss
+            }
+            if (hit is CacheLookupResult.Hit && !forceRefresh) {
+                val ephFile = createTrackedEphemeralTempFile(suffix)
+                val decryptedSize = try {
+                    FileOutputStream(ephFile).use { fos ->
+                        cache.readDecryptedToStream(hit, fos)
+                    }
+                } catch (_: Throwable) {
+                    -1L
+                }
+                if (decryptedSize > 0L) {
+                    return TempFileDownloadResult(
+                        file = ephFile,
+                        byteSize = decryptedSize,
+                        truncated = decryptedSize > maxBytes.toLong(),
+                        etag = hit.entry.etag,
+                        staleHit = if (hit.fresh) null else hit
+                    )
+                }
+                deleteTempFileAsync(ephFile)
+            }
+
+            val outcome = fetchRemoteToEphemeralAndCache(
+                srcRemotePath = remotePath,
+                maxBytes = maxBytes,
+                suffix = suffix,
+                ifNoneMatch = null
+            )
+            return when (outcome) {
+                is RemoteTempFetchOutcome.Ok -> TempFileDownloadResult(
+                    file = outcome.file,
+                    byteSize = outcome.byteSize,
+                    truncated = outcome.truncated,
+                    etag = outcome.etag
+                )
+                is RemoteTempFetchOutcome.GoneOrForbidden -> {
+                    throw RemoteGoneOrForbiddenException(outcome.httpCode, "远端文件已失效或无权限")
+                }
+                is RemoteTempFetchOutcome.NotModified -> {
+                    throw IOException("文件校验响应异常，请重试")
+                }
+                is RemoteTempFetchOutcome.Error -> {
+                    throw IOException(outcome.message)
+                }
+            }
+        }
+        throw IOException("未指定文件路径")
     }
 
     private fun formatMediaDuration(ms: Int): String {
@@ -1119,15 +2175,162 @@ class FilePreviewActivity : AppCompatActivity() {
         return String.format(Locale.US, "%02d:%02d", min, sec)
     }
 
-    private suspend fun loadAudioPreview() {
-        binding.tvLoadingHint.text = "正在加载音频..."
-        val ext = CodeHighlighter.extOf(fileName).ifBlank { "mp3" }
-        val res = withContext(Dispatchers.IO) { downloadSourceToTempFile(MAX_AUDIO_PREVIEW_BYTES, ext) }
-        if (res.truncated) {
+    private sealed class PreviewAudioMediaSource {
+        data class EphemeralFile(val file: File, val byteSize: Long, val etag: String, val staleHit: CacheLookupResult.Hit?) : PreviewAudioMediaSource()
+        data class EncryptedOrMemoryDs(val ds: MediaDataSource, val byteSize: Long, val etag: String, val staleHit: CacheLookupResult.Hit?) : PreviewAudioMediaSource()
+    }
+
+    private fun buildAudioSourceFromFetchedTemp(outcome: RemoteTempFetchOutcome.Ok): PreviewAudioMediaSource {
+        if (outcome.truncated) {
+            deleteTempFileAsync(outcome.file)
             throw IOException("音频体积超过 50 MB，请点击右上角下载后用系统播放器收听")
         }
-        mediaPreviewTempFile = res.file
-        mediaPreviewByteSize = res.byteSize
+        val cache = AgyChatApp.instance.localContentCache
+        val hostTag = currentHostTag()
+        // Prefer zero-plaintext ChunkedEncryptedMediaDataSource when cached on disk.
+        val encDs = if (!outcome.noCache) {
+            cache.openEncryptedMediaDataSource(hostTag, remotePath, CacheVariant.ORIG)
+        } else {
+            null
+        }
+        if (encDs != null) {
+            deleteTempFileAsync(outcome.file)
+            return PreviewAudioMediaSource.EncryptedOrMemoryDs(encDs, outcome.byteSize, outcome.etag, null)
+        }
+        if (outcome.byteSize in 1L..MAX_AUDIO_RAM_PLAYBACK_BYTES.toLong()) {
+            val bytes = runCatching { outcome.file.readBytes() }.getOrNull()
+            if (bytes != null && bytes.isNotEmpty()) {
+                deleteTempFileAsync(outcome.file)
+                return PreviewAudioMediaSource.EncryptedOrMemoryDs(
+                    PreviewMemoryMediaDataSource(bytes),
+                    bytes.size.toLong(),
+                    outcome.etag,
+                    null
+                )
+            }
+        }
+        return PreviewAudioMediaSource.EphemeralFile(outcome.file, outcome.byteSize, outcome.etag, null)
+    }
+
+    private suspend fun resolveAudioPreviewSource(ext: String, forceRefresh: Boolean): PreviewAudioMediaSource {
+        if (localUriStr.isNotBlank() || remotePath.isBlank()) {
+            val res = downloadSourceToEphemeralFile(MAX_AUDIO_PREVIEW_BYTES, ext, forceRefresh)
+            if (res.truncated) {
+                deleteTempFileAsync(res.file)
+                throw IOException("音频体积超过 50 MB，请点击右上角下载后用系统播放器收听")
+            }
+            return PreviewAudioMediaSource.EphemeralFile(res.file, res.byteSize, res.etag, res.staleHit)
+        }
+
+        val app = AgyChatApp.instance
+        val cache = app.localContentCache
+        val hostTag = currentHostTag()
+        if (!forceRefresh) {
+            val hit = cache.lookup(
+                hostTag = hostTag,
+                remotePath = remotePath,
+                variant = CacheVariant.ORIG,
+                knownSizeBytes = knownSizeBytes,
+                knownMtimeMs = knownMtimeMs,
+                categoryOverride = ContentCategory.STATIC_MEDIA
+            )
+            if (hit is CacheLookupResult.Hit) {
+                val stale = if (hit.fresh) null else hit
+                if (hit.source == CacheHitSource.DISK) {
+                    val encDs = cache.openEncryptedMediaDataSource(hostTag, remotePath, CacheVariant.ORIG)
+                    if (encDs != null) {
+                        return PreviewAudioMediaSource.EncryptedOrMemoryDs(encDs, hit.entry.plainSize, hit.entry.etag, stale)
+                    }
+                } else if (hit.source == CacheHitSource.RAM) {
+                    val bytes = hit.ramBytes
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        return PreviewAudioMediaSource.EncryptedOrMemoryDs(
+                            PreviewMemoryMediaDataSource(bytes),
+                            bytes.size.toLong(),
+                            hit.entry.etag,
+                            stale
+                        )
+                    }
+                }
+            }
+        }
+
+        val outcome = fetchRemoteToEphemeralAndCache(
+            srcRemotePath = remotePath,
+            maxBytes = MAX_AUDIO_PREVIEW_BYTES,
+            suffix = ext,
+            ifNoneMatch = null
+        )
+        return when (outcome) {
+            is RemoteTempFetchOutcome.GoneOrForbidden -> {
+                throw RemoteGoneOrForbiddenException(outcome.httpCode, "远端音频已失效或无权限")
+            }
+            is RemoteTempFetchOutcome.NotModified -> {
+                throw IOException("音频校验响应异常，请重试")
+            }
+            is RemoteTempFetchOutcome.Error -> {
+                throw IOException(outcome.message)
+            }
+            is RemoteTempFetchOutcome.Ok -> buildAudioSourceFromFetchedTemp(outcome)
+        }
+    }
+
+    private suspend fun loadAudioPreview(forceRefresh: Boolean = false, hasExistingVisual: Boolean = false) {
+        if (!hasExistingVisual) {
+            binding.tvLoadingHint.text = "正在加载音频..."
+        }
+        val ext = CodeHighlighter.extOf(fileName).ifBlank { "mp3" }
+        val resolved = if (forceRefresh && hasExistingVisual && remotePath.isNotBlank()) {
+            when (val check = withContext(Dispatchers.IO) {
+                fetchRemoteToEphemeralAndCache(
+                    srcRemotePath = remotePath,
+                    maxBytes = MAX_AUDIO_PREVIEW_BYTES,
+                    suffix = ext,
+                    ifNoneMatch = currentEtag.ifBlank { null }
+                )
+            }) {
+                is RemoteTempFetchOutcome.NotModified -> {
+                    Toast.makeText(this, "已是最新版本", Toast.LENGTH_SHORT).show()
+                    return
+                }
+                is RemoteTempFetchOutcome.GoneOrForbidden -> {
+                    showGoneOrForbiddenState()
+                    return
+                }
+                is RemoteTempFetchOutcome.Error -> {
+                    Toast.makeText(this, "刷新失败：${check.message}", Toast.LENGTH_SHORT).show()
+                    return
+                }
+                is RemoteTempFetchOutcome.Ok -> {
+                    cleanupActiveMediaResources()
+                    withContext(Dispatchers.IO) { buildAudioSourceFromFetchedTemp(check) }
+                }
+            }
+        } else {
+            withContext(Dispatchers.IO) { resolveAudioPreviewSource(ext, forceRefresh = forceRefresh) }
+        }
+        val byteSize: Long
+        val etag: String
+        val staleHit: CacheLookupResult.Hit?
+        var openedDs: MediaDataSource? = null
+        when (resolved) {
+            is PreviewAudioMediaSource.EphemeralFile -> {
+                mediaPreviewTempFile = resolved.file
+                mediaPreviewByteSize = resolved.byteSize
+                byteSize = resolved.byteSize
+                etag = resolved.etag
+                staleHit = resolved.staleHit
+            }
+            is PreviewAudioMediaSource.EncryptedOrMemoryDs -> {
+                mediaPreviewTempFile = null
+                mediaPreviewByteSize = resolved.byteSize
+                openedDs = resolved.ds
+                byteSize = resolved.byteSize
+                etag = resolved.etag
+                staleHit = resolved.staleHit
+            }
+        }
+        if (etag.isNotBlank()) currentEtag = etag
 
         val preparedMp = withContext(Dispatchers.IO) {
             var localMp: MediaPlayer? = null
@@ -1141,21 +2344,27 @@ class FilePreviewActivity : AppCompatActivity() {
                             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                             .build()
                     )
-                    setDataSource(res.file.absolutePath)
+                    when (resolved) {
+                        is PreviewAudioMediaSource.EphemeralFile -> setDataSource(resolved.file.absolutePath)
+                        is PreviewAudioMediaSource.EncryptedOrMemoryDs -> setDataSource(resolved.ds)
+                    }
                     prepare()
                 }
                 currentCoroutineContext().ensureActive()
                 mp
             } catch (t: Throwable) {
                 runCatching { localMp?.release() }
+                runCatching { openedDs?.close() }
                 throw t
             }
         }
         if (isFinishing || isDestroyed) {
             runCatching { preparedMp.release() }
+            runCatching { openedDs?.close() }
             return
         }
         audioPlayer = preparedMp
+        audioDataSource = openedDs
         val durationMs = preparedMp.duration.coerceAtLeast(0)
 
         binding.viewPreviewLoading.visibility = View.GONE
@@ -1167,7 +2376,7 @@ class FilePreviewActivity : AppCompatActivity() {
         binding.tvAudioCurrentTime.text = "00:00"
         binding.seekAudio.max = durationMs.coerceAtLeast(1)
         binding.seekAudio.progress = 0
-        binding.tvPreviewMeta.text = "${ext.uppercase(Locale.ROOT)} · ${formatMediaDuration(durationMs)} · ${formatSize(res.byteSize)}"
+        binding.tvPreviewMeta.text = "${ext.uppercase(Locale.ROOT)} · ${formatMediaDuration(durationMs)} · ${formatSize(byteSize)}"
 
         preparedMp.setOnCompletionListener {
             binding.btnAudioPlayPause.text = "重新播放"
@@ -1227,17 +2436,51 @@ class FilePreviewActivity : AppCompatActivity() {
                 delay(250L)
             }
         }
+
+        if (staleHit != null && remotePath.isNotBlank()) {
+            launchMediaSwrRevalidate(staleHit, MAX_AUDIO_PREVIEW_BYTES, ext) {
+                cleanupActiveMediaResources()
+                loadFileContent(forceRefresh = false)
+            }
+        }
     }
 
-    private suspend fun loadVideoPreview() {
-        binding.tvLoadingHint.text = "正在加载视频..."
+    private suspend fun loadVideoPreview(forceRefresh: Boolean = false, hasExistingVisual: Boolean = false) {
+        if (!hasExistingVisual) {
+            binding.tvLoadingHint.text = "正在加载视频..."
+        }
         val ext = CodeHighlighter.extOf(fileName).ifBlank { "mp4" }
-        val res = withContext(Dispatchers.IO) { downloadSourceToTempFile(MAX_VIDEO_PREVIEW_BYTES, ext) }
+        val res = if (forceRefresh && hasExistingVisual && remotePath.isNotBlank()) {
+            when (val check = withContext(Dispatchers.IO) {
+                fetchRemoteToEphemeralAndCache(remotePath, MAX_VIDEO_PREVIEW_BYTES, ext, currentEtag.ifBlank { null })
+            }) {
+                is RemoteTempFetchOutcome.NotModified -> {
+                    Toast.makeText(this, "已是最新版本", Toast.LENGTH_SHORT).show()
+                    return
+                }
+                is RemoteTempFetchOutcome.GoneOrForbidden -> {
+                    showGoneOrForbiddenState()
+                    return
+                }
+                is RemoteTempFetchOutcome.Error -> {
+                    Toast.makeText(this, "刷新失败：${check.message}", Toast.LENGTH_SHORT).show()
+                    return
+                }
+                is RemoteTempFetchOutcome.Ok -> {
+                    cleanupActiveMediaResources()
+                    TempFileDownloadResult(check.file, check.byteSize, check.truncated, check.etag)
+                }
+            }
+        } else {
+            withContext(Dispatchers.IO) { downloadSourceToEphemeralFile(MAX_VIDEO_PREVIEW_BYTES, ext, forceRefresh) }
+        }
         if (res.truncated) {
+            deleteTempFileAsync(res.file)
             throw IOException("视频体积超过 80 MB，请点击右上角下载后用系统播放器观看")
         }
         mediaPreviewTempFile = res.file
         mediaPreviewByteSize = res.byteSize
+        if (res.etag.isNotBlank()) currentEtag = res.etag
 
         binding.viewPreviewLoading.visibility = View.GONE
         binding.btnPreviewCopy.visibility = View.GONE
@@ -1261,16 +2504,51 @@ class FilePreviewActivity : AppCompatActivity() {
             true
         }
         binding.videoPreviewView.setVideoPath(res.file.absolutePath)
+
+        val stale = res.staleHit
+        if (stale != null && remotePath.isNotBlank()) {
+            launchMediaSwrRevalidate(stale, MAX_VIDEO_PREVIEW_BYTES, ext) {
+                cleanupActiveMediaResources()
+                loadFileContent(forceRefresh = false)
+            }
+        }
     }
 
-    private suspend fun loadPdfPreview() {
-        binding.tvLoadingHint.text = "正在加载 PDF 文档..."
-        val res = withContext(Dispatchers.IO) { downloadSourceToTempFile(MAX_PDF_PREVIEW_BYTES, "pdf") }
+    private suspend fun loadPdfPreview(forceRefresh: Boolean = false, hasExistingVisual: Boolean = false) {
+        if (!hasExistingVisual) {
+            binding.tvLoadingHint.text = "正在加载 PDF 文档..."
+        }
+        val res = if (forceRefresh && hasExistingVisual && remotePath.isNotBlank()) {
+            when (val check = withContext(Dispatchers.IO) {
+                fetchRemoteToEphemeralAndCache(remotePath, MAX_PDF_PREVIEW_BYTES, "pdf", currentEtag.ifBlank { null })
+            }) {
+                is RemoteTempFetchOutcome.NotModified -> {
+                    Toast.makeText(this, "已是最新版本", Toast.LENGTH_SHORT).show()
+                    return
+                }
+                is RemoteTempFetchOutcome.GoneOrForbidden -> {
+                    showGoneOrForbiddenState()
+                    return
+                }
+                is RemoteTempFetchOutcome.Error -> {
+                    Toast.makeText(this, "刷新失败：${check.message}", Toast.LENGTH_SHORT).show()
+                    return
+                }
+                is RemoteTempFetchOutcome.Ok -> {
+                    cleanupActiveMediaResources()
+                    TempFileDownloadResult(check.file, check.byteSize, check.truncated, check.etag)
+                }
+            }
+        } else {
+            withContext(Dispatchers.IO) { downloadSourceToEphemeralFile(MAX_PDF_PREVIEW_BYTES, "pdf", forceRefresh) }
+        }
         if (res.truncated) {
+            deleteTempFileAsync(res.file)
             throw IOException("PDF 体积超过 40 MB，请点击右上角下载后使用系统文档应用查看")
         }
         mediaPreviewTempFile = res.file
         mediaPreviewByteSize = res.byteSize
+        if (res.etag.isNotBlank()) currentEtag = res.etag
 
         val (pfd, renderer, totalPages) = withContext(Dispatchers.IO) {
             var localFd: ParcelFileDescriptor? = null
@@ -1393,29 +2671,66 @@ class FilePreviewActivity : AppCompatActivity() {
                 super.onViewRecycled(holder)
             }
         }
-    }
 
-    private suspend fun downloadRemoteImageToTempFile(
-        srcRemotePath: String,
-        maxBytes: Int
-    ): TempFileDownloadResult {
-        val tmpDir = File(cacheDir, PREVIEW_TMP_DIR).apply { mkdirs() }
-        val tmpFile = File(tmpDir, "gal_${UUID.randomUUID().toString().replace("-", "")}.tmp")
-        previewTempFiles.add(tmpFile)
-        try {
-            val (written, truncated) = FileOutputStream(tmpFile).use { fos ->
-                downloadRemoteCappedToStream(srcRemotePath, maxBytes, fos)
+        val stale = res.staleHit
+        if (stale != null && remotePath.isNotBlank()) {
+            launchMediaSwrRevalidate(stale, MAX_PDF_PREVIEW_BYTES, "pdf") {
+                cleanupActiveMediaResources()
+                loadFileContent(forceRefresh = false)
             }
-            return TempFileDownloadResult(tmpFile, written, truncated)
-        } catch (t: Throwable) {
-            previewTempFiles.remove(tmpFile)
-            runCatching { tmpFile.delete() }
-            throw t
         }
     }
 
-    private suspend fun readFileBytesCappedForSource(
-        srcRemotePath: String,
+    private fun launchMediaSwrRevalidate(
+        staleHit: CacheLookupResult.Hit,
+        maxBytes: Int,
+        suffix: String,
+        onApplyUpdated: () -> Unit
+    ) {
+        swrValidateJob?.cancel()
+        val expectedPath = remotePath
+        swrValidateJob = scope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                AgyChatApp.instance.localContentCache.singleFlight(
+                    currentHostTag(),
+                    expectedPath,
+                    CacheVariant.ORIG
+                ) {
+                    fetchRemoteToEphemeralAndCache(
+                        srcRemotePath = expectedPath,
+                        maxBytes = maxBytes,
+                        suffix = suffix,
+                        ifNoneMatch = staleHit.entry.etag.ifBlank { null }
+                    )
+                }
+            }
+            if (isFinishing || isDestroyed || remotePath != expectedPath) {
+                if (outcome is RemoteTempFetchOutcome.Ok) deleteTempFileAsync(outcome.file)
+                return@launch
+            }
+            when (outcome) {
+                is RemoteTempFetchOutcome.NotModified,
+                is RemoteTempFetchOutcome.Error -> Unit
+                is RemoteTempFetchOutcome.GoneOrForbidden -> {
+                    showGoneOrForbiddenState()
+                }
+                is RemoteTempFetchOutcome.Ok -> {
+                    deleteTempFileAsync(outcome.file)
+                    if (!outcome.truncated) {
+                        showSwrUpdateBanner {
+                            if (outcome.noCache) {
+                                loadFileContent(forceRefresh = true)
+                            } else {
+                                onApplyUpdated()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun readLocalUriBytesCapped(
         srcLocalUriStr: String,
         maxBytes: Int
     ): ReadResult {
@@ -1441,11 +2756,6 @@ class FilePreviewActivity : AppCompatActivity() {
                 }
                 return ReadResult(baos.toByteArray(), truncated)
             } ?: throw IOException("无法读取本地文件")
-        }
-        if (srcRemotePath.isNotBlank()) {
-            val baos = ByteArrayOutputStream()
-            val (_, truncated) = downloadRemoteCappedToStream(srcRemotePath, maxBytes, baos)
-            return ReadResult(baos.toByteArray(), truncated)
         }
         throw IOException("未指定文件路径")
     }
@@ -1701,6 +3011,24 @@ class FilePreviewActivity : AppCompatActivity() {
         if (!needFullDownload && cached != null) {
             FileOutputStream(outFile).use { it.write(cached) }
             return outFile
+        }
+        // Reuse encrypted ORIG cache when complete (never used if loadedTruncated == true).
+        if (!snap.loadedTruncated && snap.remotePath.isNotBlank()) {
+            val cache = AgyChatApp.instance.localContentCache
+            val hit = cache.lookup(
+                hostTag = currentHostTag(),
+                remotePath = snap.remotePath,
+                variant = CacheVariant.ORIG
+            )
+            if (hit is CacheLookupResult.Hit) {
+                val exported = runCatching {
+                    FileOutputStream(outFile).use { fos -> cache.readDecryptedToStream(hit, fos) }
+                }.getOrDefault(-1L)
+                if (exported > 0L) {
+                    return outFile
+                }
+                runCatching { outFile.delete() }
+            }
         }
         if (snap.localUriStr.isNotBlank()) {
             contentResolver.openInputStream(Uri.parse(snap.localUriStr))?.use { input ->

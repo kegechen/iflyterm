@@ -2,8 +2,16 @@ package io.qzz.ifly.agychat
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.MediaDataSource
 import android.media.MediaPlayer
 import android.net.Uri
+import io.qzz.ifly.agychat.cache.CacheHitSource
+import io.qzz.ifly.agychat.cache.CacheLookupResult
+import io.qzz.ifly.agychat.cache.CachePutResult
+import io.qzz.ifly.agychat.cache.CacheSensitivityGuard
+import io.qzz.ifly.agychat.cache.CacheVariant
+import io.qzz.ifly.agychat.cache.ContentCategory
+import io.qzz.ifly.agychat.data.ConditionalFileResult
 import io.qzz.ifly.agychat.data.DownloadTask
 import io.qzz.ifly.agychat.data.DownloadTaskStore
 import kotlinx.coroutines.CancellationException
@@ -21,13 +29,108 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Call
+import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
-import java.security.MessageDigest
+import java.io.InputStream
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Pure-JVM cache and playback-source decision logic for [ChatInlineAudioPlayer].
+ * Enforces zero plaintext temp files on disk across all privacy modes.
+ */
+object InlineAudioCacheLogic {
+    const val MAX_AUDIO_BYTES: Long = 50L * 1024L * 1024L
+    const val IN_MEMORY_STREAM_THRESHOLD_BYTES: Long = 8L * 1024L * 1024L
+    const val MAX_EPHEMERAL_MEMORY_AUDIO_BYTES: Long = 24L * 1024L * 1024L
+
+    enum class AudioPlaybackSourcePlan {
+        /** User already explicitly saved this file to local Downloads via DownloadTaskStore. */
+        LOCAL_DOWNLOAD_FILE,
+
+        /** Stream directly from encrypted immutable `.enc` blob via ChunkedEncryptedMediaDataSource. */
+        ENCRYPTED_DISK_MEDIA_DATA_SOURCE,
+
+        /** Play directly from decrypted/RAM bytes via ByteArrayMediaDataSource (MEMORY_ONLY). */
+        RAM_MEDIA_DATA_SOURCE,
+
+        /** Fetch into bounded memory MediaDataSource without persisting (DISABLED / noLocalCache / sensitive). */
+        EPHEMERAL_MEMORY_ONLY
+    }
+
+    fun choosePlan(
+        hasLocalCompletedFile: Boolean,
+        cacheHitSource: CacheHitSource?,
+        cacheMemoryAllowed: Boolean,
+        cacheDiskAllowed: Boolean,
+        isSensitive: Boolean
+    ): AudioPlaybackSourcePlan {
+        if (hasLocalCompletedFile) return AudioPlaybackSourcePlan.LOCAL_DOWNLOAD_FILE
+        if (isSensitive || !cacheMemoryAllowed) return AudioPlaybackSourcePlan.EPHEMERAL_MEMORY_ONLY
+        return when (cacheHitSource) {
+            CacheHitSource.DISK -> AudioPlaybackSourcePlan.ENCRYPTED_DISK_MEDIA_DATA_SOURCE
+            CacheHitSource.RAM -> AudioPlaybackSourcePlan.RAM_MEDIA_DATA_SOURCE
+            null -> if (cacheDiskAllowed) {
+                AudioPlaybackSourcePlan.ENCRYPTED_DISK_MEDIA_DATA_SOURCE
+            } else {
+                AudioPlaybackSourcePlan.RAM_MEDIA_DATA_SOURCE
+            }
+        }
+    }
+
+    fun shouldCacheRemoteAudio(
+        noCacheHeader: Boolean,
+        truncated: Boolean,
+        isSensitive: Boolean,
+        byteSize: Long,
+        maxBytes: Long = MAX_AUDIO_BYTES
+    ): Boolean {
+        if (noCacheHeader || truncated || isSensitive) return false
+        return byteSize in 1L..maxBytes
+    }
+
+    fun shouldStopForHostEvent(activeKey: String, stoppedHostId: String?): Boolean {
+        if (activeKey.isBlank()) return false
+        if (stoppedHostId.isNullOrBlank()) return true
+        return activeKey.startsWith("$stoppedHostId|")
+    }
+}
+
+/**
+ * In-memory [MediaDataSource] for `MEMORY_ONLY` / `DISABLED` / sensitive audio playback so
+ * zero plaintext audio bytes are ever written to disk. Zeroes its backing buffer on [close].
+ */
+private class ByteArrayMediaDataSource(bytes: ByteArray) : MediaDataSource() {
+    private val lock = Any()
+    private var data: ByteArray? = bytes
+
+    override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+        if (position < 0L || offset < 0 || size < 0 || offset > buffer.size - size) {
+            throw IllegalArgumentException("Invalid readAt arguments")
+        }
+        if (size == 0) return 0
+        synchronized(lock) {
+            val arr = data ?: return -1
+            if (position >= arr.size) return -1
+            val posInt = position.toInt()
+            val toCopy = minOf(size, arr.size - posInt)
+            if (toCopy <= 0) return -1
+            System.arraycopy(arr, posInt, buffer, offset, toCopy)
+            return toCopy
+        }
+    }
+
+    override fun getSize(): Long = synchronized(lock) { data?.size?.toLong() ?: -1L }
+
+    override fun close() {
+        synchronized(lock) {
+            data?.fill(0)
+            data = null
+        }
+    }
+}
 
 /**
  * In-place chat audio player (WeChat / Feishu voice-bubble style).
@@ -36,9 +139,12 @@ import java.util.concurrent.atomic.AtomicReference
  * Guarantees:
  * - Single active track at a time (tapping another audio stops the previous one cleanly).
  * - Tapping the active track toggles pause/resume immediately.
- * - Prefers locally downloaded files via DownloadTaskStore; otherwise caches remote audio under
- *   cacheDir/inline_audio (bounded to 16 LRU files, capped at 50 MB per track).
- * - Thread-safe MediaPlayer lifecycle guarded by generation token & playerLock; released onDestroy.
+ * - ZERO plaintext temporary files on disk: streams cached remote audio directly from encrypted
+ *   `IFTC1` blobs via [io.qzz.ifly.agychat.cache.ChunkedEncryptedMediaDataSource], or from a
+ *   bounded in-memory [MediaDataSource] under `MEMORY_ONLY` / `DISABLED` / `noLocalCache` /
+ *   sensitive paths.
+ * - Registers an app-level inline audio stop hook so host deletion, host switch, single-host
+ *   no-cache toggle, or crypto-shredding wipe immediately stops playback and closes all fds.
  */
 class ChatInlineAudioPlayer(
     private val context: Context,
@@ -60,10 +166,14 @@ class ChatInlineAudioPlayer(
         val errorMessage: String = ""
     )
 
+    private sealed class ResolvedAudioSource {
+        data class LocalFile(val path: String) : ResolvedAudioSource()
+        data class ContentUri(val uri: Uri) : ResolvedAudioSource()
+        data class EncryptedOrRamDataSource(val dataSource: MediaDataSource) : ResolvedAudioSource()
+    }
+
     companion object {
-        private const val CACHE_DIR_NAME = "inline_audio"
-        private const val MAX_AUDIO_BYTES = 50L * 1024L * 1024L
-        private const val MAX_CACHED_FILES = 16
+        private const val MAX_AUDIO_BYTES = InlineAudioCacheLogic.MAX_AUDIO_BYTES
 
         fun buildKey(hostId: String, remotePath: String): String = "$hostId|$remotePath"
 
@@ -80,11 +190,24 @@ class ChatInlineAudioPlayer(
     private val activeDownloadCall = AtomicReference<Call?>(null)
 
     private var player: MediaPlayer? = null
+    private var activeDataSource: MediaDataSource? = null
     private var loadJob: Job? = null
+    private var revalidateJob: Job? = null
     private var progressJob: Job? = null
 
     private val _state = MutableStateFlow(PlaybackState())
     val state: StateFlow<PlaybackState> = _state
+
+    private val appStopHook: (String?) -> Unit = { stoppedHostId ->
+        val curKey = _state.value.activeKey
+        if (InlineAudioCacheLogic.shouldStopForHostEvent(curKey, stoppedHostId)) {
+            stop()
+        }
+    }
+
+    init {
+        runCatching { AgyChatApp.instance.registerInlineAudioStopHook(appStopHook) }
+    }
 
     fun toggle(remotePath: String, fileName: String) {
         val tag = hostTagProvider()
@@ -134,6 +257,8 @@ class ChatInlineAudioPlayer(
         playGen.incrementAndGet()
         loadJob?.cancel()
         loadJob = null
+        revalidateJob?.cancel()
+        revalidateJob = null
         activeDownloadCall.getAndSet(null)?.let { runCatching { it.cancel() } }
         progressJob?.cancel()
         progressJob = null
@@ -142,6 +267,7 @@ class ChatInlineAudioPlayer(
     }
 
     fun release() {
+        runCatching { AgyChatApp.instance.unregisterInlineAudioStopHook(appStopHook) }
         stop()
         scope.cancel()
     }
@@ -181,6 +307,8 @@ class ChatInlineAudioPlayer(
         val myGen = playGen.incrementAndGet()
         loadJob?.cancel()
         loadJob = null
+        revalidateJob?.cancel()
+        revalidateJob = null
         activeDownloadCall.getAndSet(null)?.let { runCatching { it.cancel() } }
         progressJob?.cancel()
         progressJob = null
@@ -195,11 +323,18 @@ class ChatInlineAudioPlayer(
         )
 
         loadJob = scope.launch {
+            var openedDataSource: MediaDataSource? = null
             try {
-                val audioFile = withContext(Dispatchers.IO) {
-                    resolveOrDownloadAudioFile(remotePath, fileName, tag, myGen)
+                val (resolved, staleHit) = withContext(Dispatchers.IO) {
+                    resolveOrFetchAudioSource(remotePath, tag, myGen)
                 }
-                if (myGen != playGen.get()) return@launch
+                if (resolved is ResolvedAudioSource.EncryptedOrRamDataSource) {
+                    openedDataSource = resolved.dataSource
+                }
+                if (myGen != playGen.get()) {
+                    runCatching { openedDataSource?.close() }
+                    return@launch
+                }
 
                 val prepared = withContext(Dispatchers.IO) {
                     var localMp: MediaPlayer? = null
@@ -213,7 +348,11 @@ class ChatInlineAudioPlayer(
                                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                                     .build()
                             )
-                            setDataSource(audioFile.absolutePath)
+                            when (resolved) {
+                                is ResolvedAudioSource.LocalFile -> setDataSource(resolved.path)
+                                is ResolvedAudioSource.ContentUri -> setDataSource(appCtx, resolved.uri)
+                                is ResolvedAudioSource.EncryptedOrRamDataSource -> setDataSource(resolved.dataSource)
+                            }
                             prepare()
                         }
                         currentCoroutineContext().ensureActive()
@@ -230,6 +369,8 @@ class ChatInlineAudioPlayer(
                         false
                     } else {
                         player = prepared
+                        activeDataSource = openedDataSource
+                        openedDataSource = null
                         prepared.setOnCompletionListener {
                             if (myGen == playGen.get()) {
                                 progressJob?.cancel()
@@ -264,6 +405,7 @@ class ChatInlineAudioPlayer(
                 }
                 if (!published) {
                     runCatching { prepared.release() }
+                    runCatching { openedDataSource?.close() }
                     return@launch
                 }
 
@@ -275,9 +417,15 @@ class ChatInlineAudioPlayer(
                     durationMs = durationMs
                 )
                 startProgressTicker(myGen)
+
+                if (staleHit != null) {
+                    launchStaleAudioRevalidation(key, remotePath, fileName, tag, staleHit, myGen)
+                }
             } catch (ce: CancellationException) {
+                runCatching { openedDataSource?.close() }
                 throw ce
             } catch (t: Throwable) {
+                runCatching { openedDataSource?.close() }
                 if (myGen == playGen.get()) {
                     releasePlayer()
                     _state.value = PlaybackState(
@@ -287,6 +435,102 @@ class ChatInlineAudioPlayer(
                         errorMessage = t.message ?: "音频加载失败"
                     )
                 }
+            }
+        }
+    }
+
+    private fun launchStaleAudioRevalidation(
+        key: String,
+        remotePath: String,
+        fileName: String,
+        tag: HostTag,
+        staleHit: CacheLookupResult.Hit,
+        expectedGen: Long
+    ) {
+        revalidateJob?.cancel()
+        revalidateJob = scope.launch(Dispatchers.IO) {
+            val app = AgyChatApp.instance
+            val cache = app.localContentCache
+            val writeGuard = cache.captureWriteGuard(tag)
+            var putResult: CachePutResult? = null
+            val res = runCatching {
+                app.api.fetchFileConditional(
+                    remotePath = remotePath,
+                    hostTag = tag,
+                    ifNoneMatch = staleHit.entry.etag.ifBlank { null },
+                    thumbPx = 0,
+                    maxBytes = MAX_AUDIO_BYTES
+                ) { input, contentLength ->
+                    val allowDisk = app.cachePrivacyConfig.isDiskAllowed(tag.hostId)
+                    val sensitive = CacheSensitivityGuard.isSensitivePath(remotePath)
+                    if (allowDisk && !sensitive) {
+                        val r = cache.putStream(
+                            hostTag = tag,
+                            remotePath = remotePath,
+                            input = input,
+                            knownPlainSize = contentLength,
+                            variant = CacheVariant.ORIG,
+                            expectedContentLength = contentLength,
+                            writeGuard = writeGuard
+                        )
+                        putResult = r
+                        if (r is CachePutResult.Stored) r.entry.plainSize else -1L
+                    } else {
+                        val maxRam = InlineAudioCacheLogic.MAX_EPHEMERAL_MEMORY_AUDIO_BYTES
+                        val bytes = readCappedBytes(input, maxRam, expectedGen)
+                        if (!sensitive && app.cachePrivacyConfig.isMemoryAllowed(tag.hostId)) {
+                            putResult = cache.putBytes(
+                                hostTag = tag,
+                                remotePath = remotePath,
+                                bytes = bytes,
+                                variant = CacheVariant.ORIG,
+                                expectedContentLength = contentLength,
+                                writeGuard = writeGuard
+                            )
+                        }
+                        bytes.size.toLong()
+                    }
+                }
+            }.getOrNull() ?: return@launch
+
+            when (res) {
+                is ConditionalFileResult.NotModified -> {
+                    cache.markVerifiedNotModified(
+                        hostTag = tag,
+                        remotePath = remotePath,
+                        variant = CacheVariant.ORIG,
+                        newRemoteMtimeMs = res.mtimeMs,
+                        newEtag = res.etag
+                    )
+                }
+                is ConditionalFileResult.Ok -> {
+                    if (res.noCache || res.truncated) {
+                        cache.evictAllVariants(tag, remotePath)
+                    } else if (putResult is CachePutResult.Stored) {
+                        cache.markVerifiedNotModified(
+                            hostTag = tag,
+                            remotePath = remotePath,
+                            variant = CacheVariant.ORIG,
+                            newRemoteMtimeMs = res.mtimeMs,
+                            newEtag = res.etag
+                        )
+                    }
+                }
+                is ConditionalFileResult.GoneOrForbidden -> {
+                    cache.evictOnGoneOrForbidden(tag, remotePath)
+                    withContext(Dispatchers.Main) {
+                        if (expectedGen == playGen.get() && _state.value.activeKey == key) {
+                            stop()
+                            _state.value = PlaybackState(
+                                activeKey = key,
+                                fileName = fileName,
+                                phase = Phase.IDLE,
+                                errorMessage = "远端音频已失效或无权限"
+                            )
+                        }
+                    }
+                }
+                is ConditionalFileResult.Error -> Unit
             }
         }
     }
@@ -313,148 +557,278 @@ class ChatInlineAudioPlayer(
     }
 
     private fun releasePlayer() {
-        val old = synchronized(playerLock) {
-            val mp = player
+        val oldMp: MediaPlayer?
+        val oldDs: MediaDataSource?
+        synchronized(playerLock) {
+            oldMp = player
+            oldDs = activeDataSource
             player = null
-            mp
+            activeDataSource = null
         }
-        old?.let { mp ->
+        oldMp?.let { mp ->
             runCatching { if (mp.isPlaying) mp.stop() }
             runCatching { mp.release() }
         }
+        oldDs?.let { ds ->
+            runCatching { ds.close() }
+        }
     }
 
-    private fun resolveOrDownloadAudioFile(
+    private fun resolveOrFetchAudioSource(
         remotePath: String,
-        fileName: String,
         tag: HostTag,
         expectedGen: Long
-    ): File {
-        // 1. Reuse locally downloaded file if already present via DownloadTaskStore
+    ): Pair<ResolvedAudioSource, CacheLookupResult.Hit?> {
+        // 1. Reuse locally downloaded file if already explicitly saved via DownloadTaskStore.
         val existing = DownloadTaskStore.findLatestHostFileTask(appCtx, tag.hostId, remotePath)
         if (existing != null && existing.status == DownloadTask.STATUS_COMPLETED) {
             if (existing.localPath.isNotBlank()) {
                 val f = File(existing.localPath)
-                if (f.isFile && f.length() > 0L) return f
+                if (f.isFile && f.length() > 0L) {
+                    return ResolvedAudioSource.LocalFile(f.absolutePath) to null
+                }
+            }
+            if (existing.publicUri.isNotBlank()) {
+                val uri = Uri.parse(existing.publicUri)
+                val readable = runCatching {
+                    appCtx.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length != 0L } ?: false
+                }.getOrDefault(false)
+                if (readable) {
+                    return ResolvedAudioSource.ContentUri(uri) to null
+                }
             }
         }
 
-        // 2. Check bounded inline audio cache
-        val dir = File(appCtx.cacheDir, CACHE_DIR_NAME).apply { mkdirs() }
-        val ext = CodeHighlighter.extOf(fileName).filter { it.isLetterOrDigit() }.ifBlank { "mp3" }
-        val hash = sha256Hex("${tag.hostId}|$remotePath").take(24)
-        val cacheFile = File(dir, "$hash.$ext")
-        if (cacheFile.isFile && cacheFile.length() > 0L) {
-            cacheFile.setLastModified(System.currentTimeMillis())
-            return cacheFile
-        }
+        val app = AgyChatApp.instance
+        val cache = app.localContentCache
+        val privacy = app.cachePrivacyConfig
+        val sensitive = CacheSensitivityGuard.isSensitivePath(remotePath)
 
-        // 3. Copy from completed publicUri if available, otherwise download from PC host
-        val tmpFile = File(dir, "$hash.${System.nanoTime()}.part")
-        var myCall: Call? = null
-        try {
-            if (existing != null && existing.status == DownloadTask.STATUS_COMPLETED && existing.publicUri.isNotBlank()) {
-                appCtx.contentResolver.openInputStream(Uri.parse(existing.publicUri))?.use { input ->
-                    FileOutputStream(tmpFile).use { fos ->
-                        val buf = ByteArray(32 * 1024)
-                        var written = 0L
-                        while (true) {
-                            if (expectedGen != playGen.get()) throw CancellationException("audio_cancelled")
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            written += n
-                            if (written > MAX_AUDIO_BYTES) throw IOException("音频超过 50 MB 上限")
-                            fos.write(buf, 0, n)
+        // 2. Check unified encrypted LocalContentCache (zero plaintext temp files).
+        if (!sensitive) {
+            val hit = cache.lookup(
+                hostTag = tag,
+                remotePath = remotePath,
+                variant = CacheVariant.ORIG,
+                categoryOverride = ContentCategory.STATIC_MEDIA
+            )
+            if (hit is CacheLookupResult.Hit) {
+                val staleForReval = if (hit.fresh) null else hit
+                when (hit.source) {
+                    CacheHitSource.DISK -> {
+                        val encDs = cache.openEncryptedMediaDataSource(tag, remotePath, CacheVariant.ORIG)
+                        if (encDs != null) {
+                            return ResolvedAudioSource.EncryptedOrRamDataSource(encDs) to staleForReval
                         }
                     }
-                } ?: throw IOException("无法读取本地音频文件")
-            } else {
-                var written = 0L
-                AgyChatApp.instance.api.downloadFile(
-                    remotePath = remotePath,
-                    outputFactory = { _, _ ->
-                        val fos = FileOutputStream(tmpFile)
-                        object : java.io.OutputStream() {
-                            override fun write(b: Int) {
-                                if (expectedGen != playGen.get()) {
-                                    activeDownloadCall.get()?.cancel()
-                                    throw CancellationException("audio_cancelled")
-                                }
-                                written++
-                                if (written > MAX_AUDIO_BYTES) {
-                                    activeDownloadCall.get()?.cancel()
-                                    throw IOException("音频超过 50 MB 上限，请下载后收听")
-                                }
-                                fos.write(b)
-                            }
-                            override fun write(b: ByteArray, off: Int, len: Int) {
-                                if (expectedGen != playGen.get()) {
-                                    activeDownloadCall.get()?.cancel()
-                                    throw CancellationException("audio_cancelled")
-                                }
-                                written += len
-                                if (written > MAX_AUDIO_BYTES) {
-                                    activeDownloadCall.get()?.cancel()
-                                    throw IOException("音频超过 50 MB 上限，请下载后收听")
-                                }
-                                fos.write(b, off, len)
-                            }
-                            override fun flush() = fos.flush()
-                            override fun close() = fos.close()
+                    CacheHitSource.RAM -> {
+                        val ramBytes = hit.ramBytes
+                        if (ramBytes != null && ramBytes.isNotEmpty()) {
+                            return ResolvedAudioSource.EncryptedOrRamDataSource(ByteArrayMediaDataSource(ramBytes)) to staleForReval
                         }
-                    },
-                    onProgress = { _, _ -> },
-                    onCallCreated = { call ->
-                        myCall = call
-                        activeDownloadCall.set(call)
-                        if (expectedGen != playGen.get()) {
-                            runCatching { call.cancel() }
-                        }
-                    },
-                    hostTag = tag
-                )
+                    }
+                }
             }
+        }
+
+        // 3. Cache miss (or privacy disabled / sensitive): fetch conditionally and play via encrypted
+        //    MediaDataSource or in-memory ByteArrayMediaDataSource — NEVER writes plaintext to disk.
+        val allowMemory = privacy.isMemoryAllowed(tag.hostId)
+        val allowDisk = privacy.isDiskAllowed(tag.hostId)
+        val writeGuard = cache.captureWriteGuard(tag)
+        var myCall: Call? = null
+
+        var bufferedMemoryBytes: ByteArray? = null
+        var streamedToEncryptedDisk = false
+        val maxCap = if (allowDisk && !sensitive) {
+            MAX_AUDIO_BYTES
+        } else {
+            InlineAudioCacheLogic.MAX_EPHEMERAL_MEMORY_AUDIO_BYTES
+        }
+
+        try {
+            val res = app.api.fetchFileConditional(
+                remotePath = remotePath,
+                hostTag = tag,
+                ifNoneMatch = null,
+                thumbPx = 0,
+                maxBytes = maxCap,
+                onCallCreated = { call ->
+                    myCall = call
+                    activeDownloadCall.set(call)
+                    if (expectedGen != playGen.get()) {
+                        runCatching { call.cancel() }
+                    }
+                }
+            ) { input, contentLength ->
+                if (expectedGen != playGen.get()) {
+                    throw CancellationException("audio_cancelled")
+                }
+                val streamDirectToEncrypted = allowDisk && !sensitive && (
+                    contentLength > InlineAudioCacheLogic.IN_MEMORY_STREAM_THRESHOLD_BYTES ||
+                        contentLength < 0L
+                    )
+                if (streamDirectToEncrypted) {
+                    val guardedInput = CancelAwareInputStream(input, expectedGen)
+                    val putRes = cache.putStream(
+                        hostTag = tag,
+                        remotePath = remotePath,
+                        input = guardedInput,
+                        knownPlainSize = contentLength,
+                        variant = CacheVariant.ORIG,
+                        expectedContentLength = contentLength,
+                        writeGuard = writeGuard
+                    )
+                    if (putRes is CachePutResult.Stored && putRes.source == CacheHitSource.DISK) {
+                        streamedToEncryptedDisk = true
+                        putRes.entry.plainSize
+                    } else {
+                        throw IOException("音频写入加密缓存失败")
+                    }
+                } else {
+                    val bytes = readCappedBytes(input, maxCap, expectedGen)
+                    bufferedMemoryBytes = bytes
+                    bytes.size.toLong()
+                }
+            }
+
             if (expectedGen != playGen.get()) {
+                if (streamedToEncryptedDisk) {
+                    cache.evictAllVariants(tag, remotePath)
+                }
                 throw CancellationException("audio_cancelled")
             }
-            if (!tmpFile.isFile || tmpFile.length() <= 0L) {
-                throw IOException("音频文件为空")
+
+            when (res) {
+                is ConditionalFileResult.GoneOrForbidden -> {
+                    cache.evictOnGoneOrForbidden(tag, remotePath)
+                    throw IOException("远端音频已失效或无权限")
+                }
+                is ConditionalFileResult.Error -> {
+                    if (streamedToEncryptedDisk) {
+                        cache.evictAllVariants(tag, remotePath)
+                    }
+                    throw IOException(res.message.ifBlank { "音频加载失败" })
+                }
+                is ConditionalFileResult.NotModified -> {
+                    throw IOException("音频响应异常，请重试")
+                }
+                is ConditionalFileResult.Ok -> {
+                    if (res.truncated) {
+                        if (streamedToEncryptedDisk) {
+                            cache.evictAllVariants(tag, remotePath)
+                        }
+                        val capMb = (maxCap / (1024L * 1024L)).coerceAtLeast(1L)
+                        throw IOException("音频超过 ${capMb} MB 上限，请下载后收听")
+                    }
+
+                    if (streamedToEncryptedDisk) {
+                        if (res.noCache || sensitive) {
+                            cache.evictAllVariants(tag, remotePath)
+                            throw IOException("该音频禁止本地缓存且体积较大，请下载后收听")
+                        }
+                        cache.markVerifiedNotModified(
+                            hostTag = tag,
+                            remotePath = remotePath,
+                            variant = CacheVariant.ORIG,
+                            newRemoteMtimeMs = res.mtimeMs,
+                            newEtag = res.etag
+                        )
+                        val encDs = cache.openEncryptedMediaDataSource(tag, remotePath, CacheVariant.ORIG)
+                            ?: throw IOException("无法打开加密音频流")
+                        return ResolvedAudioSource.EncryptedOrRamDataSource(encDs) to null
+                    }
+
+                    val bytes = bufferedMemoryBytes
+                    if (bytes == null || bytes.isEmpty()) {
+                        throw IOException("音频文件为空")
+                    }
+
+                    if (res.noCache || sensitive) {
+                        cache.evictAllVariants(tag, remotePath)
+                        return ResolvedAudioSource.EncryptedOrRamDataSource(ByteArrayMediaDataSource(bytes)) to null
+                    }
+
+                    if (allowMemory && InlineAudioCacheLogic.shouldCacheRemoteAudio(
+                            noCacheHeader = res.noCache,
+                            truncated = res.truncated,
+                            isSensitive = sensitive,
+                            byteSize = bytes.size.toLong()
+                        )
+                    ) {
+                        val stored = cache.putBytes(
+                            hostTag = tag,
+                            remotePath = remotePath,
+                            bytes = bytes,
+                            variant = CacheVariant.ORIG,
+                            etag = res.etag,
+                            remoteMtimeMs = res.mtimeMs.coerceAtLeast(0L),
+                            contentType = res.contentType,
+                            truncated = false,
+                            expectedContentLength = res.contentLength,
+                            noCacheHeader = false,
+                            writeGuard = writeGuard
+                        )
+                        if (stored is CachePutResult.Stored && stored.source == CacheHitSource.DISK) {
+                            val encDs = cache.openEncryptedMediaDataSource(tag, remotePath, CacheVariant.ORIG)
+                            if (encDs != null) {
+                                bytes.fill(0)
+                                return ResolvedAudioSource.EncryptedOrRamDataSource(encDs) to null
+                            }
+                        }
+                    }
+
+                    return ResolvedAudioSource.EncryptedOrRamDataSource(ByteArrayMediaDataSource(bytes)) to null
+                }
             }
-            if (cacheFile.exists()) cacheFile.delete()
-            if (!tmpFile.renameTo(cacheFile)) {
-                tmpFile.copyTo(cacheFile, overwrite = true)
-                tmpFile.delete()
-            }
-            pruneCacheDir(dir)
-            return cacheFile
-        } catch (t: Throwable) {
-            runCatching { tmpFile.delete() }
-            throw t
         } finally {
             myCall?.let { activeDownloadCall.compareAndSet(it, null) }
         }
     }
 
-    private fun pruneCacheDir(dir: File) {
-        val now = System.currentTimeMillis()
-        dir.listFiles()?.forEach { f ->
-            if (f.isFile && f.name.endsWith(".part") && now - f.lastModified() > 10L * 60L * 1000L) {
-                runCatching { f.delete() }
+    private fun readCappedBytes(input: InputStream, maxBytes: Long, expectedGen: Long): ByteArray {
+        val baos = ByteArrayOutputStream(32 * 1024)
+        val buf = ByteArray(32 * 1024)
+        var total = 0L
+        while (true) {
+            if (expectedGen != playGen.get()) {
+                activeDownloadCall.get()?.cancel()
+                throw CancellationException("audio_cancelled")
             }
+            val n = input.read(buf)
+            if (n < 0) break
+            if (n == 0) continue
+            total += n
+            if (total > maxBytes) {
+                activeDownloadCall.get()?.cancel()
+                throw IOException("音频超过上限，请下载后收听")
+            }
+            baos.write(buf, 0, n)
         }
-        val files = dir.listFiles()?.filter { it.isFile && !it.name.endsWith(".part") } ?: return
-        if (files.size <= MAX_CACHED_FILES) return
-        files.sortedBy { it.lastModified() }
-            .take(files.size - MAX_CACHED_FILES)
-            .forEach { runCatching { it.delete() } }
+        return baos.toByteArray()
     }
 
-    private fun sha256Hex(raw: String): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
-        val sb = StringBuilder(digest.size * 2)
-        for (b in digest) {
-            sb.append(String.format(Locale.US, "%02x", b))
+    private inner class CancelAwareInputStream(
+        private val delegate: InputStream,
+        private val expectedGen: Long
+    ) : InputStream() {
+        override fun read(): Int {
+            checkActive()
+            return delegate.read()
         }
-        return sb.toString()
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            checkActive()
+            return delegate.read(b, off, len)
+        }
+
+        override fun close() = delegate.close()
+
+        private fun checkActive() {
+            if (expectedGen != playGen.get()) {
+                activeDownloadCall.get()?.cancel()
+                throw CancellationException("audio_cancelled")
+            }
+        }
     }
 }

@@ -20,7 +20,9 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
+import io.qzz.ifly.agychat.cache.HostMetadataRamCache
 import io.qzz.ifly.agychat.data.AStudioModelOption
+import io.qzz.ifly.agychat.data.AStudioModelsPayload
 import io.qzz.ifly.agychat.data.AStudioStatusSummary
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -29,6 +31,83 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+/**
+ * Pure-JVM RAM metadata cache helper for AStudio models (`/api/astudio/models`, 5 min TTL) and
+ * online status (`/api/astudio/status`, 2 min TTL) under [HostMetadataRamCache.NS_CONFIG].
+ * Every write (model/permission update, device switch, launch, login, logout) invalidates `astudio|`.
+ */
+internal object AStudioCacheLogic {
+    const val ASTUDIO_CACHE_KEY_PREFIX = "astudio|"
+    const val STATUS_CACHE_KEY = "${ASTUDIO_CACHE_KEY_PREFIX}status"
+
+    fun modelsKey(conversationId: String): String {
+        return "${ASTUDIO_CACHE_KEY_PREFIX}models|${conversationId.trim()}"
+    }
+
+    fun lookupModels(
+        ramCache: HostMetadataRamCache,
+        hostTag: HostTag,
+        conversationId: String
+    ): AStudioModelsPayload? {
+        return ramCache.getFreshOrNull(
+            hostTag = hostTag,
+            key = modelsKey(conversationId),
+            namespace = HostMetadataRamCache.NS_CONFIG
+        )
+    }
+
+    fun storeModels(
+        ramCache: HostMetadataRamCache,
+        hostTag: HostTag,
+        conversationId: String,
+        payload: AStudioModelsPayload
+    ): Boolean {
+        val estBytes = (1024L + payload.models.size * 256L).coerceAtLeast(1024L)
+        return ramCache.put(
+            hostTag = hostTag,
+            key = modelsKey(conversationId),
+            value = payload,
+            ttlMs = HostMetadataRamCache.TTL_CONFIG_DEFAULT_MS,
+            namespace = HostMetadataRamCache.NS_CONFIG,
+            estimatedBytes = estBytes
+        )
+    }
+
+    fun lookupStatus(
+        ramCache: HostMetadataRamCache,
+        hostTag: HostTag
+    ): AStudioStatusSummary? {
+        return ramCache.getFreshOrNull(
+            hostTag = hostTag,
+            key = STATUS_CACHE_KEY,
+            namespace = HostMetadataRamCache.NS_CONFIG
+        )
+    }
+
+    fun storeStatus(
+        ramCache: HostMetadataRamCache,
+        hostTag: HostTag,
+        status: AStudioStatusSummary
+    ): Boolean {
+        if (!(status.signedIn && status.connected && status.desktopOnline)) {
+            ramCache.invalidate(hostTag.hostId, STATUS_CACHE_KEY, HostMetadataRamCache.NS_CONFIG)
+            return false
+        }
+        return ramCache.put(
+            hostTag = hostTag,
+            key = STATUS_CACHE_KEY,
+            value = status,
+            ttlMs = HostMetadataRamCache.TTL_CONFIG_SHORT_MS,
+            namespace = HostMetadataRamCache.NS_CONFIG,
+            estimatedBytes = 1024L
+        )
+    }
+
+    fun invalidateAll(ramCache: HostMetadataRamCache, hostId: String): Int {
+        return ramCache.invalidatePrefix(hostId, ASTUDIO_CACHE_KEY_PREFIX, HostMetadataRamCache.NS_CONFIG)
+    }
+}
 
 /**
  * Native BottomSheet UI for AStudio remote control login/device management
@@ -180,6 +259,7 @@ object AStudioSheetHelper {
                             actionJob = scope.launch {
                                 try {
                                     withContext(Dispatchers.IO) { app.api.launchAStudioApp(sheetTag) }
+                                    AStudioCacheLogic.invalidateAll(app.hostMetadataRamCache, sheetTag.hostId)
                                     if (!isAlive(seq)) return@launch
                                     Toast.makeText(activity, "已启动电脑端 AStudio", Toast.LENGTH_SHORT).show()
                                     delay(2000L)
@@ -267,6 +347,7 @@ object AStudioSheetHelper {
                                 val selId = withContext(Dispatchers.IO) {
                                     app.api.selectAStudioDevice(remoteUrl = pendingRaw, hostTag = sheetTag)
                                 }
+                                AStudioCacheLogic.invalidateAll(app.hostMetadataRamCache, sheetTag.hostId)
                                 if (selId.isNotBlank()) savedTargetId = selId
                             } catch (bindErr: Throwable) {
                                 if (bindErr is CancellationException) throw bindErr
@@ -389,6 +470,7 @@ object AStudioSheetHelper {
                                         return
                                     }
                                     "authenticated" -> {
+                                        AStudioCacheLogic.invalidateAll(app.hostMetadataRamCache, sheetTag.hostId)
                                         val latestRaw = etTarget.text?.toString()?.trim().orEmpty()
                                         if (latestRaw.isNotEmpty() && latestRaw != savedTargetId) {
                                             try {
@@ -552,6 +634,7 @@ object AStudioSheetHelper {
                                     withContext(Dispatchers.IO) {
                                         app.api.selectAStudioDevice(deviceId = dev.deviceId, name = dev.name, hostTag = sheetTag)
                                     }
+                                    AStudioCacheLogic.invalidateAll(app.hostMetadataRamCache, sheetTag.hostId)
                                     if (!isAlive(devSeq)) return@launch
                                     Toast.makeText(activity, "已切换 AStudio 设备", Toast.LENGTH_SHORT).show()
                                     onStatusChanged()
@@ -604,6 +687,7 @@ object AStudioSheetHelper {
                         pollJob = scope.launch {
                             try {
                                 withContext(Dispatchers.IO) { app.api.launchAStudioApp(sheetTag) }
+                                AStudioCacheLogic.invalidateAll(app.hostMetadataRamCache, sheetTag.hostId)
                                 if (!isAlive(seq)) return@launch
                                 Toast.makeText(activity, "已启动电脑端 AStudio，等待桌面端上线", Toast.LENGTH_SHORT).show()
                                 for (i in 0 until 8) {
@@ -683,6 +767,7 @@ object AStudioSheetHelper {
                         actionJob = scope.launch {
                             try {
                                 withContext(Dispatchers.IO) { app.api.logoutAStudio(sheetTag) }
+                                AStudioCacheLogic.invalidateAll(app.hostMetadataRamCache, sheetTag.hostId)
                                 if (!isAlive(outSeq)) return@launch
                                 Toast.makeText(activity, "已解除 AStudio 绑定", Toast.LENGTH_SHORT).show()
                                 onStatusChanged()
@@ -708,11 +793,20 @@ object AStudioSheetHelper {
             )
         }
 
-        loadAndRender = { refresh ->
+        loadAndRender = loadAndRender@{ refresh ->
             cancelPolling()
             cancelAction()
             activeJob?.cancel()
             val seq = ++renderSeq
+            if (!refresh) {
+                val cachedStatus = AStudioCacheLogic.lookupStatus(app.hostMetadataRamCache, sheetTag)
+                if (cachedStatus != null) {
+                    renderSignedIn(cachedStatus, seq)
+                    return@loadAndRender
+                }
+            } else {
+                AStudioCacheLogic.invalidateAll(app.hostMetadataRamCache, sheetTag.hostId)
+            }
             contentBox.removeAllViews()
             contentBox.addView(
                 TextView(activity).apply {
@@ -726,6 +820,7 @@ object AStudioSheetHelper {
                 try {
                     val st = withContext(Dispatchers.IO) { app.api.fetchAStudioStatus(refresh, sheetTag) }
                     if (!isAlive(seq)) return@launch
+                    AStudioCacheLogic.storeStatus(app.hostMetadataRamCache, sheetTag, st)
                     if (!st.signedIn) {
                         renderSignedOut(st, seq)
                     } else {
@@ -837,210 +932,220 @@ object AStudioSheetHelper {
             !disposed && !activity.isFinishing && !activity.isDestroyed &&
                 app.currentHostEpoch() == sheetTag.epoch
 
-        contentBox.addView(
-            TextView(activity).apply {
-                text = "正在拉取桌面端可用模型..."
-                textSize = 13f
-                setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
-                setPadding(0, (12 * dp).toInt(), 0, (12 * dp).toInt())
+        fun renderModelsMeta(meta: AStudioModelsPayload) {
+            contentBox.removeAllViews()
+            val enabledModels = meta.models.filter { !it.disabled }
+            var selectedModelId = meta.settings.modelId
+            var selectedEffort = meta.settings.reasoningEffort
+            var selectedPerm = meta.settings.permissionMode
+
+            contentBox.addView(ThemeHelper.createFieldLabel(activity, "模型"))
+            val modelListBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+            contentBox.addView(modelListBox)
+
+            val effortLabel = ThemeHelper.createFieldLabel(activity, "推理强度")
+            val effortRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, (4 * dp).toInt(), 0, (10 * dp).toInt())
             }
-        )
+            val effortScroll = android.widget.HorizontalScrollView(activity).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(effortRow)
+            }
+            contentBox.addView(effortLabel)
+            contentBox.addView(effortScroll)
 
-        loadJob = scope.launch {
-            try {
-                val meta = withContext(Dispatchers.IO) {
-                    app.api.fetchAStudioModels(conversationId, hostTag = sheetTag)
+            fun refreshEfforts() {
+                val mod: AStudioModelOption? = enabledModels.firstOrNull { it.modelId == selectedModelId }
+                val efforts = mod?.reasoningEfforts.orEmpty()
+                if (efforts.isEmpty()) {
+                    effortLabel.visibility = View.GONE
+                    effortScroll.visibility = View.GONE
+                    selectedEffort = ""
+                    return
                 }
-                if (!isSheetAlive()) return@launch
-
-                contentBox.removeAllViews()
-                val enabledModels = meta.models.filter { !it.disabled }
-                var selectedModelId = meta.settings.modelId
-                var selectedEffort = meta.settings.reasoningEffort
-                var selectedPerm = meta.settings.permissionMode
-
-                contentBox.addView(ThemeHelper.createFieldLabel(activity, "模型"))
-                val modelListBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-                contentBox.addView(modelListBox)
-
-                val effortLabel = ThemeHelper.createFieldLabel(activity, "推理强度")
-                val effortRow = LinearLayout(activity).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    setPadding(0, (4 * dp).toInt(), 0, (10 * dp).toInt())
+                effortLabel.visibility = View.VISIBLE
+                effortScroll.visibility = View.VISIBLE
+                if (selectedEffort.isNotBlank() && selectedEffort !in efforts) {
+                    selectedEffort = efforts.first()
                 }
-                val effortScroll = android.widget.HorizontalScrollView(activity).apply {
-                    isHorizontalScrollBarEnabled = false
-                    addView(effortRow)
-                }
-                contentBox.addView(effortLabel)
-                contentBox.addView(effortScroll)
-
-                fun refreshEfforts() {
-                    val mod: AStudioModelOption? = enabledModels.firstOrNull { it.modelId == selectedModelId }
-                    val efforts = mod?.reasoningEfforts.orEmpty()
-                    if (efforts.isEmpty()) {
-                        effortLabel.visibility = View.GONE
-                        effortScroll.visibility = View.GONE
-                        selectedEffort = ""
-                        return
-                    }
-                    effortLabel.visibility = View.VISIBLE
-                    effortScroll.visibility = View.VISIBLE
-                    if (selectedEffort.isNotBlank() && selectedEffort !in efforts) {
-                        selectedEffort = efforts.first()
-                    }
-                    effortRow.removeAllViews()
-                    for (ef in efforts) {
-                        val active = ef == selectedEffort
-                        val chip = TextView(activity).apply {
-                            text = ef
-                            textSize = 12.5f
-                            setPadding((12 * dp).toInt(), (7 * dp).toInt(), (12 * dp).toInt(), (7 * dp).toInt())
-                            setBackgroundResource(if (active) R.drawable.bg_option_selected_ripple else R.drawable.bg_option_normal_ripple)
-                            setTextColor(
-                                ContextCompat.getColor(
-                                    activity,
-                                    if (active) R.color.accent_blue_text else R.color.text_secondary
-                                )
-                            )
-                            setOnClickListener {
-                                selectedEffort = ef
-                                refreshEfforts()
-                            }
-                        }
-                        effortRow.addView(
-                            chip,
-                            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                                marginEnd = (8 * dp).toInt()
-                            }
-                        )
-                    }
-                }
-
-                fun refreshModelList() {
-                    modelListBox.removeAllViews()
-                    for (m in enabledModels) {
-                        val active = m.modelId == selectedModelId
-                        val grp = if (m.group.isNotBlank() && m.group != "builtin") " [${m.group}]" else ""
-                        val row = TextView(activity).apply {
-                            text = "${if (active) "✓ " else ""}${m.name.ifBlank { m.modelId }}$grp"
-                            textSize = 13f
-                            setPadding((12 * dp).toInt(), (9 * dp).toInt(), (12 * dp).toInt(), (9 * dp).toInt())
-                            setBackgroundResource(if (active) R.drawable.bg_option_selected_ripple else R.drawable.bg_option_normal_ripple)
-                            setTextColor(
-                                ContextCompat.getColor(
-                                    activity,
-                                    if (active) R.color.accent_blue_text else R.color.text_primary
-                                )
-                            )
-                            setOnClickListener {
-                                selectedModelId = m.modelId
-                                refreshModelList()
-                                refreshEfforts()
-                            }
-                        }
-                        modelListBox.addView(
-                            row,
-                            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                                bottomMargin = (6 * dp).toInt()
-                            }
-                        )
-                    }
-                }
-
-                refreshModelList()
-                refreshEfforts()
-
-                val perms = if (meta.permissionModes.isNotEmpty()) {
-                    meta.permissionModes.map { it.value to it.label }
-                } else {
-                    listOf("approval-required" to "操作前确认", "auto" to "自动", "full-access" to "完全访问")
-                }
-                contentBox.addView(ThemeHelper.createFieldLabel(activity, "权限模式"))
-                val permRow = LinearLayout(activity).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    setPadding(0, (4 * dp).toInt(), 0, (6 * dp).toInt())
-                }
-                val permScroll = android.widget.HorizontalScrollView(activity).apply {
-                    isHorizontalScrollBarEnabled = false
-                    addView(permRow)
-                }
-                contentBox.addView(permScroll)
-
-                fun refreshPerms() {
-                    permRow.removeAllViews()
-                    for ((value, label) in perms) {
-                        val active = value == selectedPerm
-                        val chip = TextView(activity).apply {
-                            text = label
-                            textSize = 12.5f
-                            setPadding((12 * dp).toInt(), (7 * dp).toInt(), (12 * dp).toInt(), (7 * dp).toInt())
-                            setBackgroundResource(if (active) R.drawable.bg_option_selected_ripple else R.drawable.bg_option_normal_ripple)
-                            setTextColor(
-                                ContextCompat.getColor(
-                                    activity,
-                                    if (active) R.color.accent_blue_text else R.color.text_secondary
-                                )
-                            )
-                            setOnClickListener {
-                                selectedPerm = value
-                                refreshPerms()
-                            }
-                        }
-                        permRow.addView(
-                            chip,
-                            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                                marginEnd = (8 * dp).toInt()
-                            }
-                        )
-                    }
-                }
-                refreshPerms()
-
-                btnApply.isEnabled = true
-                btnApply.setOnClickListener {
-                    if (!isSheetAlive()) return@setOnClickListener
-                    applyJob?.cancel()
-                    btnApply.isEnabled = false
-                    btnApply.text = "应用中..."
-                    applyJob = scope.launch {
-                        try {
-                            withContext(Dispatchers.IO) {
-                                app.api.updateAStudioSettings(
-                                    conversationId = conversationId,
-                                    modelId = selectedModelId,
-                                    reasoningEffort = selectedEffort,
-                                    permissionMode = selectedPerm,
-                                    hostTag = sheetTag
-                                )
-                            }
-                            if (!isSheetAlive()) return@launch
-                            Toast.makeText(activity, "已更新 AStudio 会话模型与权限", Toast.LENGTH_SHORT).show()
-                            sheet.dismiss()
-                            onUpdated()
-                        } catch (e: Throwable) {
-                            if (e is CancellationException) throw e
-                            if (e is HostSwitchingException) return@launch
-                            if (isSheetAlive()) {
-                                btnApply.isEnabled = true
-                                btnApply.text = "应用设置"
-                                Toast.makeText(activity, "更新失败：${e.message}", Toast.LENGTH_LONG).show()
-                            }
-                        }
-                    }
-                }
-            } catch (e: Throwable) {
-                if (e is CancellationException) throw e
-                if (e is HostSwitchingException) return@launch
-                if (!isSheetAlive()) return@launch
-                contentBox.removeAllViews()
-                contentBox.addView(
-                    TextView(activity).apply {
-                        text = "拉取模型失败：${e.message}"
+                effortRow.removeAllViews()
+                for (ef in efforts) {
+                    val active = ef == selectedEffort
+                    val chip = TextView(activity).apply {
+                        text = ef
                         textSize = 12.5f
-                        setTextColor(ContextCompat.getColor(activity, R.color.status_red_text))
+                        setPadding((12 * dp).toInt(), (7 * dp).toInt(), (12 * dp).toInt(), (7 * dp).toInt())
+                        setBackgroundResource(if (active) R.drawable.bg_option_selected_ripple else R.drawable.bg_option_normal_ripple)
+                        setTextColor(
+                            ContextCompat.getColor(
+                                activity,
+                                if (active) R.color.accent_blue_text else R.color.text_secondary
+                            )
+                        )
+                        setOnClickListener {
+                            selectedEffort = ef
+                            refreshEfforts()
+                        }
                     }
-                )
+                    effortRow.addView(
+                        chip,
+                        LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            marginEnd = (8 * dp).toInt()
+                        }
+                    )
+                }
+            }
+
+            fun refreshModelList() {
+                modelListBox.removeAllViews()
+                for (m in enabledModels) {
+                    val active = m.modelId == selectedModelId
+                    val grp = if (m.group.isNotBlank() && m.group != "builtin") " [${m.group}]" else ""
+                    val row = TextView(activity).apply {
+                        text = "${if (active) "✓ " else ""}${m.name.ifBlank { m.modelId }}$grp"
+                        textSize = 13f
+                        setPadding((12 * dp).toInt(), (9 * dp).toInt(), (12 * dp).toInt(), (9 * dp).toInt())
+                        setBackgroundResource(if (active) R.drawable.bg_option_selected_ripple else R.drawable.bg_option_normal_ripple)
+                        setTextColor(
+                            ContextCompat.getColor(
+                                activity,
+                                if (active) R.color.accent_blue_text else R.color.text_primary
+                            )
+                        )
+                        setOnClickListener {
+                            selectedModelId = m.modelId
+                            refreshModelList()
+                            refreshEfforts()
+                        }
+                    }
+                    modelListBox.addView(
+                        row,
+                        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            bottomMargin = (6 * dp).toInt()
+                        }
+                    )
+                }
+            }
+
+            refreshModelList()
+            refreshEfforts()
+
+            val perms = if (meta.permissionModes.isNotEmpty()) {
+                meta.permissionModes.map { it.value to it.label }
+            } else {
+                listOf("approval-required" to "操作前确认", "auto" to "自动", "full-access" to "完全访问")
+            }
+            contentBox.addView(ThemeHelper.createFieldLabel(activity, "权限模式"))
+            val permRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, (4 * dp).toInt(), 0, (6 * dp).toInt())
+            }
+            val permScroll = android.widget.HorizontalScrollView(activity).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(permRow)
+            }
+            contentBox.addView(permScroll)
+
+            fun refreshPerms() {
+                permRow.removeAllViews()
+                for ((value, label) in perms) {
+                    val active = value == selectedPerm
+                    val chip = TextView(activity).apply {
+                        text = label
+                        textSize = 12.5f
+                        setPadding((12 * dp).toInt(), (7 * dp).toInt(), (12 * dp).toInt(), (7 * dp).toInt())
+                        setBackgroundResource(if (active) R.drawable.bg_option_selected_ripple else R.drawable.bg_option_normal_ripple)
+                        setTextColor(
+                            ContextCompat.getColor(
+                                activity,
+                                if (active) R.color.accent_blue_text else R.color.text_secondary
+                            )
+                        )
+                        setOnClickListener {
+                            selectedPerm = value
+                            refreshPerms()
+                        }
+                    }
+                    permRow.addView(
+                        chip,
+                        LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            marginEnd = (8 * dp).toInt()
+                        }
+                    )
+                }
+            }
+            refreshPerms()
+
+            btnApply.isEnabled = true
+            btnApply.setOnClickListener {
+                if (!isSheetAlive()) return@setOnClickListener
+                applyJob?.cancel()
+                btnApply.isEnabled = false
+                btnApply.text = "应用中..."
+                applyJob = scope.launch {
+                    try {
+                        withContext(Dispatchers.IO) {
+                            app.api.updateAStudioSettings(
+                                conversationId = conversationId,
+                                modelId = selectedModelId,
+                                reasoningEffort = selectedEffort,
+                                permissionMode = selectedPerm,
+                                hostTag = sheetTag
+                            )
+                        }
+                        AStudioCacheLogic.invalidateAll(app.hostMetadataRamCache, sheetTag.hostId)
+                        if (!isSheetAlive()) return@launch
+                        Toast.makeText(activity, "已更新 AStudio 会话模型与权限", Toast.LENGTH_SHORT).show()
+                        sheet.dismiss()
+                        onUpdated()
+                    } catch (e: Throwable) {
+                        if (e is CancellationException) throw e
+                        if (e is HostSwitchingException) return@launch
+                        if (isSheetAlive()) {
+                            btnApply.isEnabled = true
+                            btnApply.text = "应用设置"
+                            Toast.makeText(activity, "更新失败：${e.message}", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            }
+        }
+
+        val cachedModels = AStudioCacheLogic.lookupModels(app.hostMetadataRamCache, sheetTag, conversationId)
+        if (cachedModels != null) {
+            renderModelsMeta(cachedModels)
+        } else {
+            contentBox.addView(
+                TextView(activity).apply {
+                    text = "正在拉取桌面端可用模型..."
+                    textSize = 13f
+                    setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
+                    setPadding(0, (12 * dp).toInt(), 0, (12 * dp).toInt())
+                }
+            )
+
+            loadJob = scope.launch {
+                try {
+                    val meta = withContext(Dispatchers.IO) {
+                        app.api.fetchAStudioModels(conversationId, hostTag = sheetTag)
+                    }
+                    if (!isSheetAlive()) return@launch
+                    AStudioCacheLogic.storeModels(app.hostMetadataRamCache, sheetTag, conversationId, meta)
+                    renderModelsMeta(meta)
+                } catch (e: Throwable) {
+                    if (e is CancellationException) throw e
+                    if (e is HostSwitchingException) return@launch
+                    if (!isSheetAlive()) return@launch
+                    contentBox.removeAllViews()
+                    contentBox.addView(
+                        TextView(activity).apply {
+                            text = "拉取模型失败：${e.message}"
+                            textSize = 12.5f
+                            setTextColor(ContextCompat.getColor(activity, R.color.status_red_text))
+                        }
+                    )
+                }
             }
         }
 

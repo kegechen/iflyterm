@@ -1,6 +1,7 @@
 package io.qzz.ifly.agychat
 
 import android.app.Activity
+import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -39,9 +40,16 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
+import io.qzz.ifly.agychat.cache.CacheLookupResult
+import io.qzz.ifly.agychat.cache.CacheVariant
+import io.qzz.ifly.agychat.cache.ContentCategory
+import io.qzz.ifly.agychat.cache.EncryptedSnapshotCache
+import io.qzz.ifly.agychat.cache.LocalContentCache
+import io.qzz.ifly.agychat.cache.SnapshotNamespace
 import io.qzz.ifly.agychat.data.SessionFileCounts
 import io.qzz.ifly.agychat.data.SessionFileItem
 import io.qzz.ifly.agychat.data.SessionFilesFetchResult
+import io.qzz.ifly.agychat.data.SessionFilesResponse
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -54,19 +62,330 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.IOException
+import java.util.Locale
+
+/**
+ * Pure-JVM binary cache snapshot codec, page-0 guard, and `mtime_ms` reverse-calibration logic for
+ * [SessionFilesSheetHelper]. Strictly zero `org.json.*`, `AgyJsonParser`, or Android runtime dependencies.
+ */
+object SessionFilesCacheLogic {
+    const val SNAPSHOT_SCHEMA_VERSION: Int = 1
+
+    private const val CODEC_MAGIC = 0x49465346 // "IFSF"
+    private const val CODEC_VERSION = 1
+    private const val MAX_DECODE_ITEMS = 1024
+    private const val MAX_DECODE_RECENT_SEQS = 1024
+    private const val MAX_DECODE_STRING_BYTES = 2 * 1024 * 1024
+
+    data class ReconcileReport(
+        val evictedDeleted: Int = 0,
+        val evictedStale: Int = 0,
+        val refreshedMtime: Int = 0
+    )
+
+    fun isSnapshotCacheable(offset: Int, query: String): Boolean {
+        return EncryptedSnapshotCache.isSessionFilesCacheable(offset, query)
+    }
+
+    fun buildSnapshotKey(conversationId: String, wtPid: Long, category: String): String {
+        val cleanCid = conversationId.trim()
+        val cleanCat = category.trim().lowercase(Locale.US).ifBlank { SessionFilesLogic.CATEGORY_ALL }
+        return "sf|cid=$cleanCid|pid=$wtPid|cat=$cleanCat"
+    }
+
+    fun encodeSessionFilesPayload(resp: SessionFilesResponse): ByteArray {
+        val baos = ByteArrayOutputStream(512 + resp.items.size * 220)
+        val dos = DataOutputStream(baos)
+        dos.writeInt(CODEC_MAGIC)
+        dos.writeInt(CODEC_VERSION)
+        dos.writeBoolean(resp.ok)
+        writeStr(dos, resp.conversationId)
+        dos.writeLong(resp.boundPid)
+        writeStr(dos, resp.category)
+        writeStr(dos, resp.query)
+        dos.writeInt(resp.counts.all)
+        dos.writeInt(resp.counts.image)
+        dos.writeInt(resp.counts.doc)
+        dos.writeInt(resp.counts.code)
+        dos.writeInt(resp.counts.other)
+        dos.writeInt(resp.total)
+        dos.writeInt(resp.offset)
+        dos.writeInt(resp.limit)
+        dos.writeBoolean(resp.hasMore)
+        dos.writeInt(resp.items.size)
+        for (item in resp.items) {
+            writeStr(dos, item.id)
+            writeStr(dos, item.path)
+            writeStr(dos, item.displayPath)
+            writeStr(dos, item.name)
+            writeStr(dos, item.ext)
+            writeStr(dos, item.category)
+            writeStr(dos, item.mimeType)
+            dos.writeLong(item.sizeBytes)
+            dos.writeLong(item.mtimeMs)
+            dos.writeBoolean(item.exists)
+            dos.writeBoolean(item.downloadable)
+            dos.writeBoolean(item.previewable)
+            writeStr(dos, item.sourceKind)
+            writeStr(dos, item.toolName)
+            dos.writeInt(item.latestSeq)
+            writeStr(dos, item.latestMsgId)
+            writeStr(dos, item.latestRole)
+            writeStr(dos, item.latestAt)
+            dos.writeInt(item.occurrenceCount)
+            dos.writeInt(item.recentSeqs.size)
+            for (seq in item.recentSeqs) {
+                dos.writeInt(seq)
+            }
+        }
+        dos.flush()
+        return baos.toByteArray()
+    }
+
+    fun decodeSessionFilesPayload(bytes: ByteArray): SessionFilesResponse? {
+        if (bytes.size < 8) return null
+        return try {
+            val dis = DataInputStream(ByteArrayInputStream(bytes))
+            if (dis.readInt() != CODEC_MAGIC) return null
+            if (dis.readInt() != CODEC_VERSION) return null
+            val ok = dis.readBoolean()
+            val conversationId = readStr(dis)
+            val boundPid = dis.readLong()
+            val category = readStr(dis)
+            val query = readStr(dis)
+            val counts = SessionFileCounts(
+                all = dis.readInt(),
+                image = dis.readInt(),
+                doc = dis.readInt(),
+                code = dis.readInt(),
+                other = dis.readInt()
+            )
+            val total = dis.readInt()
+            val offset = dis.readInt()
+            val limit = dis.readInt()
+            val hasMore = dis.readBoolean()
+            val itemCount = dis.readInt()
+            if (itemCount < 0 || itemCount > MAX_DECODE_ITEMS) return null
+            val items = ArrayList<SessionFileItem>(itemCount)
+            repeat(itemCount) {
+                val id = readStr(dis)
+                val path = readStr(dis)
+                val displayPath = readStr(dis)
+                val name = readStr(dis)
+                val ext = readStr(dis)
+                val itemCat = readStr(dis)
+                val mimeType = readStr(dis)
+                val sizeBytes = dis.readLong()
+                val mtimeMs = dis.readLong()
+                val exists = dis.readBoolean()
+                val downloadable = dis.readBoolean()
+                val previewable = dis.readBoolean()
+                val sourceKind = readStr(dis)
+                val toolName = readStr(dis)
+                val latestSeq = dis.readInt()
+                val latestMsgId = readStr(dis)
+                val latestRole = readStr(dis)
+                val latestAt = readStr(dis)
+                val occurrenceCount = dis.readInt()
+                val seqCount = dis.readInt()
+                if (seqCount < 0 || seqCount > MAX_DECODE_RECENT_SEQS) return null
+                val recentSeqs = ArrayList<Int>(seqCount)
+                repeat(seqCount) {
+                    recentSeqs.add(dis.readInt())
+                }
+                items.add(
+                    SessionFileItem(
+                        id = id,
+                        path = path,
+                        displayPath = displayPath,
+                        name = name,
+                        ext = ext,
+                        category = itemCat,
+                        mimeType = mimeType,
+                        sizeBytes = sizeBytes,
+                        mtimeMs = mtimeMs,
+                        exists = exists,
+                        downloadable = downloadable,
+                        previewable = previewable,
+                        sourceKind = sourceKind,
+                        toolName = toolName,
+                        latestSeq = latestSeq,
+                        latestMsgId = latestMsgId,
+                        latestRole = latestRole,
+                        latestAt = latestAt,
+                        occurrenceCount = occurrenceCount,
+                        recentSeqs = recentSeqs
+                    )
+                )
+            }
+            SessionFilesResponse(
+                ok = ok,
+                conversationId = conversationId,
+                boundPid = boundPid,
+                category = category,
+                query = query,
+                counts = counts,
+                total = total,
+                offset = offset,
+                limit = limit,
+                hasMore = hasMore,
+                items = items
+            )
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * Reverse-calibrates [LocalContentCache] using the latest authoritative `exists`, `mtime_ms`,
+     * and `size_bytes` returned by `GET /api/agy/session-files`:
+     * - Deleted files (`!item.exists`): immediately evict all variants & L1 thumbnails.
+     * - Changed files (`mtime_ms` or `size_bytes` mismatch vs cached entry): immediately evict
+     *   stale variants so thumbnails and previews fetch the updated file cleanly.
+     * - Matching files missing `remoteMtimeMs` in index: backfill `mtime_ms` so subsequent opens
+     *   with `EXTRA_KNOWN_MTIME_MS` achieve zero-network instant open.
+     */
+    fun reconcileItemsWithContentCache(
+        hostTag: HostTag,
+        items: List<SessionFileItem>,
+        contentCache: LocalContentCache,
+        onPathInvalidated: (String) -> Unit = {}
+    ): ReconcileReport {
+        var evictedDeleted = 0
+        var evictedStale = 0
+        var refreshedMtime = 0
+        for (item in items) {
+            val path = item.path.trim()
+            if (path.isEmpty()) continue
+            if (!item.exists) {
+                val removed = contentCache.evictAllVariants(hostTag, path)
+                onPathInvalidated(path)
+                if (removed > 0) evictedDeleted++
+                continue
+            }
+            if (item.mtimeMs <= 0L) continue
+
+            val origHit = contentCache.lookup(
+                hostTag = hostTag,
+                remotePath = path,
+                variant = CacheVariant.ORIG,
+                knownSizeBytes = item.sizeBytes,
+                knownMtimeMs = item.mtimeMs
+            )
+            if (origHit is CacheLookupResult.Hit) {
+                val mtimeMismatch = origHit.entry.remoteMtimeMs > 0L && origHit.entry.remoteMtimeMs != item.mtimeMs
+                val sizeMismatch = item.sizeBytes > 0L && origHit.entry.plainSize != item.sizeBytes
+                if (mtimeMismatch || sizeMismatch) {
+                    contentCache.evictAllVariants(hostTag, path)
+                    onPathInvalidated(path)
+                    evictedStale++
+                    continue
+                } else if (origHit.entry.remoteMtimeMs <= 0L) {
+                    if (contentCache.markVerifiedNotModified(
+                            hostTag = hostTag,
+                            remotePath = path,
+                            variant = CacheVariant.ORIG,
+                            newRemoteMtimeMs = item.mtimeMs
+                        )
+                    ) {
+                        refreshedMtime++
+                    }
+                }
+            }
+
+            // Also check cached thumbnail variants against latest mtime_ms.
+            var thumbStale = false
+            for (v in listOf(CacheVariant.THUMB_144, CacheVariant.THUMB_360, CacheVariant.THUMB_480)) {
+                val tHit = contentCache.lookup(
+                    hostTag = hostTag,
+                    remotePath = path,
+                    variant = v,
+                    knownSizeBytes = -1L,
+                    knownMtimeMs = item.mtimeMs,
+                    categoryOverride = ContentCategory.STATIC_MEDIA
+                )
+                if (tHit is CacheLookupResult.Hit) {
+                    if (tHit.entry.remoteMtimeMs > 0L && tHit.entry.remoteMtimeMs != item.mtimeMs) {
+                        thumbStale = true
+                        break
+                    } else if (tHit.entry.remoteMtimeMs <= 0L) {
+                        contentCache.markVerifiedNotModified(
+                            hostTag = hostTag,
+                            remotePath = path,
+                            variant = v,
+                            newRemoteMtimeMs = item.mtimeMs
+                        )
+                    }
+                }
+            }
+            if (thumbStale) {
+                contentCache.evictAllVariants(hostTag, path)
+                onPathInvalidated(path)
+                evictedStale++
+            }
+        }
+        return ReconcileReport(
+            evictedDeleted = evictedDeleted,
+            evictedStale = evictedStale,
+            refreshedMtime = refreshedMtime
+        )
+    }
+
+    private fun writeStr(dos: DataOutputStream, s: String) {
+        val bytes = s.toByteArray(Charsets.UTF_8)
+        dos.writeInt(bytes.size)
+        if (bytes.isNotEmpty()) dos.write(bytes)
+    }
+
+    private fun readStr(dis: DataInputStream): String {
+        val len = dis.readInt()
+        if (len < 0 || len > MAX_DECODE_STRING_BYTES) {
+            throw IOException("Invalid string length: $len")
+        }
+        if (len == 0) return ""
+        val buf = ByteArray(len)
+        dis.readFully(buf)
+        return String(buf, Charsets.UTF_8)
+    }
+}
 
 /**
  * 90% screen-height single-layer BottomSheet for Session Files Hub
  * (`session_files_ui_design.md` §1–§6).
  *
  * Guarantees:
- * - Always shown via `ThemeHelper.safeShowSheet(activity, sheet)` + `applyBottomSheetInsets`.
+ * - Always shown via `GlobalMoreSheetHelper.pushPageAndShow(...)` (zero bare `.show()`).
  * - `behavior.isDraggable = false` so vertical file/grid scrolling never conflicts with sheet drag.
+ * - Explicitly bound to [HostTag] with `HostSwitchListener` auto-dismiss + unregister on cleanup.
+ * - Encrypted page-0 SWR snapshot (`offset == 0 && q.isBlank()`) via `EncryptedSnapshotCache`
+ *   plus `mtime_ms` reverse-calibration against `LocalContentCache`.
  * - Cancels all in-flight search, pagination, and thumbnail jobs on dismiss / Lifecycle.onDestroy.
  * - Zero nested clickable views (file content area and Locate Message button are sibling containers).
  * - Zero bare emojis; all 44dp+ touch targets and 28/28 WCAG AA DayNight contrast ratios.
  */
 object SessionFilesSheetHelper {
+
+    private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /**
+     * Helper to forward known `mtime_ms` / `size_bytes` extras onto a [FilePreviewActivity] intent
+     * so previews achieve zero-network instant open when the cached version matches.
+     */
+    fun putKnownFileMetaExtras(intent: Intent, item: SessionFileItem): Intent {
+        if (item.mtimeMs > 0L) {
+            intent.putExtra(FilePreviewActivity.EXTRA_KNOWN_MTIME_MS, item.mtimeMs)
+        }
+        if (item.sizeBytes > 0L) {
+            intent.putExtra(FilePreviewActivity.EXTRA_KNOWN_SIZE_BYTES, item.sizeBytes)
+        }
+        return intent
+    }
 
     fun show(
         activity: Activity,
@@ -127,8 +446,13 @@ object SessionFilesSheetHelper {
             thumbBatchJob = SupervisorJob(sheetScope.coroutineContext[Job])
         }
 
-        suspend fun loadThumbDeduplicated(remotePath: String, maxSidePx: Int): Bitmap? {
-            val cached = ChatImageHelper.getCachedThumbnail(hostTag.hostId, remotePath)
+        suspend fun loadThumbDeduplicated(
+            remotePath: String,
+            maxSidePx: Int,
+            knownMtimeMs: Long = -1L,
+            knownSizeBytes: Long = -1L
+        ): Bitmap? {
+            val cached = ChatImageHelper.getCachedThumbnail(hostTag.hostId, remotePath, maxSidePx)
             if (cached != null) return cached
             val key = "$remotePath|$maxSidePx"
             val existing = inFlightThumbs[key]
@@ -142,7 +466,9 @@ object SessionFilesSheetHelper {
                             api = AgyChatApp.instance.api,
                             hostTag = hostTag,
                             remotePath = remotePath,
-                            maxSidePx = maxSidePx
+                            maxSidePx = maxSidePx,
+                            knownMtimeMs = knownMtimeMs,
+                            knownSizeBytes = knownSizeBytes
                         )
                     }
                 } finally {
@@ -158,9 +484,12 @@ object SessionFilesSheetHelper {
             return app.getActiveHostId() == hostTag.hostId && app.currentHostEpoch() == hostTag.epoch
         }
 
+        lateinit var hostSwitchListener: HostSwitchListener
+
         fun cleanup() {
             if (dismissed) return
             dismissed = true
+            runCatching { AgyChatApp.instance.removeHostSwitchListener(hostSwitchListener) }
             genGuard.invalidate()
             debounceJob?.cancel()
             fetchJob?.cancel()
@@ -168,6 +497,16 @@ object SessionFilesSheetHelper {
             thumbBatchJob.cancel()
             sheetScope.cancel()
         }
+
+        hostSwitchListener = object : HostSwitchListener {
+            override fun onHostSwitched(newHostId: String, newEpoch: Long) {
+                if (newHostId != hostTag.hostId || newEpoch != hostTag.epoch) {
+                    cleanup()
+                    runCatching { sheet.dismiss() }
+                }
+            }
+        }
+        AgyChatApp.instance.addHostSwitchListener(hostSwitchListener)
 
         val owner = activity as? LifecycleOwner
         val lifecycleObserver = object : DefaultLifecycleObserver {
@@ -684,7 +1023,7 @@ object SessionFilesSheetHelper {
                             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
                         )
                     } else if (item.path.isNotBlank()) {
-                        val cached = ChatImageHelper.getCachedThumbnail(hostTag.hostId, item.path)
+                        val cached = ChatImageHelper.getCachedThumbnail(hostTag.hostId, item.path, maxSidePx = 360)
                         if (cached != null) {
                             ivThumb.setImageBitmap(cached)
                         } else {
@@ -694,7 +1033,12 @@ object SessionFilesSheetHelper {
                                 item.name.substringAfterLast('.', "")
                             }.uppercase().take(5).ifBlank { "IMG" }
                             sheetScope.launch(thumbBatchJob) {
-                                val bmp = loadThumbDeduplicated(expectedPath, maxSidePx = 360)
+                                val bmp = loadThumbDeduplicated(
+                                    remotePath = expectedPath,
+                                    maxSidePx = 360,
+                                    knownMtimeMs = item.mtimeMs,
+                                    knownSizeBytes = item.sizeBytes
+                                )
                                 if (!dismissed && isHostStillCurrent() && cell.tag == expectedPath) {
                                     if (bmp != null) {
                                         ivThumb.setImageBitmap(bmp)
@@ -841,7 +1185,7 @@ object SessionFilesSheetHelper {
                                     scaleType = ImageView.ScaleType.CENTER_CROP
                                     importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                                 }
-                                val cached = ChatImageHelper.getCachedThumbnail(hostTag.hostId, item.path)
+                                val cached = ChatImageHelper.getCachedThumbnail(hostTag.hostId, item.path, maxSidePx = 144)
                                 if (cached != null) {
                                     ivMini.setImageBitmap(cached)
                                     iconBox.addView(ivMini, FrameLayout.LayoutParams(px(36), px(36)))
@@ -855,7 +1199,12 @@ object SessionFilesSheetHelper {
                                     if (item.path.isNotBlank()) {
                                         val expectedPath = item.path
                                         sheetScope.launch(thumbBatchJob) {
-                                            val bmp = loadThumbDeduplicated(expectedPath, maxSidePx = 144)
+                                            val bmp = loadThumbDeduplicated(
+                                                remotePath = expectedPath,
+                                                maxSidePx = 144,
+                                                knownMtimeMs = item.mtimeMs,
+                                                knownSizeBytes = item.sizeBytes
+                                            )
                                             if (!dismissed && isHostStillCurrent() && card.tag == expectedPath && bmp != null) {
                                                 iconBox.removeAllViews()
                                                 ivMini.setImageBitmap(bmp)
@@ -1099,7 +1448,7 @@ object SessionFilesSheetHelper {
             }
         }
 
-        lateinit var fetchPage: (reset: Boolean) -> Unit
+        lateinit var fetchPage: (reset: Boolean, forceNetwork: Boolean) -> Unit
 
         fun renderEmptyOrError(title: String, subtitle: String, actions: List<Pair<String, Pair<Boolean, () -> Unit>>> = emptyList()) {
             rvFiles.visibility = View.GONE
@@ -1139,7 +1488,7 @@ object SessionFilesSheetHelper {
                         acts.add("查看全部 (${currentCounts.all})" to (true to {
                             activeCategory = SessionFilesLogic.CATEGORY_ALL
                             renderCategoryTabs()
-                            fetchPage(true)
+                            fetchPage(true, false)
                         }))
                     }
                     acts.add("清空搜索条件" to (acts.isEmpty() to {
@@ -1158,7 +1507,7 @@ object SessionFilesSheetHelper {
                         listOf("查看全部 (${currentCounts.all})" to (true to {
                             activeCategory = SessionFilesLogic.CATEGORY_ALL
                             renderCategoryTabs()
-                            fetchPage(true)
+                            fetchPage(true, false)
                         }))
                     )
                 } else {
@@ -1174,7 +1523,7 @@ object SessionFilesSheetHelper {
             adapter.notifyDataSetChanged()
         }
 
-        fetchPage = { reset ->
+        fetchPage = { reset, forceNetwork ->
             if (!dismissed && isHostStillCurrent()) {
                 var shouldRun = false
                 if (reset) {
@@ -1208,9 +1557,47 @@ object SessionFilesSheetHelper {
                     val offset = if (reset) 0 else loadedItems.size
                     val reqCat = activeCategory
                     val reqQ = activeQuery
+                    val cacheableSnapshot = reset && SessionFilesCacheLogic.isSnapshotCacheable(offset, reqQ)
+                    val snapshotKey = if (cacheableSnapshot) {
+                        SessionFilesCacheLogic.buildSnapshotKey(conversationId, wtPid, reqCat)
+                    } else {
+                        ""
+                    }
+
                     fetchJob = sheetScope.launch {
+                        val app = AgyChatApp.instance
+                        val snapCache = app.encryptedSnapshotCache
+                        var hydratedFromSnapshot = false
+                        // 1. SWR instant paint from encrypted page-0 snapshot when offset == 0 && q.isBlank().
+                        if (cacheableSnapshot && !forceNetwork) {
+                            val cachedResp = withContext(Dispatchers.IO) {
+                                val read = snapCache.get(
+                                    hostTag = hostTag,
+                                    namespace = SnapshotNamespace.SESSION_FILES,
+                                    key = snapshotKey,
+                                    expectedSchemaVersion = SessionFilesCacheLogic.SNAPSHOT_SCHEMA_VERSION
+                                )
+                                read?.payloadBytes?.let { SessionFilesCacheLogic.decodeSessionFilesPayload(it) }
+                            }
+                            if (cachedResp != null && !dismissed && genGuard.isCurrent(reqGen) && isHostStillCurrent()) {
+                                hydratedFromSnapshot = true
+                                currentCounts = cachedResp.counts
+                                currentTotal = cachedResp.total
+                                currentHasMore = cachedResp.hasMore
+                                loadedItems = SessionFilesLogic.mergePaginatedFiles(
+                                    existing = emptyList(),
+                                    incoming = cachedResp.items,
+                                    reset = true
+                                )
+                                renderCategoryTabs()
+                                applyLoadedList()
+                            }
+                        }
+
+                        // 2. Fetch latest authoritative list from PC host (always bound to explicit hostTag).
+                        val snapGuard = if (cacheableSnapshot) snapCache.captureWriteGuard(hostTag) else null
                         try {
-                            val res = AgyChatApp.instance.api.fetchSessionFiles(
+                            val res = app.api.fetchSessionFiles(
                                 conversationId = conversationId,
                                 wtPid = wtPid,
                                 category = reqCat,
@@ -1237,6 +1624,40 @@ object SessionFilesSheetHelper {
                                     )
                                     renderCategoryTabs()
                                     applyLoadedList()
+
+                                    // Persist page-0 encrypted snapshot & reverse-calibrate LocalContentCache on a
+                                    // sheet-independent IO scope so closing the sheet right after fetch does not drop
+                                    // the freshly fetched snapshot (still protected by snapGuard's 4-way gate).
+                                    persistScope.launch {
+                                        runCatching {
+                                            val hostStillCurrent =
+                                                app.getActiveHostId() == hostTag.hostId &&
+                                                    app.currentHostEpoch() == hostTag.epoch
+                                            if (cacheableSnapshot && hostStillCurrent) {
+                                                val encoded = SessionFilesCacheLogic.encodeSessionFilesPayload(data)
+                                                snapCache.putBytes(
+                                                    hostTag = hostTag,
+                                                    namespace = SnapshotNamespace.SESSION_FILES,
+                                                    key = snapshotKey,
+                                                    payloadBytes = encoded,
+                                                    schemaVersion = SessionFilesCacheLogic.SNAPSHOT_SCHEMA_VERSION,
+                                                    writeGuard = snapGuard
+                                                )
+                                            }
+                                            val stillCurrentAfterPut =
+                                                app.getActiveHostId() == hostTag.hostId &&
+                                                    app.currentHostEpoch() == hostTag.epoch
+                                            if (stillCurrentAfterPut && data.items.isNotEmpty()) {
+                                                SessionFilesCacheLogic.reconcileItemsWithContentCache(
+                                                    hostTag = hostTag,
+                                                    items = data.items,
+                                                    contentCache = app.localContentCache
+                                                ) { invalidatedPath ->
+                                                    ChatImageHelper.clearPathThumbnails(hostTag.hostId, invalidatedPath)
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                                 is SessionFilesFetchResult.UnsupportedLegacy -> {
                                     if (reset) {
@@ -1252,11 +1673,11 @@ object SessionFilesSheetHelper {
                                     }
                                 }
                                 is SessionFilesFetchResult.Error -> {
-                                    if (reset && loadedItems.isEmpty()) {
+                                    if (reset && loadedItems.isEmpty() && !hydratedFromSnapshot) {
                                         renderEmptyOrError(
                                             "加载会话文件失败",
                                             res.message.ifBlank { "请检查电脑连接后重试" },
-                                            listOf("重试" to (true to { fetchPage(true) }))
+                                            listOf("重试" to (true to { fetchPage(true, true) }))
                                         )
                                     } else {
                                         Toast.makeText(activity, res.message.ifBlank { "加载失败" }, Toast.LENGTH_SHORT).show()
@@ -1274,11 +1695,11 @@ object SessionFilesSheetHelper {
                             isFetchingMore = false
                             ivSearch.visibility = View.VISIBLE
                             pbSearch.visibility = View.GONE
-                            if (reset && loadedItems.isEmpty()) {
+                            if (reset && loadedItems.isEmpty() && !hydratedFromSnapshot) {
                                 renderEmptyOrError(
                                     "加载会话文件失败",
                                     t.message?.take(80) ?: "网络连接异常",
-                                    listOf("重试" to (true to { fetchPage(true) }))
+                                    listOf("重试" to (true to { fetchPage(true, true) }))
                                 )
                             } else {
                                 adapter.notifyDataSetChanged()
@@ -1289,7 +1710,7 @@ object SessionFilesSheetHelper {
             }
         }
 
-        loadMoreCallback = { fetchPage(false) }
+        loadMoreCallback = { fetchPage(false, false) }
 
         // Build the 5 category tabs
         SessionFilesLogic.ORDERED_CATEGORIES.forEachIndexed { idx, (catKey, label) ->
@@ -1309,7 +1730,7 @@ object SessionFilesSheetHelper {
                     loadedItems = emptyList()
                     currentHasMore = false
                     renderCategoryTabs()
-                    fetchPage(true)
+                    fetchPage(true, false)
                 }
             }
             tabViews[catKey] = tv
@@ -1330,7 +1751,7 @@ object SessionFilesSheetHelper {
                 }
                 val totalCount = adapter.itemCount
                 if (lastVisible != RecyclerView.NO_POSITION && totalCount - lastVisible <= 6) {
-                    fetchPage(false)
+                    fetchPage(false, false)
                 }
             }
         })
@@ -1349,7 +1770,7 @@ object SessionFilesSheetHelper {
                     delay(200L)
                     loadedItems = emptyList()
                     currentHasMore = false
-                    fetchPage(true)
+                    fetchPage(true, false)
                 }
             }
         })
@@ -1359,7 +1780,7 @@ object SessionFilesSheetHelper {
                 debounceJob?.cancel()
                 loadedItems = emptyList()
                 currentHasMore = false
-                fetchPage(true)
+                fetchPage(true, false)
                 true
             } else {
                 false
@@ -1373,7 +1794,7 @@ object SessionFilesSheetHelper {
             debounceJob?.cancel()
             loadedItems = emptyList()
             currentHasMore = false
-            fetchPage(true)
+            fetchPage(true, true)
         }
 
         ThemeHelper.applyBottomSheetInsets(root)
@@ -1412,7 +1833,7 @@ object SessionFilesSheetHelper {
             return null
         }
 
-        fetchPage(true)
+        fetchPage(true, false)
         return sheet
     }
 }

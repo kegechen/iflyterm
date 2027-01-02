@@ -25,6 +25,12 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.button.MaterialButton
+import io.qzz.ifly.agychat.cache.CacheLookupResult
+import io.qzz.ifly.agychat.cache.CacheVariant
+import io.qzz.ifly.agychat.cache.ContentCategory
+import io.qzz.ifly.agychat.cache.HostMetadataRamCache
+import io.qzz.ifly.agychat.cache.LocalContentCache
+import io.qzz.ifly.agychat.cache.RamCacheLookup
 import io.qzz.ifly.agychat.data.AgyBgTask
 import io.qzz.ifly.agychat.data.AgyContextStats
 import io.qzz.ifly.agychat.data.AgySessionEntry
@@ -96,6 +102,93 @@ object MonitorPaginationLogic {
         if (safeTotal <= 0) return ""
         if (!hasMore && safeShown >= safeTotal) return ""
         return "已完成（已显示 $safeShown / 共 $safeTotal）"
+    }
+}
+
+/**
+ * Pure-JVM RAM SWR helper for `/api/agy/monitor` (15s fresh TTL, zero disk persistence) and
+ * background task `.log` reconciliation against [LocalContentCache] (60s [ContentCategory.ACTIVE_TEXT]).
+ */
+internal object MonitorCacheLogic {
+    const val SWR_STALE_WINDOW_MS: Long = 5L * 60_000L
+
+    fun buildCacheKey(
+        conversationId: String,
+        rootConversationId: String,
+        wtPid: Long,
+        subagentHistoryLimit: Int,
+        taskHistoryLimit: Int
+    ): String {
+        return "monitor|${conversationId.trim()}|${rootConversationId.trim()}|$wtPid|$subagentHistoryLimit|$taskHistoryLimit"
+    }
+
+    fun lookupSwr(
+        ramCache: HostMetadataRamCache,
+        hostTag: HostTag,
+        conversationId: String,
+        rootConversationId: String,
+        wtPid: Long,
+        subagentHistoryLimit: Int,
+        taskHistoryLimit: Int
+    ): RamCacheLookup<MonitorPayload> {
+        return ramCache.get(
+            hostTag = hostTag,
+            key = buildCacheKey(conversationId, rootConversationId, wtPid, subagentHistoryLimit, taskHistoryLimit),
+            namespace = HostMetadataRamCache.NS_MONITOR,
+            allowStale = true
+        )
+    }
+
+    fun store(
+        ramCache: HostMetadataRamCache,
+        hostTag: HostTag,
+        conversationId: String,
+        rootConversationId: String,
+        wtPid: Long,
+        subagentHistoryLimit: Int,
+        taskHistoryLimit: Int,
+        payload: MonitorPayload
+    ): Boolean {
+        val estBytes = (1024L + (payload.sessions.size + payload.tasks.size) * 256L).coerceAtLeast(1024L)
+        return ramCache.put(
+            hostTag = hostTag,
+            key = buildCacheKey(conversationId, rootConversationId, wtPid, subagentHistoryLimit, taskHistoryLimit),
+            value = payload,
+            ttlMs = HostMetadataRamCache.TTL_MONITOR_MS,
+            namespace = HostMetadataRamCache.NS_MONITOR,
+            estimatedBytes = estBytes,
+            staleWindowMs = SWR_STALE_WINDOW_MS
+        )
+    }
+
+    fun invalidateHost(ramCache: HostMetadataRamCache, hostId: String): Int {
+        return ramCache.invalidateNamespace(hostId, HostMetadataRamCache.NS_MONITOR)
+    }
+
+    /**
+     * Reconciles a background task `.log` entry in [LocalContentCache] before opening preview:
+     * - Completed tasks (or unchanged byte length) keep their 60s `ACTIVE_TEXT` cache for instant open + SWR.
+     * - Actively running tasks whose `logBytes` grew beyond the cached size evict stale bytes immediately.
+     * Returns `true` if a stale cached log entry was evicted.
+     */
+    fun reconcileTaskLogCache(
+        contentCache: LocalContentCache,
+        hostTag: HostTag,
+        logPath: String,
+        logBytes: Long,
+        isRunning: Boolean
+    ): Boolean {
+        if (logPath.isBlank()) return false
+        val hit = contentCache.lookup(
+            hostTag = hostTag,
+            remotePath = logPath,
+            variant = CacheVariant.ORIG,
+            categoryOverride = ContentCategory.ACTIVE_TEXT
+        )
+        if (isRunning && logBytes > 0L && hit is CacheLookupResult.Hit && hit.entry.plainSize != logBytes) {
+            return contentCache.evictAllVariants(hostTag, logPath) > 0
+        }
+        return false
     }
 }
 
@@ -416,6 +509,7 @@ object MonitorSheetHelper {
         val app = AgyChatApp.instance
         val openedHostId = app.getActiveHostId()
         val openedEpoch = app.currentHostEpoch()
+        val openedHostTag = HostTag(openedHostId, openedEpoch)
         val (dialog, root) = ThemeHelper.createStyledSheet(context)
 
         val hasSessionContext = conversationId.isNotBlank() || rootConversationId.isNotBlank() || wtPid > 0L
@@ -631,7 +725,14 @@ object MonitorSheetHelper {
                 val onOpenLog: (AgyBgTask) -> Unit = { task ->
                     if (task.logPath.isBlank()) {
                         Toast.makeText(context, "该任务暂无日志文件", Toast.LENGTH_SHORT).show()
-                    } else {
+                    } else if (app.currentHostEpoch() == openedEpoch && app.getActiveHostId() == openedHostId) {
+                        MonitorCacheLogic.reconcileTaskLogCache(
+                            contentCache = app.localContentCache,
+                            hostTag = openedHostTag,
+                            logPath = task.logPath,
+                            logBytes = task.logBytes,
+                            isRunning = task.status == "running"
+                        )
                         context.startActivity(
                             Intent(context, FilePreviewActivity::class.java).apply {
                                 putExtra(FilePreviewActivity.EXTRA_HOST_ID, openedHostId)
@@ -704,17 +805,19 @@ object MonitorSheetHelper {
             isLoadingMoreTasks = loadMoreTarget == "tasks"
             val reqSubagentLimit = subagentHistoryLimit
             val reqTaskLimit = taskHistoryLimit
+            val isBackgroundSwr = latestPayload != null && loadMoreTarget == null && !includeRbuild
             tvStatus.text = when {
                 loadMoreTarget == "sessions" -> "正在加载更多历史会话..."
                 loadMoreTarget == "tasks" -> "正在加载更多历史任务..."
                 includeRbuild -> "正在查询会话与远端构建节点状态..."
+                isBackgroundSwr -> "已秒显缓存 · 正在后台静默刷新..."
                 else -> "正在刷新实时状态..."
             }
             btnRefresh.isEnabled = false
             if (latestPayload != null && ((activeTab == TAB_TASKS && includeRbuild) || (hadLoadingMore && loadMoreTarget == null))) {
                 renderCurrentTab()
             }
-            val reqTag = HostTag(openedHostId, openedEpoch)
+            val reqTag = openedHostTag
             fetchJob = scope.launch {
                 try {
                     val payload = withContext(Dispatchers.IO) {
@@ -749,6 +852,16 @@ object MonitorSheetHelper {
                         payload
                     }
                     latestPayload = merged
+                    MonitorCacheLogic.store(
+                        ramCache = app.hostMetadataRamCache,
+                        hostTag = reqTag,
+                        conversationId = conversationId,
+                        rootConversationId = rootConversationId,
+                        wtPid = wtPid,
+                        subagentHistoryLimit = reqSubagentLimit,
+                        taskHistoryLimit = reqTaskLimit,
+                        payload = merged
+                    )
                     tvStatus.text = "已更新 · ${formatShortTime(merged.serverTime)}"
                     renderCurrentTab()
                 } catch (e: CancellationException) {
@@ -762,7 +875,11 @@ object MonitorSheetHelper {
                     isLoadingBuilds = false
                     isLoadingMoreSessions = false
                     isLoadingMoreTasks = false
-                    tvStatus.text = "获取失败: ${t.message}"
+                    tvStatus.text = if (latestPayload != null) {
+                        "后台刷新失败（当前展示缓存）: ${t.message}"
+                    } else {
+                        "获取失败: ${t.message}"
+                    }
                     if (latestPayload != null) renderCurrentTab()
                 } finally {
                     if (mySerial == reqSerial) {
@@ -785,7 +902,30 @@ object MonitorSheetHelper {
         }
 
         btnRefresh.setOnClickListener {
+            MonitorCacheLogic.invalidateHost(app.hostMetadataRamCache, openedHostId)
             loadData(activeTab == TAB_TASKS || lastRbuildLoaded, null, null)
+        }
+
+        // Pure-RAM SWR instant hydration (15s fresh TTL, zero disk write, explicit HostTag)
+        val swrHit = MonitorCacheLogic.lookupSwr(
+            ramCache = app.hostMetadataRamCache,
+            hostTag = openedHostTag,
+            conversationId = conversationId,
+            rootConversationId = rootConversationId,
+            wtPid = wtPid,
+            subagentHistoryLimit = subagentHistoryLimit,
+            taskHistoryLimit = taskHistoryLimit
+        )
+        if (swrHit is RamCacheLookup.Hit) {
+            latestPayload = swrHit.value
+            if (swrHit.value.externalBuilds.isNotEmpty() || swrHit.value.rbuildStatus.isNotBlank()) {
+                lastRbuildLoaded = true
+            }
+            tvStatus.text = if (swrHit.fresh) {
+                "缓存秒开 · 正在后台静默校验..."
+            } else {
+                "已秒显缓存 · 正在后台静默刷新..."
+            }
         }
 
         updateTabStyles()
@@ -845,7 +985,7 @@ object MonitorSheetHelper {
             ThemeHelper.safeShowSheet(context, dialog)
         }
         if (shown) {
-            loadData(activeTab == TAB_TASKS, null, null)
+            loadData(activeTab == TAB_TASKS && !lastRbuildLoaded, null, null)
         }
     }
 

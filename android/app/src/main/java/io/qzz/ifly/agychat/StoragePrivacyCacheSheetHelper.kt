@@ -824,7 +824,8 @@ object StoragePrivacyCacheSheetHelper {
             val accentBlue = ContextCompat.getColor(activity, R.color.accent_blue)
             val accentBlueText = ContextCompat.getColor(activity, R.color.accent_blue_text)
             val textPrimary = ContextCompat.getColor(activity, R.color.text_primary)
-            val unselectedRing = Color.parseColor(if (night) "#475569" else "#94A3B8")
+            val selectedRing = if (night) Color.parseColor("#60A5FA") else accentBlue
+            val unselectedRing = Color.parseColor(if (night) "#94A3B8" else "#64748B")
             for (mr in modeRows) {
                 val selected = mr.mode == configuredMode
                 mr.tvTitle.setTextColor(if (selected) accentBlueText else textPrimary)
@@ -832,12 +833,12 @@ object StoragePrivacyCacheSheetHelper {
                 mr.radioOuter.background = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
                     setColor(Color.TRANSPARENT)
-                    setStroke((2 * dp).toInt().coerceAtLeast(2), if (selected) accentBlue else unselectedRing)
+                    setStroke((2 * dp).toInt().coerceAtLeast(2), if (selected) selectedRing else unselectedRing)
                 }
                 mr.radioInner.visibility = if (selected) View.VISIBLE else View.GONE
                 mr.radioInner.background = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
-                    setColor(accentBlue)
+                    setColor(selectedRing)
                 }
                 mr.row.isEnabled = !busy
                 mr.row.contentDescription = "${mr.tvTitle.text}，${if (selected) "已选中" else "未选中"}"
@@ -905,11 +906,12 @@ object StoragePrivacyCacheSheetHelper {
                 val hasSnapshot = ratios.snapshotWeight > 0f
                 val hasAux = ratios.auxWeight > 0f
 
+                val segGapColor = ContextCompat.getColor(activity, R.color.bg_card)
                 segPreviewView.setBackgroundColor(segPreviewColor)
                 segSnapshotView.setBackgroundColor(segSnapshotColor)
                 segAuxView.setBackgroundColor(segAuxColor)
-                segGap1.setBackgroundColor(trackBgColor)
-                segGap2.setBackgroundColor(trackBgColor)
+                segGap1.setBackgroundColor(segGapColor)
+                segGap2.setBackgroundColor(segGapColor)
                 segFreeView.setBackgroundColor(Color.TRANSPARENT)
 
                 segPreviewView.visibility = if (hasPreview) View.VISIBLE else View.GONE
@@ -1227,11 +1229,11 @@ object StoragePrivacyCacheSheetHelper {
         }
         btnRow.addView(
             btnCancel,
-            LinearLayout.LayoutParams(0, btnHeight, 1f).apply { marginEnd = (10 * dp).toInt() }
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (10 * dp).toInt() }
         )
         btnRow.addView(
             btnConfirm,
-            LinearLayout.LayoutParams(0, btnHeight, 1f)
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         )
         root.addView(btnRow)
 

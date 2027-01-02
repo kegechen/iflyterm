@@ -95,6 +95,7 @@ import io.qzz.ifly.agychat.data.AgyTabSummary
 import io.qzz.ifly.agychat.data.ApkInspectResult
 import io.qzz.ifly.agychat.data.ApkInstallComparison
 import io.qzz.ifly.agychat.data.ApkInspector
+import io.qzz.ifly.agychat.data.ChatIncrementalSyncLogic
 import io.qzz.ifly.agychat.data.ChatSessionStore
 import io.qzz.ifly.agychat.data.ChatSnapshot
 import io.qzz.ifly.agychat.data.DownloadTask
@@ -480,22 +481,23 @@ class ChatActivity : AppCompatActivity() {
 
         override fun onConnectionStatus(text: String) {
             if (isFinishing || isDestroyed) return
+            val wsFailed = text.contains("断开") || text.contains("失败") ||
+                text.contains("重置") || text.contains("重试")
             if (!firstLoadDone) {
                 hideChatRunDot()
                 binding.tvChatSubtitle.text = text
                 binding.tvChatSubtitle.setTextColor(ContextCompat.getColor(this@ChatActivity, R.color.status_amber_text))
                 updateChatStateOverlay(connectionHint = text)
-                // If WS failed before delivering the initial snapshot, promote HTTP fallback immediately.
-                val wsFailed = text.contains("断开") || text.contains("失败") ||
-                    text.contains("重置") || text.contains("重试")
-                if (wsFailed && isActivityStarted && !warmSession.initialized &&
-                    jumpBackfillJob == null && initialLoadJob?.isActive != true
-                ) {
-                    cancelInitialHttpFallback()
-                    fetchInitialChatForCurrentSession()
-                }
             } else {
                 updateModeBars()
+            }
+            // If WS failed before delivering the initial authoritative snapshot (including when
+            // messages were pre-hydrated from encrypted disk cache), promote HTTP reconcile now.
+            if (wsFailed && isActivityStarted && !warmSession.initialized &&
+                jumpBackfillJob == null && initialLoadJob?.isActive != true
+            ) {
+                cancelInitialHttpFallback()
+                fetchInitialChatForCurrentSession()
             }
         }
 
@@ -1161,13 +1163,15 @@ class ChatActivity : AppCompatActivity() {
             binding.btnChatSearchClear.visibility = View.VISIBLE
             chatSearchJob?.cancel()
         }
-        if (warmSession.initialized) {
+        if (warmSession.initialized || warmSession.hydratedFromDiskCache) {
             syncFromWarmSession(isIncremental = false, restoringFromCache = true)
         } else {
             updateModeBars()
             renderQueuePanel()
             if (pendingJumpSeq > 0 && conversationId.isNotBlank()) {
                 startJumpBackfillIfNeeded()
+            } else if (conversationId.isNotBlank()) {
+                ChatSessionStore.hydrateFromDiskCacheAsync(warmSession, HostTag(boundHostId, boundEpoch))
             }
         }
         if (savedInstanceState == null && pendingVoiceSessionPanel.isNotEmpty()) {
@@ -4671,9 +4675,14 @@ class ChatActivity : AppCompatActivity() {
         }
         ChatSessionStore.attach(warmSession, pageSize, sessionListener)
         if (!warmSession.initialized && jumpBackfillJob == null) {
+            if (warmSession.hydratedFromDiskCache && !firstLoadDone) {
+                syncFromWarmSession(isIncremental = false, restoringFromCache = true)
+            } else if (!warmSession.hydratedFromDiskCache && conversationId.isNotBlank() && pendingJumpSeq <= 0) {
+                ChatSessionStore.hydrateFromDiskCacheAsync(warmSession, HostTag(boundHostId, boundEpoch))
+            }
             initialLoadError = ""
             updateChatStateOverlay()
-            scheduleInitialHttpFallback()
+            scheduleInitialHttpFallback(delayMs = if (warmSession.hydratedFromDiskCache) 300L else 2_500L)
         } else {
             syncFromWarmSession(isIncremental = true)
         }
@@ -5370,7 +5379,13 @@ class ChatActivity : AppCompatActivity() {
             ChatSessionStore.applySnapshot(nextSession, initialSnapshot)
         } else if (nextSession.initialized) {
             syncFromWarmSession(isIncremental = false, restoringFromCache = true)
+        } else if (nextSession.hydratedFromDiskCache) {
+            syncFromWarmSession(isIncremental = false, restoringFromCache = true)
+            scheduleInitialHttpFallback(delayMs = 300L)
         } else {
+            if (nextSession.conversationId.isNotBlank()) {
+                ChatSessionStore.hydrateFromDiskCacheAsync(nextSession, HostTag(boundHostId, boundEpoch))
+            }
             updateHistoryWindowBanner()
             syncChatChipsBarVisibility()
             updateModeBars()
@@ -5566,13 +5581,21 @@ class ChatActivity : AppCompatActivity() {
     private fun openInAppPreviewRemote(
         remotePath: String,
         fileName: String,
-        galleryRemotePaths: List<String> = emptyList()
+        galleryRemotePaths: List<String> = emptyList(),
+        knownMtimeMs: Long = -1L,
+        knownSizeBytes: Long = -1L
     ) {
         previewFileLauncher.launch(Intent(this, FilePreviewActivity::class.java).apply {
             putExtra(FilePreviewActivity.EXTRA_HOST_ID, boundHostId)
             putExtra(FilePreviewActivity.EXTRA_REMOTE_PATH, remotePath)
             putExtra(FilePreviewActivity.EXTRA_FILE_NAME, fileName)
             putExtra(FilePreviewActivity.EXTRA_ALLOW_QUOTE, true)
+            if (knownMtimeMs > 0L) {
+                putExtra(FilePreviewActivity.EXTRA_KNOWN_MTIME_MS, knownMtimeMs)
+            }
+            if (knownSizeBytes > 0L) {
+                putExtra(FilePreviewActivity.EXTRA_KNOWN_SIZE_BYTES, knownSizeBytes)
+            }
             val scoped = galleryRemotePaths.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
             if (scoped.size > 1) {
                 putStringArrayListExtra(FilePreviewActivity.EXTRA_GALLERY_REMOTE_PATHS, ArrayList(scoped))
@@ -5668,7 +5691,12 @@ class ChatActivity : AppCompatActivity() {
         )
     }
 
-    private fun confirmAndDownloadFile(remotePath: String, messageCreatedAtMs: Long? = null) {
+    private fun confirmAndDownloadFile(
+        remotePath: String,
+        messageCreatedAtMs: Long? = null,
+        knownMtimeMs: Long = -1L,
+        knownSizeBytes: Long = -1L
+    ) {
         val displayPath = formatDisplayPath(remotePath)
         val fileName = displayPath.substringAfterLast('\\').substringAfterLast('/').ifBlank { displayPath }
         val app = AgyChatApp.instance
@@ -5703,10 +5731,21 @@ class ChatActivity : AppCompatActivity() {
                     putExtra(FilePreviewActivity.EXTRA_LOCAL_URI, localUri.toString())
                     putExtra(FilePreviewActivity.EXTRA_FILE_NAME, fileName)
                     putExtra(FilePreviewActivity.EXTRA_ALLOW_QUOTE, true)
+                    if (knownMtimeMs > 0L) {
+                        putExtra(FilePreviewActivity.EXTRA_KNOWN_MTIME_MS, knownMtimeMs)
+                    }
+                    if (knownSizeBytes > 0L) {
+                        putExtra(FilePreviewActivity.EXTRA_KNOWN_SIZE_BYTES, knownSizeBytes)
+                    }
                 })
                 return
             }
-            openInAppPreviewRemote(remotePath, fileName)
+            openInAppPreviewRemote(
+                remotePath = remotePath,
+                fileName = fileName,
+                knownMtimeMs = knownMtimeMs,
+                knownSizeBytes = knownSizeBytes
+            )
             return
         }
 
@@ -6013,14 +6052,50 @@ class ChatActivity : AppCompatActivity() {
         var myJob: Job? = null
         myJob = scope.launch {
             try {
-                val page = withContext(Dispatchers.IO) {
-                    AgyChatApp.instance.api.fetchChat(
-                        conversationId = targetConv,
-                        wtPid = targetPid,
-                        limit = pageSize,
-                        beforeSeq = expectedOldestSeq,
-                        hostTag = reqTag
-                    )
+                val (pageItems, pageHasMore) = withContext(Dispatchers.IO) {
+                    val app = AgyChatApp.instance
+                    val allowPageCache = !targetConv.startsWith("astudio:") &&
+                        app.cachePrivacyConfig.isDiskAllowed(reqTag.hostId)
+                    val cachedPage = if (allowPageCache) {
+                        runCatching {
+                            ChatIncrementalSyncLogic.readHistoryPage(
+                                cache = app.encryptedSnapshotCache,
+                                hostTag = reqTag,
+                                conversationId = targetConv,
+                                beforeSeq = expectedOldestSeq,
+                                limit = pageSize
+                            )
+                        }.getOrNull()
+                    } else null
+                    if (cachedPage != null && cachedPage.items.isNotEmpty()) {
+                        cachedPage.items to cachedPage.hasMore
+                    } else {
+                        val writeGuard = if (allowPageCache) {
+                            app.encryptedSnapshotCache.captureWriteGuard(reqTag)
+                        } else null
+                        val fetched = app.api.fetchChat(
+                            conversationId = targetConv,
+                            wtPid = targetPid,
+                            limit = pageSize,
+                            beforeSeq = expectedOldestSeq,
+                            hostTag = reqTag
+                        )
+                        if (allowPageCache && fetched.items.isNotEmpty()) {
+                            runCatching {
+                                ChatIncrementalSyncLogic.persistHistoryPage(
+                                    cache = app.encryptedSnapshotCache,
+                                    hostTag = reqTag,
+                                    conversationId = targetConv,
+                                    beforeSeq = expectedOldestSeq,
+                                    limit = pageSize,
+                                    items = fetched.items,
+                                    hasMore = fetched.hasMore,
+                                    writeGuard = writeGuard
+                                )
+                            }
+                        }
+                        fetched.items to fetched.hasMore
+                    }
                 }
                 if (isFinishing || isDestroyed || warmSession !== targetSession ||
                     AgyChatApp.instance.currentHostEpoch() != boundEpoch ||
@@ -6031,7 +6106,7 @@ class ChatActivity : AppCompatActivity() {
                 if (!HistoryPrependGuard.canPrependOlder(
                         currentOldestSeq = adapter.oldestSeq(),
                         expectedBeforeSeq = expectedOldestSeq,
-                        olderSeqs = page.items.map { it.seq }
+                        olderSeqs = pageItems.map { it.seq }
                     )
                 ) {
                     adapter.setLoadMoreState(hasMoreHistory, false)
@@ -6039,20 +6114,20 @@ class ChatActivity : AppCompatActivity() {
                 }
                 val storedAdded = ChatSessionStore.prependOlder(
                     session = targetSession,
-                    older = page.items,
-                    hasMore = page.hasMore,
+                    older = pageItems,
+                    hasMore = pageHasMore,
                     expectedOldestSeq = expectedOldestSeq
                 )
-                if (page.items.isNotEmpty() && storedAdded == 0 && targetSession.items.firstOrNull()?.seq != expectedOldestSeq) {
+                if (pageItems.isNotEmpty() && storedAdded == 0 && targetSession.items.firstOrNull()?.seq != expectedOldestSeq) {
                     adapter.setLoadMoreState(hasMoreHistory, false)
                     return@launch
                 }
-                hasMoreHistory = page.hasMore
+                hasMoreHistory = pageHasMore
                 val lm = binding.rvMessages.layoutManager as LinearLayoutManager
                 val firstPos = lm.findFirstVisibleItemPosition()
                 val topOffset = lm.findViewByPosition(firstPos)?.top ?: 0
 
-                val added = adapter.prependOlder(page.items, hasMoreHistory)
+                val added = adapter.prependOlder(pageItems, hasMoreHistory)
                 if (added > 0 && firstPos >= 0) {
                     lm.scrollToPositionWithOffset(firstPos + added, topOffset)
                 }
@@ -6081,6 +6156,13 @@ class ChatActivity : AppCompatActivity() {
             cancelInitialHttpFallback()
             initialLoadJob?.cancel()
             initialLoadJob = null
+        } else if (warmSession.hydratedFromDiskCache &&
+            isActivityStarted &&
+            jumpBackfillJob == null &&
+            initialLoadJob?.isActive != true &&
+            (!firstLoadDone || initialHttpFallbackJob?.isActive != true)
+        ) {
+            scheduleInitialHttpFallback(delayMs = 300L)
         }
         if (warmSession.conversationId != conversationId) {
             conversationId = warmSession.conversationId
@@ -6117,13 +6199,15 @@ class ChatActivity : AppCompatActivity() {
                 binding.tvChatTitle.text = UiFormatHelper.cleanDisplayTitle(activeSideTitle).ifBlank { activeSideTitle }
             }
         }
-        runState = warmSession.runState
-        mainRunState = ChatStateDecoupler.resolveMainRunState(warmSession.mainRunState, warmSession.runState)
-        stateReason = warmSession.stateReason
-        stateSeq = warmSession.stateSeq
-        val warmNormReview = AgyJsonParser.normalizeReviewMeta(runState, warmSession.reviewKind, warmSession.reviewTargetSeq)
-        reviewKind = warmNormReview.reviewKind
-        reviewTargetSeq = warmNormReview.reviewTargetSeq
+        if (warmSession.initialized || !warmSession.hydratedFromDiskCache) {
+            runState = warmSession.runState
+            mainRunState = ChatStateDecoupler.resolveMainRunState(warmSession.mainRunState, warmSession.runState)
+            stateReason = warmSession.stateReason
+            stateSeq = warmSession.stateSeq
+            val warmNormReview = AgyJsonParser.normalizeReviewMeta(runState, warmSession.reviewKind, warmSession.reviewTargetSeq)
+            reviewKind = warmNormReview.reviewKind
+            reviewTargetSeq = warmNormReview.reviewTargetSeq
+        }
         hasMoreHistory = warmSession.hasMore
 
         val viewingDeepHistory = ChatSessionStore.isViewingDeepHistory(warmSession)
@@ -6213,12 +6297,29 @@ class ChatActivity : AppCompatActivity() {
         val targetConv = conversationId
         val targetPid = boundPid
         val reqTag = HostTag(boundHostId, boundEpoch)
+        val syncAnchor = if (targetSession.hydratedFromDiskCache &&
+            targetSession.items.isNotEmpty() &&
+            targetConv.isNotBlank()
+        ) {
+            val prov = targetSession.provider.ifBlank {
+                if (targetConv.contains(':')) targetConv.substringBefore(':') else ""
+            }
+            ChatIncrementalSyncLogic.computeIncrementalSyncAnchor(targetSession.items, prov)
+        } else null
+        val reqLimit = if (syncAnchor != null) maxOf(pageSize, 40) else pageSize
         cancelInitialHttpFallback()
         initialLoadJob?.cancel()
         initialLoadJob = scope.launch {
             try {
                 val snap = withContext(Dispatchers.IO) {
-                    AgyChatApp.instance.api.fetchChat(targetConv, targetPid, limit = pageSize, hostTag = reqTag)
+                    AgyChatApp.instance.api.fetchChat(
+                        conversationId = targetConv,
+                        wtPid = targetPid,
+                        limit = reqLimit,
+                        hostTag = reqTag,
+                        afterSeq = syncAnchor?.afterSeq,
+                        afterId = syncAnchor?.afterId
+                    )
                 }
                 if (!isFinishing && !isDestroyed && warmSession === targetSession &&
                     !targetSession.initialized &&
@@ -7276,7 +7377,13 @@ class ChatActivity : AppCompatActivity() {
         }
         if (nextSession.initialized) {
             syncFromWarmSession(isIncremental = false, restoringFromCache = true)
+        } else if (nextSession.hydratedFromDiskCache) {
+            syncFromWarmSession(isIncremental = false, restoringFromCache = true)
+            scheduleInitialHttpFallback(delayMs = 300L)
         } else {
+            if (nextSession.conversationId.isNotBlank()) {
+                ChatSessionStore.hydrateFromDiskCacheAsync(nextSession, HostTag(boundHostId, boundEpoch))
+            }
             updateHistoryWindowBanner()
             syncChatChipsBarVisibility()
             updateModeBars()
@@ -8210,10 +8317,21 @@ class ChatActivity : AppCompatActivity() {
                     runCatching { activeSessionFilesSheet?.dismiss() }
                     Toast.makeText(this, "正在播放音频：${item.name}", Toast.LENGTH_SHORT).show()
                 }
-                confirmAndDownloadFile(item.path, item.mtimeMs.takeIf { it > 0L })
+                confirmAndDownloadFile(
+                    remotePath = item.path,
+                    messageCreatedAtMs = item.mtimeMs.takeIf { it > 0L },
+                    knownMtimeMs = item.mtimeMs,
+                    knownSizeBytes = item.sizeBytes
+                )
             },
             onOpenImageGallery = { item, galleryPaths ->
-                openInAppPreviewRemote(item.path, item.name, galleryPaths)
+                openInAppPreviewRemote(
+                    remotePath = item.path,
+                    fileName = item.name,
+                    galleryRemotePaths = galleryPaths,
+                    knownMtimeMs = item.mtimeMs,
+                    knownSizeBytes = item.sizeBytes
+                )
             },
             onLocateMessage = { seq ->
                 jumpToMessageSeq(seq)
