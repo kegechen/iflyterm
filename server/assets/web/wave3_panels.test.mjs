@@ -1762,3 +1762,177 @@ test('RT3-5: P1-1 WS chatSocket.onFrame syncs roundtable membership into store.t
   assert.equal(pollStore.active.roundtablePhase, '');
   assert.equal(pollStore.active.roundtableSeatState, '');
 });
+
+test('RT3-6: REQ-3e11-627 final P1-1 host epoch guard, P1-2 remoteWeb next guard, and P2-1 unconditional noise strip & prev.messages preservation', async () => {
+  const { createInitialStore } = await import('./store.js');
+  const appSrc = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+
+  // --- P1-1: rtHostEpoch declaration, increment on isHostChanged, and epoch checks across async callbacks ---
+  assert.match(appSrc, /let rtHostEpoch = 0;/);
+  const hostChangedIdx = appSrc.indexOf('if (isHostChanged) {');
+  assert.ok(hostChangedIdx > 0, 'must locate isHostChanged block');
+  const hostChangedBlock = appSrc.slice(hostChangedIdx, hostChangedIdx + 420);
+  assert.match(hostChangedBlock, /rtHostEpoch\+\+;/, 'isHostChanged must increment rtHostEpoch');
+  assert.match(hostChangedBlock, /clearRoundtableGapBackfill\(/, 'isHostChanged must clear pending gap backfill timers');
+
+  const upsertStart = appSrc.indexOf('function upsertRoundtableSummary(');
+  const applyStart = appSrc.indexOf('function applyActiveRoundtableSnapshot(');
+  const buildSigStart = appSrc.indexOf('function buildRoundtableStreamSig(');
+  assert.ok(upsertStart > 0 && applyStart > upsertStart && buildSigStart > applyStart);
+  const upsertSrc = appSrc.slice(upsertStart, applyStart);
+  const applySrc = appSrc.slice(applyStart, buildSigStart);
+  assert.match(upsertSrc, /if \(reqEpoch !== null && reqEpoch !== rtHostEpoch\) return false;/);
+  assert.match(applySrc, /if \(reqEpoch !== null && reqEpoch !== rtHostEpoch\) return false;/);
+  assert.match(applySrc, /upsertRoundtableSummary\(rt,\s*\{\s*reqEpoch\s*\}\)/);
+
+  const pollStart = appSrc.indexOf('function pollWave3BackgroundPanels(');
+  assert.ok(pollStart > 0);
+  const pollSrc = appSrc.slice(pollStart);
+  assert.match(pollSrc, /const reqEpoch = rtHostEpoch;/);
+  assert.ok((pollSrc.match(/if \(reqEpoch !== rtHostEpoch\) return;/g) || []).length >= 3, 'pollWave3BackgroundPanels must guard detail, list, and catch callbacks by reqEpoch');
+  assert.match(pollSrc, /applyActiveRoundtableSnapshot\(rt,\s*\{\s*expectedId:\s*activeId,\s*reqEpoch\s*\}\)/);
+
+  // Behavioral verification for P1-1 & P2-1 (list merge): execute extracted pollWave3BackgroundPanels with simulated host switch
+  const runPollHarness = new Function(
+    'initState',
+    `
+    let { store, document, remoteWebState, w3LastBgPollAt, rtHostEpoch, rtLastEventSeqById, fetchRoundtableDetail, fetchRoundtables, applyActiveRoundtableSnapshot, renderSidebar, refreshFedApprovals } = initState;
+    ${pollSrc}
+    return {
+      poll: (opts) => pollWave3BackgroundPanels(opts),
+      bumpHostEpoch: () => { rtHostEpoch++; return rtHostEpoch; },
+      getSupported: () => store.roundtablesSupported
+    };
+    `
+  );
+
+  // Case 1: Host switches while old-host detail & list requests are in flight -> stale responses MUST be dropped
+  let resolveOldDetail;
+  let resolveOldList;
+  let appliedSnapshots = 0;
+  let sidebarRenders = 0;
+  const storeSwitch = createInitialStore();
+  storeSwitch.activeRoundtable = { roundtable_id: 'rt_hostA', status: 'RUNNING', event_seq: 1, messages: [{ msg_id: 'm1', content: 'A' }] };
+  storeSwitch.roundtables = [{ roundtable_id: 'rt_hostB_existing', status: 'DONE', event_seq: 2 }];
+  const harness1 = runPollHarness({
+    store: storeSwitch,
+    document: { hidden: false },
+    remoteWebState: { expired401: false },
+    w3LastBgPollAt: 0,
+    rtHostEpoch: 1,
+    rtLastEventSeqById: new Map(),
+    fetchRoundtableDetail: () => new Promise(r => { resolveOldDetail = r; }),
+    fetchRoundtables: () => new Promise(r => { resolveOldList = r; }),
+    applyActiveRoundtableSnapshot: (rt, opts) => { appliedSnapshots++; return { rt, opts }; },
+    renderSidebar: () => { sidebarRenders++; },
+    refreshFedApprovals: () => {}
+  });
+  harness1.poll({ tabsOnly: false });
+  // Simulate host change before promises resolve
+  harness1.bumpHostEpoch();
+  storeSwitch.activeRoundtable = null;
+  storeSwitch.roundtables = [{ roundtable_id: 'rt_hostB_only', status: 'RUNNING', event_seq: 1 }];
+  resolveOldDetail({ roundtable: { roundtable_id: 'rt_hostA', status: 'DONE', event_seq: 5 } });
+  resolveOldList({ roundtables: [{ roundtable_id: 'rt_hostA', status: 'DONE', event_seq: 5 }] });
+  await new Promise(r => setImmediate(r));
+  assert.equal(appliedSnapshots, 0, 'stale host detail callback must be dropped after host epoch bump');
+  assert.equal(sidebarRenders, 0, 'stale host list callback must not trigger sidebar render');
+  assert.deepEqual(storeSwitch.roundtables.map(r => r.roundtable_id), ['rt_hostB_only'], 'stale host list must not overwrite new host roundtables');
+
+  // Case 2 (P2-1): Same-host list poll returns summary without messages OR same event_seq with empty messages -> preserves prev.messages
+  const cachedMsgs = [{ msg_id: 'm_cached_1', round: 1, content: '已缓存发言' }];
+  const storeMerge = createInitialStore();
+  storeMerge.roundtables = [
+    { roundtable_id: 'rt_m1', status: 'RUNNING', current_round: 1, event_seq: 4, updated_at_ms: 1000, messages: cachedMsgs },
+    { roundtable_id: 'rt_m2', status: 'RUNNING', current_round: 1, event_seq: 7, updated_at_ms: 1000, messages: cachedMsgs }
+  ];
+  const harness2 = runPollHarness({
+    store: storeMerge,
+    document: { hidden: false },
+    remoteWebState: { expired401: false },
+    w3LastBgPollAt: 0,
+    rtHostEpoch: 2,
+    rtLastEventSeqById: new Map(),
+    fetchRoundtableDetail: async () => ({}),
+    fetchRoundtables: async () => ({
+      roundtables: [
+        // Summary omitting messages array altogether (advanced event_seq 5)
+        { roundtable_id: 'rt_m1', status: 'RUNNING', current_round: 2, event_seq: 5, updated_at_ms: 2000 },
+        // Same event_seq 7 with empty messages array
+        { roundtable_id: 'rt_m2', status: 'DONE', current_round: 2, event_seq: 7, updated_at_ms: 2100, messages: [] }
+      ]
+    }),
+    applyActiveRoundtableSnapshot: () => true,
+    renderSidebar: () => {},
+    refreshFedApprovals: () => {}
+  });
+  harness2.poll({ tabsOnly: false });
+  await new Promise(r => setImmediate(r));
+  const mergedM1 = storeMerge.roundtables.find(r => r.roundtable_id === 'rt_m1');
+  const mergedM2 = storeMerge.roundtables.find(r => r.roundtable_id === 'rt_m2');
+  assert.ok(mergedM1 && mergedM1.current_round === 2, 'summary metadata must still update');
+  assert.deepEqual(mergedM1.messages, cachedMsgs, 'summary without messages must preserve prev.messages');
+  assert.ok(mergedM2 && mergedM2.status === 'DONE', 'same-seq summary metadata must update');
+  assert.deepEqual(mergedM2.messages, cachedMsgs, 'same-seq empty messages summary must preserve prev.messages');
+
+  // --- P1-2: handleRoundtableAction 'next' branch blocks remoteWebState.active ---
+  const nextActIdx = appSrc.indexOf("if (act === 'next') {");
+  assert.ok(nextActIdx > 0, 'must locate next action branch in handleRoundtableAction');
+  const nextActHead = appSrc.slice(nextActIdx, nextActIdx + 240);
+  assert.match(nextActHead, /if \(act === 'next'\) \{\s*if \(remoteWebState\.active\) \{\s*showToast\(/, 'next action must guard remoteWebState.active before advancing');
+  assert.match(nextActHead, /return;\s*\}/);
+
+  // --- P2-1: wave3_panels.js unconditionally strips machine noise even on legacy non-v3 roundtables while preserving fenced code & XSS escaping ---
+  const legacyNoisyRt = {
+    roundtable_id: 'rt_legacy_clean',
+    topic: '[RT-ABCD1234-R1-S1] 非 v3 议题清洗 <script>alert(1)</script>',
+    status: 'DONE',
+    current_round: 2,
+    max_rounds: 2,
+    seats: [{ seat_id: 's1', alias: '架构师', color_slot: 'indigo', state: 'replied' }],
+    messages: [
+      {
+        msg_id: 'm_sys',
+        round: 1,
+        kind: 'system',
+        content: '<!-- RT:ABCD1234-R1-S1 --> RTFF-9988 系统提示文本'
+      },
+      {
+        msg_id: 'm_usr',
+        round: 1,
+        kind: 'user_interject',
+        content: '<!-- RT:USER --> 用户插话 <img src=x onerror=alert(1)>'
+      },
+      {
+        msg_id: 'm_op',
+        round: 1,
+        seat_id: 's1',
+        alias: '架构师',
+        color_slot: 'indigo',
+        kind: 'opinion',
+        content: [
+          '<!-- RT:ABCD1234-R1-S1 -->',
+          '[iFlyTerm 别名映射: @架构师=s1]',
+          'RTFF-7766 核心结论：采用最小改动方案 <svg/onload=alert(1)>',
+          '```txt',
+          'const keep = "RT-ABCD1234-R1-S1 RTFF-7766";',
+          '```',
+          '回复首行请携带 [DONE RT-ABCD1234-R1-S1] 以便圆桌自动归集。'
+        ].join('\n')
+      }
+    ]
+  };
+  assert.equal(isRoundtableV3(legacyNoisyRt), false, 'test fixture must exercise non-v3 path');
+  const legacyHtml = renderRoundtableMessagesHtml(legacyNoisyRt);
+  assert.match(legacyHtml, /非 v3 议题清洗/);
+  assert.match(legacyHtml, /系统提示文本/);
+  assert.match(legacyHtml, /核心结论：采用最小改动方案/);
+  assert.match(legacyHtml, /RT-ABCD1234-R1-S1 RTFF-7766/, 'fenced code block content must stay untouched');
+  assert.ok(!legacyHtml.includes('<!-- RT:'), 'HTML RT comments must be stripped on non-v3 messages');
+  assert.ok(!legacyHtml.includes('iFlyTerm 别名映射'), 'alias map lines must be stripped on non-v3 messages');
+  assert.ok(!legacyHtml.includes('以便圆桌自动归集'), 'reply footer must be stripped on non-v3 messages');
+  assert.ok(!legacyHtml.includes('RTFF-9988'), 'RTFF tokens outside code blocks must be stripped on non-v3 messages');
+  assert.ok(!legacyHtml.includes('<script>alert(1)'), 'topic XSS must remain escaped');
+  assert.ok(!legacyHtml.includes('<img src=x'), 'user XSS must remain escaped');
+  assert.ok(!legacyHtml.includes('<svg/onload='), 'body XSS must remain escaped');
+});

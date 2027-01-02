@@ -5405,6 +5405,10 @@ async function refreshConversationsList(isInitial = false, { tabsOnly = false } 
       }
       store.host.name = data.host_name;
       if (isHostChanged) {
+        rtHostEpoch++;
+        for (const k of Array.from(rtPendingGapBackfill.keys())) {
+          clearRoundtableGapBackfill(k);
+        }
         resetHostRoundtableState(store, data.host_name);
         rtSelectedSeatId = '';
         rtLastEventSeqById.clear();
@@ -9766,16 +9770,19 @@ function openLaunchModal({ isResume = false, conversationId = '', defaultCwd = '
           submitting = true;
           btn.disabled = true;
           btn.textContent = '开启中…';
+          const reqEpoch = rtHostEpoch;
           try {
             const resp = await createRoundtable(check.payload);
+            if (reqEpoch !== rtHostEpoch) return;
             const rt = (resp && resp.roundtable) || resp;
             closeModal();
             if (rt && rt.roundtable_id) {
-              upsertRoundtableSummary(rt);
+              upsertRoundtableSummary(rt, { reqEpoch });
               await openRoundtableView(rt.roundtable_id, rt);
               showToast('已开启多模型圆桌讨论');
             }
           } catch (e) {
+            if (reqEpoch !== rtHostEpoch) return;
             submitting = false;
             if (!modalClosed) {
               btn.disabled = false;
@@ -16496,6 +16503,7 @@ const RT_GAP_BACKFILL_MAX_RETRIES = 3;
 let rtMentionMode = 'review';
 let rtMentionDismissedText = '';
 let rtOpenSeq = 0;
+let rtHostEpoch = 0;
 let rtInterjectDraft = '';
 let rtMentionPickerOpen = false;
 let rtSelectedSeatId = '';
@@ -16655,11 +16663,20 @@ function openRoundtableHubModal(triggerEl = null) {
           });
         };
       }
+      const reqEpoch = rtHostEpoch;
       fetchRoundtables({ status: 'all', limit: 30 }).then(resp => {
-        if (closed) return;
+        if (closed || reqEpoch !== rtHostEpoch) return;
         const fresh = Array.isArray(resp && resp.roundtables) ? resp.roundtables : [];
         if (fresh.length > 0) {
-          store.roundtables = fresh.slice(0, 30);
+          const prevById = new Map((store.roundtables || []).filter(r => r && r.roundtable_id).map(r => [r.roundtable_id, r]));
+          store.roundtables = fresh.slice(0, 30).map(item => {
+            if (!item || !item.roundtable_id) return item;
+            const prev = prevById.get(item.roundtable_id);
+            if (prev && Array.isArray(prev.messages) && prev.messages.length > 0 && (!Array.isArray(item.messages) || item.messages.length === 0)) {
+              return { ...prev, ...item, messages: prev.messages };
+            }
+            return item;
+          });
           renderSidebarRoundtableBanner();
         }
         if (bodyEl) {
@@ -16667,7 +16684,7 @@ function openRoundtableHubModal(triggerEl = null) {
           bindClicks();
         }
       }).catch(() => {
-        if (!closed && bodyEl) {
+        if (!closed && reqEpoch === rtHostEpoch && bodyEl) {
           bodyEl.innerHTML = renderListHtml(collectRoundtableBannerOverviews(), false);
           bindClicks();
         }
@@ -16712,8 +16729,13 @@ function scheduleRoundtableGapBackfill(id, { immediate = false } = {}) {
     }
     curEntry.inFlight = true;
     curEntry.needsRetryAfterFlight = false;
+    const reqEpoch = rtHostEpoch;
     try {
       const resp = await fetchRoundtableDetail(key);
+      if (reqEpoch !== rtHostEpoch) {
+        clearRoundtableGapBackfill(key);
+        return;
+      }
       const rt = (resp && resp.roundtable) || resp;
       if (!store.activeRoundtable || store.activeRoundtable.roundtable_id !== key) {
         clearRoundtableGapBackfill(key);
@@ -16723,7 +16745,7 @@ function scheduleRoundtableGapBackfill(id, { immediate = false } = {}) {
       const detailSeq = Number((rt && rt.event_seq) || 0);
       const isStaleDetail = detailSeq > 0 && latestTracked > 0 && detailSeq < latestTracked;
       if (rt && rt.roundtable_id && !isStaleDetail) {
-        applyActiveRoundtableSnapshot(rt, { expectedId: key });
+        applyActiveRoundtableSnapshot(rt, { expectedId: key, reqEpoch });
         if (!curEntry.needsRetryAfterFlight) {
           clearRoundtableGapBackfill(key);
           return;
@@ -16737,6 +16759,10 @@ function scheduleRoundtableGapBackfill(id, { immediate = false } = {}) {
         clearRoundtableGapBackfill(key);
       }
     } catch {
+      if (reqEpoch !== rtHostEpoch) {
+        clearRoundtableGapBackfill(key);
+        return;
+      }
       const e2 = rtPendingGapBackfill.get(key);
       if (e2 && store.activeRoundtable && store.activeRoundtable.roundtable_id === key && e2.retries < RT_GAP_BACKFILL_MAX_RETRIES) {
         e2.retries += 1;
@@ -16785,7 +16811,8 @@ function recordRoundtableThinkingAnchors(rt) {
   }
 }
 
-function upsertRoundtableSummary(rt) {
+function upsertRoundtableSummary(rt, { reqEpoch = null } = {}) {
+  if (reqEpoch !== null && reqEpoch !== rtHostEpoch) return false;
   if (!rt || !rt.roundtable_id) return false;
   const id = String(rt.roundtable_id);
   const incomingSeq = Number(rt.event_seq || 0);
@@ -16799,11 +16826,16 @@ function upsertRoundtableSummary(rt) {
   const list = Array.isArray(store.roundtables) ? store.roundtables.slice() : [];
   const idx = list.findIndex(x => x && x.roundtable_id === id);
   if (idx >= 0) {
-    const existingSeq = Number(list[idx].event_seq || 0);
+    const existing = list[idx];
+    const existingSeq = Number(existing.event_seq || 0);
     if (incomingSeq > 0 && existingSeq > 0 && incomingSeq < existingSeq) {
       return false;
     }
-    list[idx] = { ...list[idx], ...rt };
+    const merged = { ...existing, ...rt };
+    if (Array.isArray(existing.messages) && existing.messages.length > 0 && (!Array.isArray(rt.messages) || (incomingSeq > 0 && incomingSeq === existingSeq && rt.messages.length === 0))) {
+      merged.messages = existing.messages;
+    }
+    list[idx] = merged;
   } else {
     list.unshift(rt);
   }
@@ -16824,8 +16856,9 @@ function upsertRoundtableSummary(rt) {
 }
 
 // Unified monotonic snapshot guard: updates sidebar cache safely and applies to active view
-// ONLY if still viewing expectedId and snapshot event_seq has not regressed.
-function applyActiveRoundtableSnapshot(rt, { expectedId = '', forceDock = false, scrollBottom = false } = {}) {
+// ONLY if host epoch matches, still viewing expectedId, and snapshot event_seq has not regressed.
+function applyActiveRoundtableSnapshot(rt, { expectedId = '', forceDock = false, scrollBottom = false, reqEpoch = null } = {}) {
+  if (reqEpoch !== null && reqEpoch !== rtHostEpoch) return false;
   if (!rt || !rt.roundtable_id) return false;
   const id = String(rt.roundtable_id);
   const targetId = String(expectedId || id);
@@ -16834,7 +16867,7 @@ function applyActiveRoundtableSnapshot(rt, { expectedId = '', forceDock = false,
   if (incomingSeq > 0 && latestTracked > 0 && incomingSeq < latestTracked) {
     return false;
   }
-  const accepted = upsertRoundtableSummary(rt);
+  const accepted = upsertRoundtableSummary(rt, { reqEpoch });
   if (!accepted) return false;
   if (!store.activeRoundtable || store.activeRoundtable.roundtable_id !== targetId || id !== targetId) {
     return false;
@@ -17115,6 +17148,7 @@ async function openRoundtableView(roundtableId, initialRt = null, { fallbackProt
   const id = String(roundtableId || '').trim();
   if (!id) return { ok: false, notFound: false };
   const seq = ++rtOpenSeq;
+  const reqEpoch = rtHostEpoch;
   const prevId = String((store.activeRoundtable && store.activeRoundtable.roundtable_id) || '');
   if (prevId && prevId !== id) {
     clearRoundtableGapBackfill(prevId);
@@ -17147,15 +17181,15 @@ async function openRoundtableView(roundtableId, initialRt = null, { fallbackProt
   renderRoundtableStreamDom();
   try {
     const resp = await fetchRoundtableDetail(id);
-    if (seq !== rtOpenSeq) return { ok: false, notFound: false };
+    if (seq !== rtOpenSeq || reqEpoch !== rtHostEpoch) return { ok: false, notFound: false };
     const rt = (resp && resp.roundtable) || resp;
     if (rt && rt.roundtable_id) {
-      applyActiveRoundtableSnapshot(rt, { expectedId: id });
+      applyActiveRoundtableSnapshot(rt, { expectedId: id, reqEpoch });
       return { ok: true, notFound: false };
     }
     return { ok: true, notFound: false };
   } catch (err) {
-    if (seq === rtOpenSeq) {
+    if (seq === rtOpenSeq && reqEpoch === rtHostEpoch) {
       const isNotFound = Number(err && err.status) === 404;
       if (isNotFound && fallbackProtoKey) {
         exitRoundtableView({ skipRender: false });
@@ -17259,6 +17293,7 @@ async function submitRoundtableInterject({
   rtInFlightIds.add(reqRtId);
   rtMentionPickerOpen = false;
   renderRoundtableBars();
+  const reqEpoch = rtHostEpoch;
   try {
     const resp = await interjectRoundtable(reqRtId, {
       content,
@@ -17266,6 +17301,7 @@ async function submitRoundtableInterject({
       triggerRound,
       autoConverge: !isRemoteWeb
     });
+    if (reqEpoch !== rtHostEpoch) return;
     const stillSameRt = Boolean(store.activeRoundtable && store.activeRoundtable.roundtable_id === reqRtId);
     if (overrideContent === null && stillSameRt) {
       rtInterjectDraft = '';
@@ -17277,7 +17313,7 @@ async function submitRoundtableInterject({
     }
     const nextRt = (resp && resp.roundtable) || null;
     if (nextRt && nextRt.roundtable_id) {
-      applyActiveRoundtableSnapshot(nextRt, { expectedId: reqRtId, forceDock: true, scrollBottom: true });
+      applyActiveRoundtableSnapshot(nextRt, { expectedId: reqRtId, forceDock: true, scrollBottom: true, reqEpoch });
     } else if (resp && resp.message && stillSameRt) {
       const msgs = Array.isArray(store.activeRoundtable.messages) ? store.activeRoundtable.messages.slice() : [];
       if (!msgs.some(m => m && m.msg_id && m.msg_id === resp.message.msg_id)) {
@@ -17297,19 +17333,21 @@ async function submitRoundtableInterject({
       }
     }
   } catch (err) {
+    if (reqEpoch !== rtHostEpoch) return;
     if (fallbackNextOn404 && Number(err && err.status) === 404 && !isRoundtableBusinessNotFound(err)) {
       try {
         const resp = await advanceRoundtableNext(reqRtId);
+        if (reqEpoch !== rtHostEpoch) return;
         const nextRt = (resp && resp.roundtable) || resp;
         if (nextRt && nextRt.roundtable_id) {
-          applyActiveRoundtableSnapshot(nextRt, { expectedId: reqRtId, forceDock: true });
+          applyActiveRoundtableSnapshot(nextRt, { expectedId: reqRtId, forceDock: true, reqEpoch });
         }
         if (store.activeRoundtable && store.activeRoundtable.roundtable_id === reqRtId) {
           showToast('已进入下一轮互评');
         }
         return;
       } catch (nextErr) {
-        if (store.activeRoundtable && store.activeRoundtable.roundtable_id === reqRtId) {
+        if (reqEpoch === rtHostEpoch && store.activeRoundtable && store.activeRoundtable.roundtable_id === reqRtId) {
           showToast('推进下一轮失败：' + (nextErr && nextErr.message ? nextErr.message : '请求失败'));
         }
         return;
@@ -17321,7 +17359,7 @@ async function submitRoundtableInterject({
     }
   } finally {
     rtInFlightIds.delete(reqRtId);
-    if (store.activeRoundtable && store.activeRoundtable.roundtable_id === reqRtId) {
+    if (reqEpoch === rtHostEpoch && store.activeRoundtable && store.activeRoundtable.roundtable_id === reqRtId) {
       renderRoundtableBars();
     }
   }
@@ -17537,17 +17575,20 @@ async function handleRoundtableAction(act, triggerEl = null) {
     if (isRoundtableInFlight(id)) return;
     rtInFlightIds.add(id);
     renderRoundtableBars();
+    const reqEpoch = rtHostEpoch;
     let fallbackFollowup = false;
     try {
       const resp = await retryRoundtableSeat(id, selector);
+      if (reqEpoch !== rtHostEpoch) return;
       const nextRt = (resp && resp.roundtable) || resp;
       if (nextRt && nextRt.roundtable_id) {
-        applyActiveRoundtableSnapshot(nextRt, { expectedId: id, forceDock: true });
+        applyActiveRoundtableSnapshot(nextRt, { expectedId: id, forceDock: true, reqEpoch });
       }
       if (store.activeRoundtable && store.activeRoundtable.roundtable_id === id) {
         showToast('已重新向 @' + targetName + ' 派发本轮发言指令');
       }
     } catch (err) {
+      if (reqEpoch !== rtHostEpoch) return;
       if (Number(err && err.status) === 404 && !isRoundtableBusinessNotFound(err)) {
         const guard = getRoundtableInterjectGuard(rt, { isRemoteWeb: false });
         if (guard.canSend && guard.triggerRound) {
@@ -17562,11 +17603,11 @@ async function handleRoundtableAction(act, triggerEl = null) {
       }
     } finally {
       rtInFlightIds.delete(id);
-      if (store.activeRoundtable && store.activeRoundtable.roundtable_id === id) {
+      if (reqEpoch === rtHostEpoch && store.activeRoundtable && store.activeRoundtable.roundtable_id === id) {
         renderRoundtableBars();
       }
     }
-    if (fallbackFollowup) {
+    if (fallbackFollowup && reqEpoch === rtHostEpoch) {
       await submitRoundtableInterject({
         overrideContent: '请 @' + targetName + ' 就本轮议题补充你的观点与建议',
         overrideTargetSeats: [selector],
@@ -17593,6 +17634,10 @@ async function handleRoundtableAction(act, triggerEl = null) {
   if (isRoundtableInFlight(id)) return;
 
   if (act === 'next') {
+    if (remoteWebState.active) {
+      showToast('公网临时网页会话不支持推进下一轮，请在桌面端或手机 App 操作');
+      return;
+    }
     const status = String(rt.status || 'RUNNING').toUpperCase();
     const curRound = Math.max(1, Number(rt.current_round || 1));
     const maxRounds = Math.max(1, Number(rt.max_rounds || 2));
@@ -17608,22 +17653,24 @@ async function handleRoundtableAction(act, triggerEl = null) {
     }
     rtInFlightIds.add(id);
     renderRoundtableBars();
+    const reqEpoch = rtHostEpoch;
     try {
       const resp = await advanceRoundtableNext(id);
+      if (reqEpoch !== rtHostEpoch) return;
       const nextRt = (resp && resp.roundtable) || resp;
       if (nextRt && nextRt.roundtable_id) {
-        applyActiveRoundtableSnapshot(nextRt, { expectedId: id, forceDock: true });
+        applyActiveRoundtableSnapshot(nextRt, { expectedId: id, forceDock: true, reqEpoch });
       }
       if (store.activeRoundtable && store.activeRoundtable.roundtable_id === id) {
         showToast('已进入下一轮互评交锋');
       }
     } catch (err) {
-      if (store.activeRoundtable && store.activeRoundtable.roundtable_id === id) {
+      if (reqEpoch === rtHostEpoch && store.activeRoundtable && store.activeRoundtable.roundtable_id === id) {
         showToast('推进下一轮失败：' + (err && err.message ? err.message : '请求失败'));
       }
     } finally {
       rtInFlightIds.delete(id);
-      if (store.activeRoundtable && store.activeRoundtable.roundtable_id === id) {
+      if (reqEpoch === rtHostEpoch && store.activeRoundtable && store.activeRoundtable.roundtable_id === id) {
         renderRoundtableBars();
       }
     }
@@ -17636,22 +17683,24 @@ async function handleRoundtableAction(act, triggerEl = null) {
     }
     rtInFlightIds.add(id);
     renderRoundtableBars();
+    const reqEpoch = rtHostEpoch;
     try {
       const resp = await convergeRoundtable(id);
+      if (reqEpoch !== rtHostEpoch) return;
       const nextRt = (resp && resp.roundtable) || resp;
       if (nextRt && nextRt.roundtable_id) {
-        applyActiveRoundtableSnapshot(nextRt, { expectedId: id, forceDock: true });
+        applyActiveRoundtableSnapshot(nextRt, { expectedId: id, forceDock: true, reqEpoch });
       }
       if (store.activeRoundtable && store.activeRoundtable.roundtable_id === id) {
         showToast('已生成圆桌讨论结论卡');
       }
     } catch (err) {
-      if (store.activeRoundtable && store.activeRoundtable.roundtable_id === id) {
+      if (reqEpoch === rtHostEpoch && store.activeRoundtable && store.activeRoundtable.roundtable_id === id) {
         showToast('总结共识失败：' + (err && err.message ? err.message : '请求失败'));
       }
     } finally {
       rtInFlightIds.delete(id);
-      if (store.activeRoundtable && store.activeRoundtable.roundtable_id === id) {
+      if (reqEpoch === rtHostEpoch && store.activeRoundtable && store.activeRoundtable.roundtable_id === id) {
         renderRoundtableBars();
       }
     }
@@ -17705,22 +17754,24 @@ async function handleRoundtableAction(act, triggerEl = null) {
     const sendCtrlC = Boolean(choice.sendCtrlC);
     rtInFlightIds.add(id);
     renderRoundtableBars();
+    const reqEpoch = rtHostEpoch;
     try {
       const resp = await stopRoundtable(id, { sendCtrlC });
+      if (reqEpoch !== rtHostEpoch) return;
       const nextRt = (resp && resp.roundtable) || resp;
       if (nextRt && nextRt.roundtable_id) {
-        applyActiveRoundtableSnapshot(nextRt, { expectedId: id, forceDock: true });
+        applyActiveRoundtableSnapshot(nextRt, { expectedId: id, forceDock: true, reqEpoch });
       }
       if (store.activeRoundtable && store.activeRoundtable.roundtable_id === id) {
         showToast(sendCtrlC ? '已停止讨论并向本机思考席位发送 Ctrl+C' : '已停止讨论并清理待发排队消息');
       }
     } catch (err) {
-      if (store.activeRoundtable && store.activeRoundtable.roundtable_id === id) {
+      if (reqEpoch === rtHostEpoch && store.activeRoundtable && store.activeRoundtable.roundtable_id === id) {
         showToast('停止失败：' + (err && err.message ? err.message : '请求失败'));
       }
     } finally {
       rtInFlightIds.delete(id);
-      if (store.activeRoundtable && store.activeRoundtable.roundtable_id === id) {
+      if (reqEpoch === rtHostEpoch && store.activeRoundtable && store.activeRoundtable.roundtable_id === id) {
         renderRoundtableBars();
       }
     }
@@ -17848,17 +17899,20 @@ if (roundtableMentionHint) {
         return;
       }
       btn.disabled = true;
+      const reqEpoch = rtHostEpoch;
       try {
         const resp = await createRoundtable(check.payload);
+        if (reqEpoch !== rtHostEpoch) return;
         const rt = (resp && resp.roundtable) || resp;
         clearDraftLocallyAndRemote(rawText);
         roundtableMentionHint.classList.add('hidden');
         if (rt && rt.roundtable_id) {
-          upsertRoundtableSummary(rt);
+          upsertRoundtableSummary(rt, { reqEpoch });
           await openRoundtableView(rt.roundtable_id, rt);
           showToast('已发起多模型圆桌讨论');
         }
       } catch (err) {
+        if (reqEpoch !== rtHostEpoch) return;
         btn.disabled = false;
         showToast('发起圆桌失败：' + (err && err.message ? err.message : '请求失败'));
       }
@@ -18040,6 +18094,7 @@ function pollWave3BackgroundPanels({ tabsOnly = false } = {}) {
   w3LastBgPollAt = now;
 
   if (store.roundtablesSupported) {
+    const reqEpoch = rtHostEpoch;
     const activeRt = store.activeRoundtable;
     const activeId = (activeRt && activeRt.roundtable_id) ? String(activeRt.roundtable_id) : '';
     const activeStatus = String((activeRt && activeRt.status) || '').toUpperCase();
@@ -18049,14 +18104,16 @@ function pollWave3BackgroundPanels({ tabsOnly = false } = {}) {
     // upon transitioning to DONE / STOPPED / TIMED_OUT, preventing UI from freezing in "正在汇总".
     if (shouldPollActiveDetail) {
       fetchRoundtableDetail(activeId).then(detailResp => {
+        if (reqEpoch !== rtHostEpoch) return;
         const rt = (detailResp && detailResp.roundtable) || detailResp;
         if (rt && rt.roundtable_id) {
-          applyActiveRoundtableSnapshot(rt, { expectedId: activeId });
+          applyActiveRoundtableSnapshot(rt, { expectedId: activeId, reqEpoch });
         }
       }).catch(() => {});
     }
 
     fetchRoundtables({ active: false, limit: 20 }).then(resp => {
+      if (reqEpoch !== rtHostEpoch) return;
       const rawList = Array.isArray(resp && resp.roundtables) ? resp.roundtables : [];
       const prevById = new Map((store.roundtables || []).filter(r => r && r.roundtable_id).map(r => [r.roundtable_id, r]));
       const list = rawList.map(item => {
@@ -18064,11 +18121,18 @@ function pollWave3BackgroundPanels({ tabsOnly = false } = {}) {
         const id = String(item.roundtable_id);
         const itemSeq = Number(item.event_seq || 0);
         const prev = prevById.get(id);
-        const trackedSeq = Math.max(Number(rtLastEventSeqById.get(id) || 0), Number((prev && prev.event_seq) || 0));
+        const prevSeq = Number((prev && prev.event_seq) || 0);
+        const trackedSeq = Math.max(Number(rtLastEventSeqById.get(id) || 0), prevSeq);
         if (itemSeq > 0 && trackedSeq > 0 && itemSeq < trackedSeq && prev) {
           return prev;
         }
         if (itemSeq > trackedSeq) rtLastEventSeqById.set(id, itemSeq);
+        if (prev && Array.isArray(prev.messages) && prev.messages.length > 0) {
+          const sameSeq = itemSeq > 0 && prevSeq > 0 && itemSeq === prevSeq;
+          if (!Array.isArray(item.messages) || (sameSeq && item.messages.length === 0)) {
+            return { ...prev, ...item, messages: prev.messages };
+          }
+        }
         return item;
       });
       const curOpen = store.activeRoundtable;
@@ -18087,6 +18151,7 @@ function pollWave3BackgroundPanels({ tabsOnly = false } = {}) {
         renderSidebar();
       }
     }).catch(err => {
+      if (reqEpoch !== rtHostEpoch) return;
       if (err && err.status === 404) store.roundtablesSupported = false;
     });
   }

@@ -2233,7 +2233,7 @@ export function stripRoundtableDoneReceiptPrefix(raw) {
 }
 
 function summarizeFirstSentence(text, maxLen = 58) {
-  const clean = stripRoundtableDoneReceiptPrefix(text)
+  const clean = (stripRoundtableMachineNoise(text) || stripRoundtableDoneReceiptPrefix(text))
     .replace(/```[\s\S]*?```/g, '')
     .replace(/^\[DONE\s+[^\]]+\]\s*/i, '')
     .replace(/^#{1,6}\s+/gm, '')
@@ -2257,7 +2257,7 @@ export function deriveRoundtableMessageMeta(msg, rt) {
   const sections = (msg && msg.structured_sections && typeof msg.structured_sections === 'object')
     ? msg.structured_sections
     : null;
-  const cleanSectionList = list => (Array.isArray(list) ? list.filter(Boolean).map(x => stripRoundtableDoneReceiptPrefix(x)) : []);
+  const cleanSectionList = list => (Array.isArray(list) ? list.filter(Boolean).map(x => stripRoundtableMachineNoise(x) || stripRoundtableDoneReceiptPrefix(x)) : []);
   const agrees = sections ? cleanSectionList(sections.agrees) : [];
   const disagrees = sections ? cleanSectionList(sections.disagrees) : [];
   const additions = sections ? cleanSectionList(sections.additions) : [];
@@ -3365,9 +3365,7 @@ export function renderRoundtableMessagesHtml(rt, {
   const sinceMap = thinkingSinceBySeat instanceof Map ? thinkingSinceBySeat : null;
   const queue = computeRoundtableSpeakQueue(rt);
 
-  const cleanTopic = v3
-    ? (stripRoundtableMachineNoise(rt.topic || '') || '多模型圆桌讨论')
-    : String(rt.topic || '');
+  const cleanTopic = stripRoundtableMachineNoise(rt.topic || '') || '多模型圆桌讨论';
   const startHm = formatRoundtableShortHM(rt.created_at_ms);
   const endHm = formatRoundtableShortHM(rt.updated_at_ms);
   const timeRangeText = startHm
@@ -3406,13 +3404,13 @@ export function renderRoundtableMessagesHtml(rt, {
     if (kind === 'summary') {
       const mRound = Number(m.round || 0);
       if (rt.summary_card && (mRound === 0 || mRound >= curRound)) continue;
-      const sumText = v3 ? stripRoundtableMachineNoise(m.content || '') : String(m.content || '');
+      const sumText = stripRoundtableMachineNoise(m.content || '');
       if (sumText) html += '<div class="rt-system-pill is-history-summary">' + escapeHtml(sumText) + '</div>';
       continue;
     }
 
     if (kind === 'system') {
-      const sysText = v3 ? stripRoundtableMachineNoise(m.content || '') : String(m.content || '');
+      const sysText = stripRoundtableMachineNoise(m.content || '');
       if (sysText) html += '<div class="rt-system-pill">' + escapeHtml(sysText) + '</div>';
       continue;
     }
@@ -3421,7 +3419,7 @@ export function renderRoundtableMessagesHtml(rt, {
       const timeStr = v3
         ? formatRoundtableSpeakClock(m.created_at_ms, { refNowMs: nowMs })
         : (m.created_at_ms ? formatRelativeTime(new Date(m.created_at_ms).toISOString()) : '');
-      const userText = v3 ? stripRoundtableMachineNoise(m.content || '') : String(m.content || '');
+      const userText = stripRoundtableMachineNoise(m.content || '');
       html += '<div class="rt-chat-row is-user" data-rt-msg-id="' + escapeHtml(m.msg_id || '') + '">'
         + '<div class="rt-chat-user-col">'
         + '<div class="rt-bubble is-user">'
@@ -3547,9 +3545,9 @@ export function renderRoundtableMessagesHtml(rt, {
       }
       bodyContentHtml = '<div class="rt-structured-sections">' + secBlocks.join('') + '</div>';
     } else {
-      const displayContent = v3
-        ? stripRoundtableMachineNoise(m.content || '')
-        : stripRoundtableDoneReceiptPrefix(m.content || '');
+      const rawContent = String(m.content || '');
+      const cleanedContent = stripRoundtableMachineNoise(rawContent);
+      const displayContent = cleanedContent || (v3 ? '' : stripRoundtableDoneReceiptPrefix(rawContent));
       bodyContentHtml = '<div class="rt-voice-body md-body">' + renderMarkdown(displayContent, { isDark }) + '</div>';
     }
 
