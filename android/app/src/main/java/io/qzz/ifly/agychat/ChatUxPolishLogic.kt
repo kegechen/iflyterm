@@ -448,3 +448,75 @@ object HistoryPrependGuard {
     }
 }
 
+/**
+ * Pure-JVM presentation & visibility logic for the merged single-row sticky home bar
+ * (`barAttentionSummary`: left "活跃会话"/"匹配 N 条" title + right status filter pills,
+ * REQ-1827-14 Plan A).
+ *
+ * Guarantees:
+ * - Bar is hidden (`visible = false`, 0dp) only when there are neither active chat rows nor any
+ *   non-zero status counts / active status filter.
+ * - Any currently selected status filter stays rendered with an inline monochrome cancel mark
+ *   (`×\uFE0E`) so the user can always tap to clear it without a dedicated "× 清除" pill.
+ */
+object HomeActiveHeaderBarLogic {
+    const val DEFAULT_TITLE = "活跃会话"
+    const val CANCEL_MARK = "×\uFE0E"
+
+    data class PillSpec(
+        val mode: Wave3AndroidLogic.AttentionFilterMode,
+        val baseLabel: String,
+        val displayLabel: String,
+        val selected: Boolean,
+        val contentDescription: String
+    )
+
+    data class BarState(
+        val visible: Boolean,
+        val title: String,
+        val pills: List<PillSpec>
+    )
+
+    fun resolveBarState(
+        activeChatCount: Int,
+        isSearching: Boolean,
+        counts: Wave3AndroidLogic.AttentionCounts,
+        selectedFilter: Wave3AndroidLogic.AttentionFilterMode
+    ): BarState {
+        val pills = buildList {
+            if (counts.urgent > 0 || selectedFilter == Wave3AndroidLogic.AttentionFilterMode.URGENT) {
+                add(buildPill(Wave3AndroidLogic.AttentionFilterMode.URGENT, "待处理 ${counts.urgent}", selectedFilter))
+            }
+            if (counts.running > 0 || selectedFilter == Wave3AndroidLogic.AttentionFilterMode.RUNNING) {
+                add(buildPill(Wave3AndroidLogic.AttentionFilterMode.RUNNING, "运行中 ${counts.running}", selectedFilter))
+            }
+            if (counts.error > 0 || selectedFilter == Wave3AndroidLogic.AttentionFilterMode.ERROR) {
+                add(buildPill(Wave3AndroidLogic.AttentionFilterMode.ERROR, "异常 ${counts.error}", selectedFilter))
+            }
+        }
+        val visible = activeChatCount > 0 || pills.isNotEmpty()
+        val title = if (isSearching) "匹配 ${activeChatCount.coerceAtLeast(0)} 条" else DEFAULT_TITLE
+        return BarState(visible = visible, title = title, pills = pills)
+    }
+
+    private fun buildPill(
+        mode: Wave3AndroidLogic.AttentionFilterMode,
+        baseLabel: String,
+        selectedFilter: Wave3AndroidLogic.AttentionFilterMode
+    ): PillSpec {
+        val selected = selectedFilter == mode
+        val displayLabel = if (selected) "$baseLabel $CANCEL_MARK" else baseLabel
+        val contentDesc = if (selected) {
+            "已选中$baseLabel，再次点击取消筛选"
+        } else {
+            "点击筛选$baseLabel"
+        }
+        return PillSpec(
+            mode = mode,
+            baseLabel = baseLabel,
+            displayLabel = displayLabel,
+            selected = selected,
+            contentDescription = contentDesc
+        )
+    }
+}

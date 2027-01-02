@@ -553,4 +553,102 @@ class ChatUxPolishLogicTest {
         assertTrue(HistoryPrependGuard.canPrependOlder(currentOldestSeq = null, expectedBeforeSeq = 100, olderSeqs = listOf(1, 2)))
         assertTrue(HistoryPrependGuard.canPrependOlder(currentOldestSeq = 100, expectedBeforeSeq = 100, olderSeqs = emptyList()))
     }
+
+    // =========================================================================
+    // 7. REQ-1827-14 Plan A: merged sticky home active header + status filter bar
+    // =========================================================================
+
+    @Test
+    fun homeActiveHeaderBar_hidesWhenEmptyAndNoCountsAndShowsWhenActiveOrFiltered() {
+        val zeroCounts = Wave3AndroidLogic.AttentionCounts()
+
+        // Completely empty active list + no status counts + no active filter -> GONE (0dp)
+        val hiddenNormal = HomeActiveHeaderBarLogic.resolveBarState(
+            activeChatCount = 0,
+            isSearching = false,
+            counts = zeroCounts,
+            selectedFilter = Wave3AndroidLogic.AttentionFilterMode.NONE
+        )
+        assertFalse(hiddenNormal.visible)
+        assertTrue(hiddenNormal.pills.isEmpty())
+
+        // Search with 0 active hits and no counts -> GONE (0dp, avoids misleading "匹配 0 条")
+        val hiddenSearch = HomeActiveHeaderBarLogic.resolveBarState(
+            activeChatCount = 0,
+            isSearching = true,
+            counts = zeroCounts,
+            selectedFilter = Wave3AndroidLogic.AttentionFilterMode.NONE
+        )
+        assertFalse(hiddenSearch.visible)
+
+        // Active sessions present (all idle) -> VISIBLE with "活跃会话" and 0 pills
+        val idleOnly = HomeActiveHeaderBarLogic.resolveBarState(
+            activeChatCount = 4,
+            isSearching = false,
+            counts = zeroCounts,
+            selectedFilter = Wave3AndroidLogic.AttentionFilterMode.NONE
+        )
+        assertTrue(idleOnly.visible)
+        assertEquals("活跃会话", idleOnly.title)
+        assertTrue(idleOnly.pills.isEmpty())
+
+        // Filtered to 0 active rows (e.g. role + status filter intersection) with non-zero counts -> MUST stay VISIBLE
+        val filteredEmptyWithCounts = HomeActiveHeaderBarLogic.resolveBarState(
+            activeChatCount = 0,
+            isSearching = false,
+            counts = Wave3AndroidLogic.AttentionCounts(running = 2),
+            selectedFilter = Wave3AndroidLogic.AttentionFilterMode.RUNNING
+        )
+        assertTrue(filteredEmptyWithCounts.visible)
+        assertEquals("活跃会话", filteredEmptyWithCounts.title)
+        assertEquals(1, filteredEmptyWithCounts.pills.size)
+        assertEquals("运行中 2 ×\uFE0E", filteredEmptyWithCounts.pills[0].displayLabel)
+        assertTrue(filteredEmptyWithCounts.pills[0].selected)
+
+        // Defensive guard: selected filter stays visible & cancellable even if counts drop to 0
+        val defensiveSelected = HomeActiveHeaderBarLogic.resolveBarState(
+            activeChatCount = 0,
+            isSearching = false,
+            counts = zeroCounts,
+            selectedFilter = Wave3AndroidLogic.AttentionFilterMode.ERROR
+        )
+        assertTrue(defensiveSelected.visible)
+        assertEquals(1, defensiveSelected.pills.size)
+        assertEquals("异常 0 ×\uFE0E", defensiveSelected.pills[0].displayLabel)
+        assertTrue(defensiveSelected.pills[0].contentDescription.contains("取消筛选"))
+    }
+
+    @Test
+    fun homeActiveHeaderBar_formatsSearchTitleAndSelectedInlineCancelMarkWithoutSeparateClearPill() {
+        val counts = Wave3AndroidLogic.AttentionCounts(urgent = 1, running = 3, error = 2)
+
+        // Search mode title + 3 status pills (none selected)
+        val searchState = HomeActiveHeaderBarLogic.resolveBarState(
+            activeChatCount = 5,
+            isSearching = true,
+            counts = counts,
+            selectedFilter = Wave3AndroidLogic.AttentionFilterMode.NONE
+        )
+        assertTrue(searchState.visible)
+        assertEquals("匹配 5 条", searchState.title)
+        assertEquals(listOf("待处理 1", "运行中 3", "异常 2"), searchState.pills.map { it.displayLabel })
+        assertTrue(searchState.pills.none { it.selected })
+
+        // Selected URGENT pill carries inline ×\uFE0E and clear TalkBack hint; total pills stays 3 (no 4th clear pill)
+        val urgentSelected = HomeActiveHeaderBarLogic.resolveBarState(
+            activeChatCount = 1,
+            isSearching = false,
+            counts = counts,
+            selectedFilter = Wave3AndroidLogic.AttentionFilterMode.URGENT
+        )
+        assertEquals("活跃会话", urgentSelected.title)
+        assertEquals(3, urgentSelected.pills.size)
+        assertEquals("待处理 1 ×\uFE0E", urgentSelected.pills[0].displayLabel)
+        assertTrue(urgentSelected.pills[0].selected)
+        assertEquals("已选中待处理 1，再次点击取消筛选", urgentSelected.pills[0].contentDescription)
+        assertEquals("运行中 3", urgentSelected.pills[1].displayLabel)
+        assertFalse(urgentSelected.pills[1].selected)
+        assertEquals("异常 2", urgentSelected.pills[2].displayLabel)
+        assertFalse(urgentSelected.pills[2].selected)
+    }
 }

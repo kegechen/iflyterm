@@ -3647,8 +3647,6 @@ class MainActivity : AppCompatActivity() {
         val totalFoldedAStudio = foldedAStudioTabs.size + foldedAStudioHist.size
 
         if (primaryChatTabs.isNotEmpty()) {
-            val header = if (q.isNotEmpty()) "活跃对话终端（匹配 ${primaryChatTabs.size} 条）" else "活跃对话终端（右滑置顶 · 长按更多）"
-            rows.add(ListRow.Header("chat_tabs", header))
             primaryChatTabs.forEach { t ->
                 val draft = ChatSessionStore.resolveDraftPreviewForHome(t.conversationId, t.wtPid, t.draftText, t.draftUpdatedAt, hostId)
                 val hit = if (hasServerHits) {
@@ -3832,7 +3830,11 @@ class MainActivity : AppCompatActivity() {
             expandedHistoryIds.clear()
         }
 
-        updateAttentionSummaryBar(payload)
+        updateAttentionSummaryBar(
+            counts = attnCounts,
+            activeChatCount = primaryChatTabs.size,
+            isSearching = q.isNotEmpty()
+        )
         adapter.submit(rows)
         syncListBadgeTicker()
         if (rows.isNotEmpty()) {
@@ -4108,37 +4110,75 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun updateAttentionSummaryBar(payload: ConversationsPayload) {
-        val counts = Wave3AndroidLogic.computeAttentionCounts(payload.tabs)
-        if (counts.isEmpty) {
-            selectedAttentionFilter = Wave3AndroidLogic.AttentionFilterMode.NONE
+    private fun updateAttentionSummaryBar(
+        counts: Wave3AndroidLogic.AttentionCounts,
+        activeChatCount: Int,
+        isSearching: Boolean
+    ) {
+        val barState = HomeActiveHeaderBarLogic.resolveBarState(
+            activeChatCount = activeChatCount,
+            isSearching = isSearching,
+            counts = counts,
+            selectedFilter = selectedAttentionFilter
+        )
+        if (!barState.visible) {
             lastAttentionStripSig = ""
             binding.barAttentionSummary.visibility = View.GONE
             binding.llAttentionStrip.removeAllViews()
             return
         }
+        binding.barAttentionSummary.visibility = View.VISIBLE
+        if (binding.tvActiveSectionTitle.text?.toString() != barState.title) {
+            binding.tvActiveSectionTitle.text = barState.title
+        }
+        if (barState.pills.isEmpty()) {
+            lastAttentionStripSig = ""
+            binding.hsvAttentionStrip.visibility = View.GONE
+            if (binding.llAttentionStrip.childCount > 0) {
+                binding.llAttentionStrip.removeAllViews()
+            }
+            return
+        }
+        binding.hsvAttentionStrip.visibility = View.VISIBLE
         val night = ThemeHelper.isNightMode(this)
         val sig = "${counts.urgent}|${counts.running}|${counts.error}|${selectedAttentionFilter.wireKey}|$night"
-        binding.barAttentionSummary.visibility = View.VISIBLE
-        if (sig == lastAttentionStripSig && binding.llAttentionStrip.childCount > 0) return
+        if (sig == lastAttentionStripSig && binding.llAttentionStrip.childCount == barState.pills.size) return
         lastAttentionStripSig = sig
         binding.llAttentionStrip.removeAllViews()
 
         val dp = resources.displayMetrics.density
         val insetV = (5 * dp).toInt()
+        val padH = (10 * dp).toInt()
         val padV = (9 * dp).toInt()
         val gapPx = (6 * dp).toInt()
         val rippleBlue = ContextCompat.getColor(this, R.color.fed_ripple_blue)
 
         fun addAttentionPill(
-            mode: Wave3AndroidLogic.AttentionFilterMode,
-            label: String,
-            fgColor: Int,
-            bgColor: Int,
-            activeBgColor: Int,
-            activeFgColor: Int
+            pill: HomeActiveHeaderBarLogic.PillSpec,
+            marginEndPx: Int
         ) {
-            val active = selectedAttentionFilter == mode
+            val (fgColor, bgColor, activeBgColor, activeFgColor) = when (pill.mode) {
+                Wave3AndroidLogic.AttentionFilterMode.URGENT -> intArrayOf(
+                    Color.parseColor(if (night) "#FBBF24" else "#92400E"),
+                    Color.parseColor(if (night) "#24F59E0B" else "#FFFBEB"),
+                    Color.parseColor(if (night) "#FBBF24" else "#92400E"),
+                    if (night) Color.parseColor("#0F172A") else Color.WHITE
+                )
+                Wave3AndroidLogic.AttentionFilterMode.RUNNING -> intArrayOf(
+                    Color.parseColor(if (night) "#A5B4FC" else "#4338CA"),
+                    Color.parseColor(if (night) "#246366F1" else "#EEF2FF"),
+                    Color.parseColor(if (night) "#A5B4FC" else "#4338CA"),
+                    if (night) Color.parseColor("#0F172A") else Color.WHITE
+                )
+                Wave3AndroidLogic.AttentionFilterMode.ERROR -> intArrayOf(
+                    Color.parseColor(if (night) "#FCA5A5" else "#B91C1C"),
+                    Color.parseColor(if (night) "#29EF4444" else "#FEF2F2"),
+                    Color.parseColor(if (night) "#FCA5A5" else "#B91C1C"),
+                    if (night) Color.parseColor("#0F172A") else Color.WHITE
+                )
+                Wave3AndroidLogic.AttentionFilterMode.NONE -> return
+            }
+            val active = pill.selected
             val fill = if (active) activeBgColor else bgColor
             val fg = if (active) activeFgColor else fgColor
             val content = GradientDrawable().apply {
@@ -4146,7 +4186,10 @@ class MainActivity : AppCompatActivity() {
                 cornerRadius = 999f * dp
                 setColor(fill)
                 if (!active) {
-                    setStroke((1 * dp).toInt().coerceAtLeast(1), androidx.core.graphics.ColorUtils.setAlphaComponent(fgColor, if (night) 76 else 52))
+                    setStroke(
+                        (1 * dp).toInt().coerceAtLeast(1),
+                        androidx.core.graphics.ColorUtils.setAlphaComponent(fgColor, if (night) 76 else 52)
+                    )
                 }
             }
             val mask = GradientDrawable().apply {
@@ -4160,7 +4203,7 @@ class MainActivity : AppCompatActivity() {
                 mask
             )
             val tv = TextView(this).apply {
-                text = label
+                text = pill.displayLabel
                 textSize = 12f
                 fontFeatureSettings = "tnum"
                 setTypeface(null, Typeface.BOLD)
@@ -4169,15 +4212,15 @@ class MainActivity : AppCompatActivity() {
                 minHeight = (44 * dp).toInt()
                 setTextColor(fg)
                 background = android.graphics.drawable.InsetDrawable(ripple, 0, insetV, 0, insetV)
-                setPadding((11 * dp).toInt(), padV, (11 * dp).toInt(), padV)
+                setPadding(padH, padV, padH, padV)
                 isClickable = true
                 isFocusable = true
-                contentDescription = if (active) "已筛选$label，点击取消筛选" else "点击筛选$label"
+                contentDescription = pill.contentDescription
                 setOnClickListener {
-                    selectedAttentionFilter = if (selectedAttentionFilter == mode) {
+                    selectedAttentionFilter = if (selectedAttentionFilter == pill.mode) {
                         Wave3AndroidLogic.AttentionFilterMode.NONE
                     } else {
-                        mode
+                        pill.mode
                     }
                     latestPayload?.let { renderPayload(it) }
                 }
@@ -4185,78 +4228,13 @@ class MainActivity : AppCompatActivity() {
             binding.llAttentionStrip.addView(
                 tv,
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    marginEnd = gapPx
+                    marginEnd = marginEndPx
                 }
             )
         }
 
-        if (counts.urgent > 0) {
-            addAttentionPill(
-                mode = Wave3AndroidLogic.AttentionFilterMode.URGENT,
-                label = "待处理 ${counts.urgent}",
-                fgColor = Color.parseColor(if (night) "#FBBF24" else "#92400E"),
-                bgColor = Color.parseColor(if (night) "#24F59E0B" else "#FFFBEB"),
-                activeBgColor = Color.parseColor(if (night) "#FBBF24" else "#92400E"),
-                activeFgColor = if (night) Color.parseColor("#0F172A") else Color.WHITE
-            )
-        }
-        if (counts.running > 0) {
-            addAttentionPill(
-                mode = Wave3AndroidLogic.AttentionFilterMode.RUNNING,
-                label = "运行中 ${counts.running}",
-                fgColor = Color.parseColor(if (night) "#A5B4FC" else "#4338CA"),
-                bgColor = Color.parseColor(if (night) "#246366F1" else "#EEF2FF"),
-                activeBgColor = Color.parseColor(if (night) "#A5B4FC" else "#4338CA"),
-                activeFgColor = if (night) Color.parseColor("#0F172A") else Color.WHITE
-            )
-        }
-        if (counts.error > 0) {
-            addAttentionPill(
-                mode = Wave3AndroidLogic.AttentionFilterMode.ERROR,
-                label = "异常 ${counts.error}",
-                fgColor = Color.parseColor(if (night) "#FCA5A5" else "#B91C1C"),
-                bgColor = Color.parseColor(if (night) "#29EF4444" else "#FEF2F2"),
-                activeBgColor = Color.parseColor(if (night) "#FCA5A5" else "#B91C1C"),
-                activeFgColor = if (night) Color.parseColor("#0F172A") else Color.WHITE
-            )
-        }
-        if (selectedAttentionFilter != Wave3AndroidLogic.AttentionFilterMode.NONE) {
-            val clearFg = Color.parseColor(if (night) "#CBD5E1" else "#334155")
-            val clearBg = Color.parseColor(if (night) "#1E293B" else "#F1F5F9")
-            val content = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = 999f * dp
-                setColor(clearBg)
-            }
-            val mask = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = 999f * dp
-                setColor(Color.WHITE)
-            }
-            val ripple = android.graphics.drawable.RippleDrawable(
-                android.content.res.ColorStateList.valueOf(rippleBlue),
-                content,
-                mask
-            )
-            val btnClear = TextView(this).apply {
-                text = "× 清除"
-                textSize = 12f
-                setTypeface(null, Typeface.BOLD)
-                maxLines = 1
-                gravity = Gravity.CENTER
-                minHeight = (44 * dp).toInt()
-                setTextColor(clearFg)
-                background = android.graphics.drawable.InsetDrawable(ripple, 0, insetV, 0, insetV)
-                setPadding((10 * dp).toInt(), padV, (10 * dp).toInt(), padV)
-                isClickable = true
-                isFocusable = true
-                contentDescription = "清除状态筛选"
-                setOnClickListener {
-                    selectedAttentionFilter = Wave3AndroidLogic.AttentionFilterMode.NONE
-                    latestPayload?.let { renderPayload(it) }
-                }
-            }
-            binding.llAttentionStrip.addView(btnClear)
+        barState.pills.forEachIndexed { idx, pill ->
+            addAttentionPill(pill, marginEndPx = if (idx == barState.pills.lastIndex) 0 else gapPx)
         }
     }
 
