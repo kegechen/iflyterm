@@ -95,8 +95,406 @@ data class VoiceConciergeStatus(
     val hint: String = "",
     val sttEnabled: Boolean = false,
     val sttProvider: String = "",
-    val polishEnabled: Boolean = false
+    val polishEnabled: Boolean = false,
+    val personalRulesCount: Int? = null,
+    val personalRulesEnabledCount: Int? = null,
+    val behaviorOverrides: VoiceBehaviorOverrides? = null
 )
+
+data class VoiceSystemRule(
+    val id: String,
+    val title: String,
+    val description: String,
+    val locked: Boolean = true
+)
+
+data class VoicePersonalRule(
+    val id: String,
+    val content: String,
+    val enabled: Boolean = true,
+    val source: String = "manual", // "manual" | "voice_confirmed"
+    val category: String = "",
+    val createdAt: String = "",
+    val updatedAt: String = "",
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L
+)
+
+data class VoiceBehaviorOverrides(
+    val proactivePushIdleSec: Int = 30,
+    val proactivePushIdleSecDefault: Int = 30,
+    val proactivePushIdleSecMin: Int = 0,
+    val proactivePushIdleSecMax: Int = 300,
+    val proactivePushEnabled: Boolean = true,
+    val proactivePushEnabledDefault: Boolean = true
+)
+
+data class VoiceRulesListResponse(
+    val revision: Long = 0L,
+    val maxRules: Int = 20,
+    val maxRuleChars: Int = 120,
+    val systemRules: List<VoiceSystemRule> = emptyList(),
+    val personalRules: List<VoicePersonalRule> = emptyList(),
+    val behaviorOverrides: VoiceBehaviorOverrides = VoiceBehaviorOverrides()
+)
+
+data class VoicePendingRuleChange(
+    val proposalId: String,
+    val voiceSessionId: String = "",
+    val op: String, // "add" | "update" | "delete" | "toggle" | "set_behavior"
+    val ruleId: String = "",
+    val beforeContent: String = "",
+    val afterContent: String = "",
+    val beforeEnabled: Boolean? = null,
+    val afterEnabled: Boolean? = null,
+    val category: String = "",
+    val behaviorKey: String = "",
+    val beforeValue: String = "",
+    val afterValue: String = "",
+    val summary: String = "",
+    val actionHash: String = "",
+    val expiresAtMs: Long = 0L
+)
+
+data class VoiceRuleChangeResolvedEvent(
+    val proposalId: String,
+    val status: String, // "committed" | "cancelled" | "expired" | "rejected"
+    val code: String = "",
+    val rule: VoicePersonalRule? = null,
+    val deletedId: String = "",
+    val behaviorOverrides: VoiceBehaviorOverrides? = null
+)
+
+data class VoiceRulesUpdatedEvent(
+    val revision: Long = 0L,
+    val personalRulesCount: Int = 0,
+    val personalRulesEnabledCount: Int = 0,
+    val behaviorOverrides: VoiceBehaviorOverrides? = null
+)
+
+data class VoiceRuleConfirmResult(
+    val revision: Long = 0L,
+    val rule: VoicePersonalRule? = null,
+    val deletedId: String = "",
+    val behaviorOverrides: VoiceBehaviorOverrides? = null,
+    val personalRulesCount: Int = 0,
+    val personalRulesEnabledCount: Int = 0
+)
+
+sealed class VoiceRuleApiResult<out T> {
+    data class Success<T>(val data: T) : VoiceRuleApiResult<T>()
+    data class ConflictSystemRule(
+        val error: String,
+        val conflictingSystemRuleId: String
+    ) : VoiceRuleApiResult<Nothing>()
+
+    data class NotSupported404(
+        val message: String
+    ) : VoiceRuleApiResult<Nothing>()
+
+    data class Error(
+        val httpCode: Int,
+        val errorCode: String,
+        val message: String
+    ) : VoiceRuleApiResult<Nothing>()
+}
+
+/**
+ * Pure-JVM JSON parsers for `/api/voice/rules*`, `/api/voice/status`, `/api/voice/session/start`,
+ * and voice rule SSE payloads. Uses [AgyJsonParser.parseJsonObjectMapOrNull] with zero `org.json`
+ * runtime dependency so JVM unit tests verify the exact production parser.
+ */
+object VoiceRuleJsonParser {
+
+    fun parseVoiceStatusJson(raw: String): VoiceConciergeStatus {
+        val map = AgyJsonParser.parseJsonObjectMapOrNull(raw)
+            ?: throw IOException("invalid voice status json")
+        return VoiceConciergeStatus(
+            enabled = map.boolField("enabled", false),
+            apiBaseHost = map.strField("api_base_host"),
+            model = map.strField("model"),
+            apiFormat = map.strField("api_format").ifEmpty { "openai" },
+            provider = map.strField("provider"),
+            noKey = map.boolField("no_key", false),
+            activeSessions = map.intField("active_voice_sessions", 0),
+            routeMode = map.strField("route_mode"),
+            routeSource = map.strField("route_source"),
+            perfTraceEnabled = map.nullableBoolField("perf_trace_enabled"),
+            hasKey = map.boolField("has_key", false),
+            apiBaseDisplay = map.strField("api_base_display"),
+            gatewayReachable = map.boolField("gateway_reachable", true),
+            hint = map.strField("hint"),
+            sttEnabled = map.boolField("stt_enabled", false),
+            sttProvider = map.strField("stt_provider"),
+            polishEnabled = map.boolField("polish_enabled", false),
+            personalRulesCount = map.nullableIntField("personal_rules_count"),
+            personalRulesEnabledCount = map.nullableIntField("personal_rules_enabled_count"),
+            behaviorOverrides = parseBehaviorOverridesMap(map.objField("behavior_overrides"))
+        )
+    }
+
+    fun parseBehaviorOverridesJson(raw: String): VoiceBehaviorOverrides? {
+        val map = AgyJsonParser.parseJsonObjectMapOrNull(raw) ?: return null
+        val target = map.objField("behavior_overrides") ?: map
+        return parseBehaviorOverridesMap(target)
+    }
+
+    fun parseNestedBehaviorOverridesJson(raw: String): VoiceBehaviorOverrides? {
+        val map = AgyJsonParser.parseJsonObjectMapOrNull(raw) ?: return null
+        return parseBehaviorOverridesMap(map.objField("behavior_overrides"))
+    }
+
+    fun parseBehaviorOverridesFromOrgJson(root: JSONObject?): VoiceBehaviorOverrides? {
+        val bo = root?.optJSONObject("behavior_overrides") ?: return null
+        return parseBehaviorOverridesJson(bo.toString())
+    }
+
+    fun parseRulesListResponseJson(raw: String): VoiceRulesListResponse? {
+        val map = AgyJsonParser.parseJsonObjectMapOrNull(raw) ?: return null
+        val systemRules = map.listField("system_rules").mapNotNull { entry ->
+            @Suppress("UNCHECKED_CAST")
+            parseSystemRuleMap(entry as? Map<String, Any?>)
+        }
+        val personalRules = map.listField("personal_rules").mapNotNull { entry ->
+            @Suppress("UNCHECKED_CAST")
+            parsePersonalRuleMap(entry as? Map<String, Any?>)
+        }
+        return VoiceRulesListResponse(
+            revision = map.longField("revision", 0L).coerceAtLeast(0L),
+            maxRules = map.intField("max_rules", 20).coerceAtLeast(1),
+            maxRuleChars = map.intField("max_rule_chars", 120).coerceAtLeast(1),
+            systemRules = systemRules,
+            personalRules = personalRules,
+            behaviorOverrides = parseBehaviorOverridesMap(map.objField("behavior_overrides"))
+                ?: VoiceBehaviorOverrides()
+        )
+    }
+
+    fun parseRuleMutationRuleJson(raw: String): VoicePersonalRule? {
+        val map = AgyJsonParser.parseJsonObjectMapOrNull(raw) ?: return null
+        val ruleMap = map.objField("rule") ?: map
+        return parsePersonalRuleMap(ruleMap)
+    }
+
+    fun parseRuleConfirmResultJson(raw: String): VoiceRuleConfirmResult? {
+        val map = AgyJsonParser.parseJsonObjectMapOrNull(raw) ?: return null
+        return VoiceRuleConfirmResult(
+            revision = map.longField("revision", 0L).coerceAtLeast(0L),
+            rule = parsePersonalRuleMap(map.objField("rule")),
+            deletedId = map.strField("deleted_id").trim(),
+            behaviorOverrides = parseBehaviorOverridesMap(map.objField("behavior_overrides")),
+            personalRulesCount = map.intField("personal_rules_count", 0).coerceAtLeast(0),
+            personalRulesEnabledCount = map.intField("personal_rules_enabled_count", 0).coerceAtLeast(0)
+        )
+    }
+
+    fun parsePendingRuleChangeJson(
+        raw: String,
+        fallbackSessionId: String = ""
+    ): VoicePendingRuleChange? {
+        val map = AgyJsonParser.parseJsonObjectMapOrNull(raw) ?: return null
+        val target = map.objField("pending_rule_change") ?: map
+        return parsePendingRuleChangeMap(target, fallbackSessionId)
+    }
+
+    fun parseNestedPendingRuleChangeJson(
+        raw: String,
+        fallbackSessionId: String = ""
+    ): VoicePendingRuleChange? {
+        val map = AgyJsonParser.parseJsonObjectMapOrNull(raw) ?: return null
+        val nested = map.objField("pending_rule_change") ?: return null
+        return parsePendingRuleChangeMap(nested, fallbackSessionId)
+    }
+
+    fun parseRuleChangeResolvedJson(raw: String): VoiceRuleChangeResolvedEvent? {
+        val map = AgyJsonParser.parseJsonObjectMapOrNull(raw) ?: return null
+        val proposalId = map.strField("proposal_id").trim()
+        val status = map.strField("status").trim().lowercase(java.util.Locale.US)
+        if (proposalId.isEmpty() && status.isEmpty()) return null
+        return VoiceRuleChangeResolvedEvent(
+            proposalId = proposalId,
+            status = status,
+            code = map.strField("code").trim(),
+            rule = parsePersonalRuleMap(map.objField("rule")),
+            deletedId = map.strField("deleted_id").trim(),
+            behaviorOverrides = parseBehaviorOverridesMap(map.objField("behavior_overrides"))
+        )
+    }
+
+    fun parseRulesUpdatedJson(raw: String): VoiceRulesUpdatedEvent? {
+        val map = AgyJsonParser.parseJsonObjectMapOrNull(raw) ?: return null
+        return VoiceRulesUpdatedEvent(
+            revision = map.longField("revision", 0L).coerceAtLeast(0L),
+            personalRulesCount = map.intField("personal_rules_count", 0).coerceAtLeast(0),
+            personalRulesEnabledCount = map.intField("personal_rules_enabled_count", 0).coerceAtLeast(0),
+            behaviorOverrides = parseBehaviorOverridesMap(map.objField("behavior_overrides"))
+        )
+    }
+
+    fun parseRuleApiError(httpCode: Int, rawBody: String): VoiceRuleApiResult<Nothing> {
+        val map = AgyJsonParser.parseJsonObjectMapOrNull(rawBody)
+        val code = map?.strField("code")?.trim().orEmpty()
+        val message = map?.strField("error")?.trim()
+            ?.ifEmpty { map.strField("message").trim() }
+            .orEmpty()
+        val conflictingId = map?.strField("conflicting_system_rule_id")?.trim().orEmpty()
+
+        if (httpCode == 422 && code == "conflicts_system_rule") {
+            return VoiceRuleApiResult.ConflictSystemRule(
+                error = message.ifEmpty { "该规则与系统安全底线冲突，无法保存" },
+                conflictingSystemRuleId = conflictingId
+            )
+        }
+        if (httpCode == 404 && code.isEmpty()) {
+            return VoiceRuleApiResult.NotSupported404(
+                message = message.ifEmpty { "当前电脑端版本暂不支持个性化规则，请升级电脑端 iFlyTerm" }
+            )
+        }
+        return VoiceRuleApiResult.Error(
+            httpCode = httpCode,
+            errorCode = code,
+            message = message.ifEmpty {
+                rawBody.trim().take(160).ifEmpty { "HTTP $httpCode" }
+            }
+        )
+    }
+
+    private fun parseSystemRuleMap(map: Map<String, Any?>?): VoiceSystemRule? {
+        if (map == null) return null
+        val id = map.strField("id").trim()
+        val title = map.strField("title").trim()
+        if (id.isEmpty() || title.isEmpty()) return null
+        return VoiceSystemRule(
+            id = id,
+            title = title,
+            description = map.strField("description").trim(),
+            locked = map.boolField("locked", true)
+        )
+    }
+
+    private fun parsePersonalRuleMap(map: Map<String, Any?>?): VoicePersonalRule? {
+        if (map == null) return null
+        val id = map.strField("id").trim()
+        val content = map.strField("content").trim()
+        if (id.isEmpty() || content.isEmpty()) return null
+        val src = map.strField("source").trim().ifEmpty { "manual" }
+        return VoicePersonalRule(
+            id = id,
+            content = content,
+            enabled = map.boolField("enabled", true),
+            source = src,
+            category = map.strField("category").trim(),
+            createdAt = map.strField("created_at").trim(),
+            updatedAt = map.strField("updated_at").trim(),
+            createdAtMs = map.longField("created_at_ms", 0L).coerceAtLeast(0L),
+            updatedAtMs = map.longField("updated_at_ms", 0L).coerceAtLeast(0L)
+        )
+    }
+
+    private fun parseBehaviorOverridesMap(map: Map<String, Any?>?): VoiceBehaviorOverrides? {
+        if (map == null) return null
+        val hasKnownKey = map.containsKey("proactive_push_idle_sec") ||
+            map.containsKey("proactive_push_enabled") ||
+            map.containsKey("proactive_push_idle_sec_default")
+        if (!hasKnownKey) return null
+        val minSec = map.intField("proactive_push_idle_sec_min", 0).coerceAtLeast(0)
+        val maxSec = map.intField("proactive_push_idle_sec_max", 300).coerceAtLeast(minSec)
+        val defaultSec = map.intField("proactive_push_idle_sec_default", 30).coerceIn(minSec, maxSec)
+        val idleSec = map.intField("proactive_push_idle_sec", defaultSec).coerceIn(minSec, maxSec)
+        val defaultEnabled = map.boolField("proactive_push_enabled_default", true)
+        val enabled = map.boolField("proactive_push_enabled", defaultEnabled)
+        return VoiceBehaviorOverrides(
+            proactivePushIdleSec = idleSec,
+            proactivePushIdleSecDefault = defaultSec,
+            proactivePushIdleSecMin = minSec,
+            proactivePushIdleSecMax = maxSec,
+            proactivePushEnabled = enabled,
+            proactivePushEnabledDefault = defaultEnabled
+        )
+    }
+
+    private fun parsePendingRuleChangeMap(
+        map: Map<String, Any?>,
+        fallbackSessionId: String
+    ): VoicePendingRuleChange? {
+        val proposalId = map.strField("proposal_id").trim()
+        val op = map.strField("op").trim().lowercase(java.util.Locale.US)
+        if (proposalId.isEmpty() || op.isEmpty()) return null
+        return VoicePendingRuleChange(
+            proposalId = proposalId,
+            voiceSessionId = map.strField("voice_session_id").trim().ifEmpty { fallbackSessionId },
+            op = op,
+            ruleId = map.strField("rule_id").trim(),
+            beforeContent = map.strField("before_content").trim(),
+            afterContent = map.strField("after_content").trim(),
+            beforeEnabled = map.nullableBoolField("before_enabled"),
+            afterEnabled = map.nullableBoolField("after_enabled"),
+            category = map.strField("category").trim(),
+            behaviorKey = map.strField("behavior_key").trim(),
+            beforeValue = map.strField("before_value").trim(),
+            afterValue = map.strField("after_value").trim(),
+            summary = map.strField("summary").trim(),
+            actionHash = map.strField("action_hash").trim(),
+            expiresAtMs = map.longField("expires_at_ms", 0L).coerceAtLeast(0L)
+        )
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun Map<String, Any?>.objField(key: String): Map<String, Any?>? {
+        return this[key] as? Map<String, Any?>
+    }
+
+    private fun Map<String, Any?>.listField(key: String): List<*> {
+        return this[key] as? List<*> ?: emptyList<Any?>()
+    }
+
+    private fun Map<String, Any?>.strField(key: String): String {
+        return this[key] as? String ?: ""
+    }
+
+    private fun Map<String, Any?>.boolField(key: String, default: Boolean): Boolean {
+        return nullableBoolField(key) ?: default
+    }
+
+    private fun Map<String, Any?>.nullableBoolField(key: String): Boolean? {
+        if (!containsKey(key)) return null
+        return when (val v = this[key]) {
+            is Boolean -> v
+            is String -> when (v.trim().lowercase(java.util.Locale.US)) {
+                "true" -> true
+                "false" -> false
+                else -> null
+            }
+            else -> null
+        }
+    }
+
+    private fun Map<String, Any?>.intField(key: String, default: Int): Int {
+        return nullableIntField(key) ?: default
+    }
+
+    private fun Map<String, Any?>.nullableIntField(key: String): Int? {
+        if (!containsKey(key)) return null
+        return when (val v = this[key]) {
+            is Int -> v
+            is Long -> v.toInt()
+            is Number -> v.toInt()
+            is String -> v.trim().toIntOrNull()
+            else -> null
+        }
+    }
+
+    private fun Map<String, Any?>.longField(key: String, default: Long): Long {
+        if (!containsKey(key)) return default
+        return when (val v = this[key]) {
+            is Long -> v
+            is Int -> v.toLong()
+            is Number -> v.toLong()
+            is String -> v.trim().toLongOrNull() ?: default
+            else -> default
+        }
+    }
+}
 
 data class VoiceAgentProfileInfo(
     val source: String,
@@ -247,9 +645,13 @@ sealed class DraftUndoFetchResult {
 
 interface VoicePushEventListener {
     fun onReady() {}
+    fun onReadyBehaviorOverrides(overrides: VoiceBehaviorOverrides) {}
     fun onMainReply(event: VoiceMainReplyEvent) {}
     fun onFocusState(event: VoiceFocusStateEvent) {}
     fun onDraftUpdated(event: VoiceDraftUpdatedEvent) {}
+    fun onPendingRuleChange(change: VoicePendingRuleChange) {}
+    fun onRuleChangeResolved(event: VoiceRuleChangeResolvedEvent) {}
+    fun onVoiceRulesUpdated(event: VoiceRulesUpdatedEvent) {}
     fun onError(message: String, httpCode: Int = 0, errorCode: String = "") {}
 }
 
@@ -261,6 +663,8 @@ interface VoiceChatStreamListener {
     fun onDelta(text: String) {}
     fun onPendingDispatch(draft: VoicePendingDispatch) {}
     fun onAutoDispatched(deliveryMode: String, summary: String, reason: String = "") {}
+    fun onPendingRuleChange(change: VoicePendingRuleChange) {}
+    fun onRuleChangeResolved(event: VoiceRuleChangeResolvedEvent) {}
     fun onUiAction(action: io.qzz.ifly.agychat.voice.VoiceUiAction) {}
     fun onHangup(reason: String, farewell: String) {}
     fun onDone(fullText: String, deferredToPush: Boolean = false) {}
@@ -2887,26 +3291,7 @@ class AgyApiClient(
             }
             body
         }
-        val obj = JSONObject(raw)
-        return VoiceConciergeStatus(
-            enabled = obj.optBoolean("enabled", false),
-            apiBaseHost = obj.optString("api_base_host", ""),
-            model = obj.optString("model", ""),
-            apiFormat = obj.optString("api_format", "openai"),
-            provider = obj.optString("provider", ""),
-            noKey = obj.optBoolean("no_key", false),
-            activeSessions = obj.optInt("active_voice_sessions", 0),
-            routeMode = obj.optString("route_mode", ""),
-            routeSource = obj.optString("route_source", ""),
-            perfTraceEnabled = if (obj.has("perf_trace_enabled")) obj.optBoolean("perf_trace_enabled", false) else null,
-            hasKey = obj.optBoolean("has_key", false),
-            apiBaseDisplay = obj.optString("api_base_display", ""),
-            gatewayReachable = obj.optBoolean("gateway_reachable", true),
-            hint = obj.optString("hint", ""),
-            sttEnabled = obj.optBoolean("stt_enabled", false),
-            sttProvider = obj.optString("stt_provider", ""),
-            polishEnabled = obj.optBoolean("polish_enabled", false)
-        )
+        return VoiceRuleJsonParser.parseVoiceStatusJson(raw)
     }
 
     private val polishClient: OkHttpClient by lazy {
@@ -3403,6 +3788,191 @@ class AgyApiClient(
         }
     }
 
+    // =========================================================================
+    // Voice Personal Rules & Behavior Overrides APIs (/api/voice/rules*)
+    // =========================================================================
+
+    private fun <T> executeVoiceRuleRequest(
+        req: Request,
+        parseSuccess: (String) -> T?
+    ): VoiceRuleApiResult<T> {
+        return try {
+            client.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return VoiceRuleJsonParser.parseRuleApiError(resp.code, raw)
+                }
+                val parsed = parseSuccess(raw)
+                if (parsed == null) {
+                    VoiceRuleApiResult.Error(resp.code, "invalid_response", "服务端返回数据格式无效")
+                } else {
+                    VoiceRuleApiResult.Success(parsed)
+                }
+            }
+        } catch (e: HostSwitchingException) {
+            throw e
+        } catch (e: IOException) {
+            VoiceRuleApiResult.Error(0, "network_error", e.message ?: "网络连接异常")
+        }
+    }
+
+    fun fetchVoiceRules(
+        hostTag: HostTag = hostTagProvider()
+    ): VoiceRuleApiResult<VoiceRulesListResponse> {
+        val base = try {
+            requireBaseUrl()
+        } catch (e: IOException) {
+            return VoiceRuleApiResult.Error(0, "disconnected", e.message ?: "未连接主机")
+        }
+        val req = newReq("$base/api/voice/rules", hostTag).get().build()
+        return executeVoiceRuleRequest(req) { raw ->
+            VoiceRuleJsonParser.parseRulesListResponseJson(raw)
+        }
+    }
+
+    fun createVoiceRule(
+        content: String,
+        enabled: Boolean? = null,
+        category: String? = null,
+        hostTag: HostTag = hostTagProvider()
+    ): VoiceRuleApiResult<VoicePersonalRule> {
+        val base = try {
+            requireBaseUrl()
+        } catch (e: IOException) {
+            return VoiceRuleApiResult.Error(0, "disconnected", e.message ?: "未连接主机")
+        }
+        val body = JSONObject().apply {
+            put("content", content)
+            if (enabled != null) put("enabled", enabled)
+            if (!category.isNullOrBlank()) put("category", category.trim())
+        }
+        val req = newReq("$base/api/voice/rules", hostTag)
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        return executeVoiceRuleRequest(req) { raw ->
+            VoiceRuleJsonParser.parseRuleMutationRuleJson(raw)
+        }
+    }
+
+    fun updateVoiceRule(
+        id: String,
+        content: String? = null,
+        enabled: Boolean? = null,
+        category: String? = null,
+        hostTag: HostTag = hostTagProvider()
+    ): VoiceRuleApiResult<VoicePersonalRule> {
+        val cleanId = id.trim()
+        if (cleanId.isEmpty()) {
+            return VoiceRuleApiResult.Error(400, "rule_not_found", "规则编号不能为空")
+        }
+        val base = try {
+            requireBaseUrl()
+        } catch (e: IOException) {
+            return VoiceRuleApiResult.Error(0, "disconnected", e.message ?: "未连接主机")
+        }
+        val body = JSONObject().apply {
+            if (content != null) put("content", content)
+            if (enabled != null) put("enabled", enabled)
+            if (category != null) put("category", category.trim())
+        }
+        val encodedId = URLEncoder.encode(cleanId, "UTF-8")
+        val req = newReq("$base/api/voice/rules/$encodedId", hostTag)
+            .patch(body.toString().toRequestBody(jsonMedia))
+            .build()
+        return executeVoiceRuleRequest(req) { raw ->
+            VoiceRuleJsonParser.parseRuleMutationRuleJson(raw)
+        }
+    }
+
+    fun deleteVoiceRule(
+        id: String,
+        hostTag: HostTag = hostTagProvider()
+    ): VoiceRuleApiResult<Unit> {
+        val cleanId = id.trim()
+        if (cleanId.isEmpty()) {
+            return VoiceRuleApiResult.Error(400, "rule_not_found", "规则编号不能为空")
+        }
+        val base = try {
+            requireBaseUrl()
+        } catch (e: IOException) {
+            return VoiceRuleApiResult.Error(0, "disconnected", e.message ?: "未连接主机")
+        }
+        val encodedId = URLEncoder.encode(cleanId, "UTF-8")
+        val req = newReq("$base/api/voice/rules/$encodedId", hostTag)
+            .delete()
+            .build()
+        return executeVoiceRuleRequest(req) { Unit }
+    }
+
+    fun updateVoiceRuleBehavior(
+        proactivePushIdleSec: Int? = null,
+        proactivePushEnabled: Boolean? = null,
+        reset: Boolean = false,
+        hostTag: HostTag = hostTagProvider()
+    ): VoiceRuleApiResult<VoiceBehaviorOverrides> {
+        val base = try {
+            requireBaseUrl()
+        } catch (e: IOException) {
+            return VoiceRuleApiResult.Error(0, "disconnected", e.message ?: "未连接主机")
+        }
+        val body = JSONObject().apply {
+            if (proactivePushIdleSec != null) put("proactive_push_idle_sec", proactivePushIdleSec)
+            if (proactivePushEnabled != null) put("proactive_push_enabled", proactivePushEnabled)
+            if (reset) put("reset", true)
+        }
+        val req = newReq("$base/api/voice/rules/behavior", hostTag)
+            .patch(body.toString().toRequestBody(jsonMedia))
+            .build()
+        return executeVoiceRuleRequest(req) { raw ->
+            VoiceRuleJsonParser.parseNestedBehaviorOverridesJson(raw)
+                ?: VoiceRuleJsonParser.parseBehaviorOverridesJson(raw)
+        }
+    }
+
+    fun confirmVoiceRuleChange(
+        voiceSessionId: String,
+        proposalId: String,
+        expectedHash: String,
+        hostTag: HostTag = hostTagProvider()
+    ): VoiceRuleApiResult<VoiceRuleConfirmResult> {
+        val base = try {
+            requireBaseUrl()
+        } catch (e: IOException) {
+            return VoiceRuleApiResult.Error(0, "disconnected", e.message ?: "未连接主机")
+        }
+        val body = JSONObject().apply {
+            put("voice_session_id", voiceSessionId)
+            put("proposal_id", proposalId)
+            put("expected_hash", expectedHash)
+        }
+        val req = newReq("$base/api/voice/rules/confirm", hostTag)
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        return executeVoiceRuleRequest(req) { raw ->
+            VoiceRuleJsonParser.parseRuleConfirmResultJson(raw)
+        }
+    }
+
+    fun cancelVoiceRuleChange(
+        voiceSessionId: String,
+        proposalId: String,
+        hostTag: HostTag = hostTagProvider()
+    ): VoiceRuleApiResult<Unit> {
+        val base = try {
+            requireBaseUrl()
+        } catch (e: IOException) {
+            return VoiceRuleApiResult.Error(0, "disconnected", e.message ?: "未连接主机")
+        }
+        val body = JSONObject().apply {
+            put("voice_session_id", voiceSessionId)
+            put("proposal_id", proposalId)
+        }
+        val req = newReq("$base/api/voice/rules/cancel", hostTag)
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        return executeVoiceRuleRequest(req) { Unit }
+    }
+
     /**
      * Synthesizes natural neural speech (MP3 audio bytes) via PC server's POST /api/voice/tts.
      * Supports optional per-call hard timeout ([callTimeoutMs]) sharing the primary connection pool.
@@ -3656,7 +4226,30 @@ class AgyApiClient(
                                 val data = line.removePrefix("data:").trim()
                                 val obj = runCatching { JSONObject(data) }.getOrNull() ?: continue
                                 when (currentEvent) {
-                                    "ready" -> listener.onReady()
+                                    "ready" -> {
+                                        VoiceRuleJsonParser.parseNestedBehaviorOverridesJson(data)?.let {
+                                            listener.onReadyBehaviorOverrides(it)
+                                        }
+                                        listener.onReady()
+                                        VoiceRuleJsonParser.parseNestedPendingRuleChangeJson(data, voiceSessionId)?.let {
+                                            listener.onPendingRuleChange(it)
+                                        }
+                                    }
+                                    "pending_rule_change" -> {
+                                        VoiceRuleJsonParser.parsePendingRuleChangeJson(data, voiceSessionId)?.let {
+                                            listener.onPendingRuleChange(it)
+                                        }
+                                    }
+                                    "rule_change_resolved" -> {
+                                        VoiceRuleJsonParser.parseRuleChangeResolvedJson(data)?.let {
+                                            listener.onRuleChangeResolved(it)
+                                        }
+                                    }
+                                    "voice_rules_updated" -> {
+                                        VoiceRuleJsonParser.parseRulesUpdatedJson(data)?.let {
+                                            listener.onVoiceRulesUpdated(it)
+                                        }
+                                    }
                                     "main_reply" -> {
                                         val summary = obj.optString("spoken_summary", "").trim()
                                         val key = obj.optString("message_key", "").trim()
@@ -3972,6 +4565,16 @@ class AgyApiClient(
                                                 obj.optString("summary", ""),
                                                 obj.optString("reason", "")
                                             )
+                                        }
+                                        "pending_rule_change" -> {
+                                            VoiceRuleJsonParser.parsePendingRuleChangeJson(data, voiceSessionId)?.let {
+                                                listener.onPendingRuleChange(it)
+                                            }
+                                        }
+                                        "rule_change_resolved" -> {
+                                            VoiceRuleJsonParser.parseRuleChangeResolvedJson(data)?.let {
+                                                listener.onRuleChangeResolved(it)
+                                            }
                                         }
                                         "hangup" -> {
                                             listener.onHangup(

@@ -49,12 +49,18 @@ import io.qzz.ifly.agychat.MainActivity
 import io.qzz.ifly.agychat.R
 import io.qzz.ifly.agychat.data.DiagLogStore
 import io.qzz.ifly.agychat.data.SoundEffectManager
+import io.qzz.ifly.agychat.data.VoiceBehaviorOverrides
 import io.qzz.ifly.agychat.data.VoiceChatStreamListener
 import io.qzz.ifly.agychat.data.VoiceDraftUpdatedEvent
 import io.qzz.ifly.agychat.data.VoiceFocusStateEvent
 import io.qzz.ifly.agychat.data.VoiceMainReplyEvent
 import io.qzz.ifly.agychat.data.VoicePendingDispatch
+import io.qzz.ifly.agychat.data.VoicePendingRuleChange
 import io.qzz.ifly.agychat.data.VoicePushEventListener
+import io.qzz.ifly.agychat.data.VoiceRuleApiResult
+import io.qzz.ifly.agychat.data.VoiceRuleChangeResolvedEvent
+import io.qzz.ifly.agychat.data.VoiceRuleJsonParser
+import io.qzz.ifly.agychat.data.VoiceRulesUpdatedEvent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -180,6 +186,8 @@ class VoiceSessionService : Service() {
         val wiredHeadsetHasMic: Boolean = false,
         val entries: List<TranscriptEntry> = emptyList(),
         val pendingDispatch: VoicePendingDispatch? = null,
+        val pendingRuleChange: VoicePendingRuleChange? = null,
+        val ruleChangeSubmitting: Boolean = false,
         val revokeCountdownMs: Long = 0L,
         val lastFailedTurnText: String = "",
         val lastFailedTurnId: String = "",
@@ -226,6 +234,8 @@ class VoiceSessionService : Service() {
         const val ACTION_REFRESH_PREFS = "io.qzz.ifly.agychat.voice.REFRESH_PREFS"
         const val ACTION_CONFIRM_DISPATCH = "io.qzz.ifly.agychat.voice.CONFIRM_DISPATCH"
         const val ACTION_CANCEL_DISPATCH = "io.qzz.ifly.agychat.voice.CANCEL_DISPATCH"
+        const val ACTION_CONFIRM_RULE_CHANGE = "io.qzz.ifly.agychat.voice.CONFIRM_RULE_CHANGE"
+        const val ACTION_CANCEL_RULE_CHANGE = "io.qzz.ifly.agychat.voice.CANCEL_RULE_CHANGE"
         const val ACTION_RETRY_FAILED_TURN = "io.qzz.ifly.agychat.voice.RETRY_FAILED"
         const val ACTION_HARDWARE_DOUBLE_TAP = "io.qzz.ifly.agychat.voice.HW_DOUBLE_TAP"
         const val ACTION_ANNOUNCE_EVENT = "io.qzz.ifly.agychat.voice.ANNOUNCE_EVENT"
@@ -240,6 +250,7 @@ class VoiceSessionService : Service() {
         const val EXTRA_ENABLED = "enabled"
         const val EXTRA_BYPASS = "bypass"
         const val EXTRA_PROMPT_TEXT = "prompt_text"
+        const val EXTRA_RULE_CHANGE_ID = "rule_change_id"
         const val EXTRA_MODE = "mode"
         const val EXTRA_HOST_ID = "host_id"
         const val EXTRA_HOST_EPOCH = "host_epoch"
@@ -1157,6 +1168,7 @@ class VoiceSessionService : Service() {
     private val ttsPendingUtterances = AtomicInteger(0)
     private val ttsGeneration = AtomicLong(0L)
     private val confirmingDispatchId = AtomicReference<String?>(null)
+    private val confirmingRuleChangeId = AtomicReference<String?>(null)
     private val sseTurnDone = AtomicBoolean(true)
     private val sentenceChunker = SpokenSentenceChunker()
 
@@ -1242,6 +1254,34 @@ class VoiceSessionService : Service() {
             )
         }
         tryDrainOrScheduleProactivePush()
+    }
+
+    private fun applyBehaviorOverrides(
+        overrides: VoiceBehaviorOverrides?,
+        source: String,
+        resetToDefaultIfNull: Boolean = false
+    ) {
+        if (overrides == null) {
+            if (!resetToDefaultIfNull) return
+            updateProactivePushConfig(
+                idleGateMs = ProactivePushIdleGate.DEFAULT_PROACTIVE_IDLE_GATE_MS,
+                proactivePushEnabled = true
+            )
+            DiagLogStore.log(
+                "Voice",
+                "behavior_overrides reset to default ($source): idleSec=${ProactivePushIdleGate.DEFAULT_PROACTIVE_IDLE_GATE_MS / 1000L} pushEnabled=true"
+            )
+            return
+        }
+        val idleGateMs = overrides.proactivePushIdleSec.coerceIn(0, 300) * 1000L
+        updateProactivePushConfig(
+            idleGateMs = idleGateMs,
+            proactivePushEnabled = overrides.proactivePushEnabled
+        )
+        DiagLogStore.log(
+            "Voice",
+            "behavior_overrides applied ($source): idleSec=${overrides.proactivePushIdleSec} pushEnabled=${overrides.proactivePushEnabled}"
+        )
     }
     private var revokeCountdownJob: Job? = null
     private var hotwordsRefreshJob: Job? = null
@@ -1518,6 +1558,12 @@ class VoiceSessionService : Service() {
                 cancelPendingDispatch("已取消派发草稿")
                 tryDrainOrScheduleProactivePush()
             }
+            ACTION_CONFIRM_RULE_CHANGE -> {
+                confirmPendingRuleChangeNow(intent.getStringExtra(EXTRA_RULE_CHANGE_ID).orEmpty())
+            }
+            ACTION_CANCEL_RULE_CHANGE -> {
+                cancelPendingRuleChangeNow(intent.getStringExtra(EXTRA_RULE_CHANGE_ID).orEmpty())
+            }
             ACTION_RETRY_FAILED_TURN -> retryLastFailedTurn()
             ACTION_HARDWARE_DOUBLE_TAP -> handleHardwareDoubleTap()
             ACTION_ANNOUNCE_EVENT -> {
@@ -1642,6 +1688,10 @@ class VoiceSessionService : Service() {
                     pushSlotGen.incrementAndGet()
                     pushBroadcastInFlight = false
                     proactivePushGate.resetForSessionSwitch(monotonicNowMs())
+                    proactivePushGate.updateBehaviorConfig(
+                        idleGateMs = ProactivePushIdleGate.DEFAULT_PROACTIVE_IDLE_GATE_MS,
+                        proactivePushEnabled = true
+                    )
                 }
                 listeningFilter.clearConsecutiveIgnores()
                 svResetPending.set(true)
@@ -1658,6 +1708,8 @@ class VoiceSessionService : Service() {
                         voiceSessionId = voiceSessionId,
                         entries = emptyList(),
                         pendingDispatch = null,
+                        pendingRuleChange = null,
+                        ruleChangeSubmitting = false,
                         revokeCountdownMs = 0L,
                         consecutiveSpeakerIgnoreCount = 0,
                         phase = Phase.LISTENING,
@@ -1680,6 +1732,11 @@ class VoiceSessionService : Service() {
                         )
                     }.getOrNull()
                     syncPerfToggleWithHostResponse(resp, startTag)
+                    applyBehaviorOverrides(
+                        VoiceRuleJsonParser.parseBehaviorOverridesFromOrgJson(resp),
+                        "session_start_switch",
+                        resetToDefaultIfNull = true
+                    )
                     if (_state.value.running && !stopping.get() && !hangingUp.get()) {
                         startVoicePushStream()
                     }
@@ -1707,6 +1764,10 @@ class VoiceSessionService : Service() {
             pushSlotGen.incrementAndGet()
             pushBroadcastInFlight = false
             proactivePushGate.resetForSessionSwitch(monotonicNowMs())
+            proactivePushGate.updateBehaviorConfig(
+                idleGateMs = ProactivePushIdleGate.DEFAULT_PROACTIVE_IDLE_GATE_MS,
+                proactivePushEnabled = true
+            )
         }
         resetAssistantTurnTracking(clearPendingInterrupted = true)
         listeningFilter.onCallEnded()
@@ -1799,6 +1860,11 @@ class VoiceSessionService : Service() {
                         hostTag = startTag
                     )
                     syncPerfToggleWithHostResponse(resp, startTag)
+                    applyBehaviorOverrides(
+                        VoiceRuleJsonParser.parseBehaviorOverridesFromOrgJson(resp),
+                        "session_start",
+                        resetToDefaultIfNull = true
+                    )
                     serverGreeting = if (resp.isNull("greeting")) "" else resp.optString("greeting", "").trim().take(120)
                     val bootstrapped = resp.optBoolean("subagent_bootstrapped", false)
                     val respEngine = resp.optString("engine_mode", engineMode).trim()
@@ -2311,6 +2377,11 @@ class VoiceSessionService : Service() {
                             DiagLogStore.log("Voice", "active push stream connected sid=$sid pid=$pid")
                         }
 
+                        override fun onReadyBehaviorOverrides(overrides: VoiceBehaviorOverrides) {
+                            if (gen != pushStreamGen.get() || stopping.get() || hangingUp.get() || voiceSessionId != sid) return
+                            applyBehaviorOverrides(overrides, "events_ready")
+                        }
+
                         override fun onMainReply(event: VoiceMainReplyEvent) {
                             if (gen != pushStreamGen.get() || stopping.get() || hangingUp.get() || voiceSessionId != sid) return
                             handleIncomingMainReplyPush(event)
@@ -2335,6 +2406,21 @@ class VoiceSessionService : Service() {
                                     draftUndoAvailable = event.undoAvailable || (event.mode == "revise")
                                 )
                             }
+                        }
+
+                        override fun onPendingRuleChange(change: VoicePendingRuleChange) {
+                            if (gen != pushStreamGen.get() || stopping.get() || hangingUp.get() || voiceSessionId != sid) return
+                            handleIncomingPendingRuleChange(change, "events_sse")
+                        }
+
+                        override fun onRuleChangeResolved(event: VoiceRuleChangeResolvedEvent) {
+                            if (gen != pushStreamGen.get() || stopping.get() || hangingUp.get() || voiceSessionId != sid) return
+                            handleRuleChangeResolvedEvent(event, "events_sse")
+                        }
+
+                        override fun onVoiceRulesUpdated(event: VoiceRulesUpdatedEvent) {
+                            if (gen != pushStreamGen.get() || stopping.get() || hangingUp.get() || voiceSessionId != sid) return
+                            applyBehaviorOverrides(event.behaviorOverrides, "voice_rules_updated")
                         }
 
                         override fun onError(message: String, httpCode: Int, errorCode: String) {
@@ -2424,7 +2510,7 @@ class VoiceSessionService : Service() {
             val name = VoiceModelPluginStore.getAssistantName(this@VoiceSessionService)
             val voiceOpt = VoiceModelPluginStore.getTtsVoiceOption(this@VoiceSessionService)
             val engineMode = VoiceModelPluginStore.getEngineMode(this@VoiceSessionService)
-            val rebuilt = runCatching {
+            val rebuiltResp = runCatching {
                 app.api.startVoiceSession(
                     voiceSessionId = newSid,
                     focusWtPid = pid,
@@ -2435,12 +2521,24 @@ class VoiceSessionService : Service() {
                     engineMode = engineMode,
                     hostTag = tag
                 )
-                true
-            }.getOrDefault(false)
+            }.getOrNull()
             if (!isActive || gen != pushStreamGen.get() || stopping.get() || hangingUp.get() || !_state.value.running) return@launch
-            if (rebuilt) {
+            if (rebuiltResp != null) {
                 voiceSessionId = newSid
-                updateState { it.copy(voiceSessionId = newSid, sseReconnecting = false, offlineFallbackActive = false) }
+                applyBehaviorOverrides(
+                    VoiceRuleJsonParser.parseBehaviorOverridesFromOrgJson(rebuiltResp),
+                    "session_rebuild",
+                    resetToDefaultIfNull = true
+                )
+                updateState {
+                    it.copy(
+                        voiceSessionId = newSid,
+                        pendingRuleChange = null,
+                        ruleChangeSubmitting = false,
+                        sseReconnecting = false,
+                        offlineFallbackActive = false
+                    )
+                }
                 startVoicePushStream(backoffMs = 0L)
             } else {
                 val attempt = sse404RebuildAttempts.get()
@@ -2550,6 +2648,7 @@ class VoiceSessionService : Service() {
         val statusLabel = when {
             st.focusState?.pendingAuthSummary != null -> "待审批确认"
             st.focusState?.pendingQuestionSummary != null -> "待回答选择题"
+            st.pendingRuleChange != null -> "待确认规则变更"
             st.pttHolding -> "长说收音中"
             st.micMuted -> "已静音"
             st.phase == Phase.SPEAKING -> "播报中"
@@ -4996,6 +5095,16 @@ class VoiceSessionService : Service() {
                     appendEntry("system", label)
                 }
 
+                override fun onPendingRuleChange(change: VoicePendingRuleChange) {
+                    if (turnGen != ttsGeneration.get() || stopping.get() || hangingUp.get()) return
+                    handleIncomingPendingRuleChange(change, "chat_sse")
+                }
+
+                override fun onRuleChangeResolved(event: VoiceRuleChangeResolvedEvent) {
+                    if (turnGen != ttsGeneration.get() || stopping.get()) return
+                    handleRuleChangeResolvedEvent(event, "chat_sse")
+                }
+
                 override fun onUiAction(action: VoiceUiAction) {
                     if (turnGen != ttsGeneration.get() || stopping.get() || autoConfirmedThisTurn.get()) return
                     DiagLogStore.log(
@@ -5303,6 +5412,200 @@ class VoiceSessionService : Service() {
             }
         }
         return true
+    }
+
+    private fun handleIncomingPendingRuleChange(change: VoicePendingRuleChange, source: String) {
+        if (change.proposalId.isBlank()) return
+        DiagLogStore.log(
+            "Voice",
+            "pending_rule_change ($source) id=${change.proposalId} op=${change.op} summary=${change.summary.take(48)}"
+        )
+        updateState { cur ->
+            cur.copy(
+                pendingRuleChange = change,
+                ruleChangeSubmitting = false
+            )
+        }
+        syncMediaSessionState()
+    }
+
+    private fun handleRuleChangeResolvedEvent(event: VoiceRuleChangeResolvedEvent, source: String) {
+        DiagLogStore.log(
+            "Voice",
+            "rule_change_resolved ($source) id=${event.proposalId} status=${event.status} code=${event.code}"
+        )
+        applyBehaviorOverrides(event.behaviorOverrides, "rule_change_resolved:$source")
+        updateState { cur ->
+            val current = cur.pendingRuleChange
+            val shouldClear = current != null &&
+                (event.proposalId.isBlank() || current.proposalId == event.proposalId)
+            if (shouldClear) {
+                cur.copy(pendingRuleChange = null, ruleChangeSubmitting = false)
+            } else {
+                cur
+            }
+        }
+        syncMediaSessionState()
+    }
+
+    private fun confirmPendingRuleChangeNow(requestedProposalId: String) {
+        if (hangingUp.get() || stopping.get()) return
+        val pending = _state.value.pendingRuleChange ?: return
+        val cleanRequestedId = requestedProposalId.trim()
+        if (cleanRequestedId.isNotEmpty() && pending.proposalId != cleanRequestedId) return
+        if (pending.expiresAtMs > 0L && System.currentTimeMillis() >= pending.expiresAtMs) {
+            updateState { cur ->
+                if (cur.pendingRuleChange?.proposalId == pending.proposalId) {
+                    cur.copy(
+                        pendingRuleChange = null,
+                        ruleChangeSubmitting = false,
+                        statusHint = "规则变更确认已过期，请重新告诉助手"
+                    )
+                } else {
+                    cur
+                }
+            }
+            syncMediaSessionState()
+            return
+        }
+        if (!confirmingRuleChangeId.compareAndSet(null, pending.proposalId)) return
+        lastVoiceActivityAtMs = System.currentTimeMillis()
+        proactivePushGate.markDialogActivity(monotonicNowMs())
+        updateState { cur ->
+            if (cur.pendingRuleChange?.proposalId == pending.proposalId) {
+                cur.copy(ruleChangeSubmitting = true, statusHint = "正在保存个性化规则...")
+            } else {
+                cur
+            }
+        }
+        val sid = pending.voiceSessionId.ifBlank { voiceSessionId }
+        val boundTag = io.qzz.ifly.agychat.HostTag(boundHostId, boundHostEpoch)
+        serviceScope.launch(Dispatchers.IO) {
+            try {
+                val res = AgyChatApp.instance.api.confirmVoiceRuleChange(
+                    voiceSessionId = sid,
+                    proposalId = pending.proposalId,
+                    expectedHash = pending.actionHash,
+                    hostTag = boundTag
+                )
+                if (hangingUp.get() || stopping.get()) return@launch
+                when (res) {
+                    is VoiceRuleApiResult.Success -> {
+                        applyBehaviorOverrides(res.data.behaviorOverrides, "rule_confirm_http")
+                        val desc = pending.summary.ifBlank { "个性化规则已更新" }
+                        appendEntry("system", "[规则已保存] $desc")
+                        updateState { cur ->
+                            val clearCard = cur.pendingRuleChange?.proposalId == pending.proposalId
+                            cur.copy(
+                                pendingRuleChange = if (clearCard) null else cur.pendingRuleChange,
+                                ruleChangeSubmitting = false,
+                                statusHint = "个性化规则已保存"
+                            )
+                        }
+                        syncMediaSessionState()
+                    }
+                    is VoiceRuleApiResult.ConflictSystemRule -> {
+                        appendEntry("system", "[规则未保存] ${res.error}")
+                        updateState { cur ->
+                            val clearCard = cur.pendingRuleChange?.proposalId == pending.proposalId
+                            cur.copy(
+                                pendingRuleChange = if (clearCard) null else cur.pendingRuleChange,
+                                ruleChangeSubmitting = false,
+                                statusHint = res.error
+                            )
+                        }
+                        syncMediaSessionState()
+                    }
+                    is VoiceRuleApiResult.NotSupported404 -> {
+                        updateState { cur ->
+                            val clearCard = cur.pendingRuleChange?.proposalId == pending.proposalId
+                            cur.copy(
+                                pendingRuleChange = if (clearCard) null else cur.pendingRuleChange,
+                                ruleChangeSubmitting = false,
+                                statusHint = res.message
+                            )
+                        }
+                        syncMediaSessionState()
+                    }
+                    is VoiceRuleApiResult.Error -> {
+                        val terminal = res.errorCode in setOf(
+                            "proposal_expired",
+                            "proposal_already_resolved",
+                            "rule_changed_since_proposal",
+                            "hash_mismatch",
+                            "rule_limit_reached",
+                            "rule_duplicate",
+                            "rule_empty",
+                            "rule_too_long",
+                            "invalid_behavior_override",
+                            "cannot_modify_system_rule"
+                        )
+                        if (terminal) {
+                            appendEntry("system", "[规则未保存] ${res.message}")
+                        }
+                        updateState { cur ->
+                            val clearCard = terminal && cur.pendingRuleChange?.proposalId == pending.proposalId
+                            cur.copy(
+                                pendingRuleChange = if (clearCard) null else cur.pendingRuleChange,
+                                ruleChangeSubmitting = false,
+                                statusHint = res.message
+                            )
+                        }
+                        syncMediaSessionState()
+                    }
+                }
+            } catch (t: Throwable) {
+                DiagLogStore.log("Voice", "confirmVoiceRuleChange failed: ${t.message}")
+                if (!hangingUp.get() && !stopping.get()) {
+                    updateState { cur ->
+                        cur.copy(
+                            ruleChangeSubmitting = false,
+                            statusHint = "保存规则失败，请稍后重试"
+                        )
+                    }
+                }
+            } finally {
+                confirmingRuleChangeId.compareAndSet(pending.proposalId, null)
+            }
+        }
+    }
+
+    private fun cancelPendingRuleChangeNow(requestedProposalId: String) {
+        if (hangingUp.get() || stopping.get()) return
+        val pending = _state.value.pendingRuleChange ?: return
+        val cleanRequestedId = requestedProposalId.trim()
+        if (cleanRequestedId.isNotEmpty() && pending.proposalId != cleanRequestedId) return
+        if (confirmingRuleChangeId.get() == pending.proposalId) return
+        lastVoiceActivityAtMs = System.currentTimeMillis()
+        proactivePushGate.markDialogActivity(monotonicNowMs())
+        updateState { cur ->
+            if (cur.pendingRuleChange?.proposalId == pending.proposalId) {
+                cur.copy(
+                    pendingRuleChange = null,
+                    ruleChangeSubmitting = false,
+                    statusHint = "已取消规则变更"
+                )
+            } else {
+                cur
+            }
+        }
+        appendEntry("system", "已取消规则变更")
+        syncMediaSessionState()
+        val sid = pending.voiceSessionId.ifBlank { voiceSessionId }
+        val boundTag = io.qzz.ifly.agychat.HostTag(boundHostId, boundHostEpoch)
+        if (sid.isNotBlank()) {
+            serviceScope.launch(Dispatchers.IO) {
+                runCatching {
+                    AgyChatApp.instance.api.cancelVoiceRuleChange(
+                        voiceSessionId = sid,
+                        proposalId = pending.proposalId,
+                        hostTag = boundTag
+                    )
+                }.onFailure {
+                    DiagLogStore.log("Voice", "cancelVoiceRuleChange sync failed: ${it.message}")
+                }
+            }
+        }
     }
 
     private fun cancelPendingDispatch(reason: String) {
@@ -6262,6 +6565,10 @@ class VoiceSessionService : Service() {
             pushSlotGen.incrementAndGet()
             pushBroadcastInFlight = false
             proactivePushGate.resetForSessionSwitch(monotonicNowMs())
+            proactivePushGate.updateBehaviorConfig(
+                idleGateMs = ProactivePushIdleGate.DEFAULT_PROACTIVE_IDLE_GATE_MS,
+                proactivePushEnabled = true
+            )
         }
         listeningFilter.clearConsecutiveIgnores()
         svResetPending.set(true)
@@ -6285,6 +6592,8 @@ class VoiceSessionService : Service() {
                 voiceSessionId = voiceSessionId,
                 entries = emptyList(),
                 pendingDispatch = null,
+                pendingRuleChange = null,
+                ruleChangeSubmitting = false,
                 revokeCountdownMs = 0L,
                 consecutiveSpeakerIgnoreCount = 0
             )
@@ -6308,6 +6617,11 @@ class VoiceSessionService : Service() {
                 )
             }.getOrNull()
             syncPerfToggleWithHostResponse(resp, startTag)
+            applyBehaviorOverrides(
+                VoiceRuleJsonParser.parseBehaviorOverridesFromOrgJson(resp),
+                "session_focus_switch",
+                resetToDefaultIfNull = true
+            )
             if (_state.value.running &&
                 !stopping.get() &&
                 !hangingUp.get() &&
@@ -6620,6 +6934,7 @@ class VoiceSessionService : Service() {
         mutedReminderPlaying.set(false)
         resetMutedSpeechReminderState(hideBanner = false)
         remindedPendingDispatchId = ""
+        confirmingRuleChangeId.set(null)
         hangupWatchdogJob?.cancel()
         hangupWatchdogJob = null
         pendingCancelSyncJob?.cancel()
@@ -6642,6 +6957,10 @@ class VoiceSessionService : Service() {
             pushSlotGen.incrementAndGet()
             pushBroadcastInFlight = false
             proactivePushGate.resetForSessionSwitch(monotonicNowMs())
+            proactivePushGate.updateBehaviorConfig(
+                idleGateMs = ProactivePushIdleGate.DEFAULT_PROACTIVE_IDLE_GATE_MS,
+                proactivePushEnabled = true
+            )
         }
         initJob?.cancel()
         initJob = null
@@ -6772,6 +7091,8 @@ class VoiceSessionService : Service() {
                 wiredHeadsetAvailable = false,
                 wiredHeadsetHasMic = false,
                 pendingDispatch = null,
+                pendingRuleChange = null,
+                ruleChangeSubmitting = false,
                 revokeCountdownMs = 0L,
                 statusHint = "已结束通话",
                 handoffDraftSeq = if (nextDraftSeq > 0L) nextDraftSeq else prev.handoffDraftSeq,

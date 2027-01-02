@@ -36,6 +36,7 @@ import io.qzz.ifly.agychat.data.ServerUpgradeManager
 import io.qzz.ifly.agychat.data.SessionNotifier
 import io.qzz.ifly.agychat.data.SoundEffectManager
 import io.qzz.ifly.agychat.voice.VoiceModelPluginStore
+import io.qzz.ifly.agychat.voice.VoicePersonalRulesCache
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
@@ -1233,8 +1234,9 @@ class AgyChatApp : Application() {
             }
             io.qzz.ifly.agychat.data.ColdStartSkeletonStore.clear(this@AgyChatApp, hostId)
             SoundEffectManager.clearHostCache(hostId)
-            // (7) VoiceModelPluginStore hotwords + reserved VoicePersonalRules cleanup hook
+            // (7) VoiceModelPluginStore hotwords + VoicePersonalRules per-host cache & hook
             VoiceModelPluginStore.clearHostHotwords(this@AgyChatApp, hostId)
+            VoicePersonalRulesCache.clearHost(this@AgyChatApp, hostId)
             runCatching { onDeleteHostVoicePersonalRulesHook?.invoke(this@AgyChatApp, hostId) }
             // (8a) DownloadTaskStore: pending tasks, task records & internal .part ONLY (NEVER Download/iFlyTerm/)
             DownloadTaskStore.clearHostPendingDownloads(this@AgyChatApp, hostId)

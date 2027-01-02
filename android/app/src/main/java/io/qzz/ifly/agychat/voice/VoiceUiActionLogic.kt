@@ -177,6 +177,7 @@ object VoiceUiActionLogic {
     const val SECTION_VOICE_TTS = "voice_tts"
     const val SECTION_PC_ROUTE = "pc_route"
     const val SECTION_PERF_TRACE = "perf_trace"
+    const val SECTION_PERSONAL_RULES = "personal_rules"
     const val SECTION_AUDIT = "audit"
 
     val GLOBAL_SETTING_TARGETS: Set<String> = setOf(
@@ -231,13 +232,14 @@ object VoiceUiActionLogic {
     val ALL_KNOWN_TARGETS: Set<String> =
         GLOBAL_SETTING_TARGETS + VOICE_BETA_TARGETS + SESSION_PANEL_TARGETS
 
-    private val KNOWN_VOICE_SETTINGS_SECTIONS: Set<String> = setOf(
+    val KNOWN_VOICE_SETTINGS_SECTIONS: Set<String> = setOf(
         SECTION_MODELS,
         SECTION_BARGE_IN,
         SECTION_VOICEPRINT,
         SECTION_VOICE_TTS,
         SECTION_PC_ROUTE,
-        SECTION_PERF_TRACE
+        SECTION_PERF_TRACE,
+        SECTION_PERSONAL_RULES
     )
 
     fun parseVoiceUiActionJson(

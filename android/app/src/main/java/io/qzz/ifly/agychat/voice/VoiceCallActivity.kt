@@ -56,6 +56,7 @@ import io.qzz.ifly.agychat.data.AgyAnswerItem
 import io.qzz.ifly.agychat.data.DraftUndoFetchResult
 import io.qzz.ifly.agychat.data.VoicePendingAuthSummary
 import io.qzz.ifly.agychat.data.VoicePendingQuestionSummary
+import io.qzz.ifly.agychat.data.VoicePendingRuleChange
 import io.qzz.ifly.agychat.data.VoicePolishFetchResult
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -214,6 +215,9 @@ class VoiceCallActivity : AppCompatActivity() {
     private var dismissedDecisionKey: String = ""
     private var lastAnnouncedDecisionKey: String = ""
     private var decisionSubmitting: Boolean = false
+    private var ruleChangeConfirmBtn: TextView? = null
+    private var ruleChangeCancelBtn: TextView? = null
+    private var ruleChangeConfirmIdleLabel: String = ""
     private val selectedQuestionIndices = LinkedHashSet<Int>()
     private val hardwarePillKeys = java.util.IdentityHashMap<TextView, String>()
     private var latestUiState: VoiceSessionService.UiState = VoiceSessionService.state.value
@@ -1915,19 +1919,51 @@ class VoiceCallActivity : AppCompatActivity() {
         }
     }
 
+    private fun clearRuleChangeCardRefs() {
+        ruleChangeConfirmBtn = null
+        ruleChangeCancelBtn = null
+        ruleChangeConfirmIdleLabel = ""
+    }
+
+    private fun syncRuleChangeCardSubmittingState(submitting: Boolean) {
+        ruleChangeConfirmBtn?.apply {
+            isEnabled = !submitting
+            alpha = if (submitting) 0.6f else 1f
+            text = if (submitting) "保存中…" else ruleChangeConfirmIdleLabel
+        }
+        ruleChangeCancelBtn?.apply {
+            isEnabled = !submitting
+            alpha = if (submitting) 0.5f else 1f
+        }
+    }
+
     private fun renderDecisionCardIfNeeded(st: VoiceSessionService.UiState) {
         val auth = st.focusState?.pendingAuthSummary
         val question = st.focusState?.pendingQuestionSummary
-        val key = when {
-            auth != null -> "auth:${auth.promptId}:${auth.kind}:${auth.voiceApprovable}:${auth.title}:${auth.options.size}"
-            question != null -> "q:${question.questionHash}:${question.count}:${question.isMultiSelect}:${question.firstQuestion}:${question.options.size}"
-            else -> ""
+        val ruleChange = st.pendingRuleChange
+        val slot = VoicePersonalRulesLogic.resolveDecisionCardSlot(
+            hasPendingAuth = auth != null,
+            hasPendingQuestion = question != null,
+            hasPendingRuleChange = ruleChange != null
+        )
+        val key = when (slot) {
+            DecisionCardSlot.AUTH -> auth?.let {
+                "auth:${it.promptId}:${it.kind}:${it.voiceApprovable}:${it.title}:${it.options.size}"
+            }.orEmpty()
+            DecisionCardSlot.QUESTION -> question?.let {
+                "q:${it.questionHash}:${it.count}:${it.isMultiSelect}:${it.firstQuestion}:${it.options.size}"
+            }.orEmpty()
+            DecisionCardSlot.RULE_CHANGE -> ruleChange?.let {
+                "rule:${it.proposalId}:${it.op}:${it.actionHash}"
+            }.orEmpty()
+            DecisionCardSlot.NONE -> ""
         }
         if (key.isEmpty()) {
             dismissedDecisionKey = ""
             if (renderedDecisionKey.isNotEmpty() || decisionCardScroll.visibility == View.VISIBLE) {
                 renderedDecisionKey = ""
                 decisionSubmitting = false
+                clearRuleChangeCardRefs()
                 selectedQuestionIndices.clear()
                 decisionCardContainer.removeAllViews()
                 decisionCardScroll.visibility = View.GONE
@@ -1944,35 +1980,433 @@ class VoiceCallActivity : AppCompatActivity() {
         }
         if (key == renderedDecisionKey) {
             decisionCardScroll.visibility = View.VISIBLE
+            if (slot == DecisionCardSlot.RULE_CHANGE) {
+                syncRuleChangeCardSubmittingState(st.ruleChangeSubmitting)
+            }
             return
         }
         dismissedDecisionKey = ""
         renderedDecisionKey = key
         decisionSubmitting = false
+        clearRuleChangeCardRefs()
         selectedQuestionIndices.clear()
         decisionCardContainer.removeAllViews()
         decisionCardScroll.visibility = View.VISIBLE
 
-        if (auth != null) {
-            buildAuthDecisionCard(st, auth)
-            if (lastAnnouncedDecisionKey != key) {
-                lastAnnouncedDecisionKey = key
-                val model = VoiceWave2Logic.evaluateAuthDecisionCard(auth)
-                val announce = if (model.showApproveButton) {
-                    "收到待确认权限请求：${auth.title}，请点击允许或拒绝"
-                } else {
-                    "收到高危安全审批：${auth.title}，已禁止语音审批，请切回聊天页核对"
+        when (slot) {
+            DecisionCardSlot.AUTH -> {
+                val curAuth = auth ?: return
+                buildAuthDecisionCard(st, curAuth)
+                if (lastAnnouncedDecisionKey != key) {
+                    lastAnnouncedDecisionKey = key
+                    val model = VoiceWave2Logic.evaluateAuthDecisionCard(curAuth)
+                    val announce = if (model.showApproveButton) {
+                        "收到待确认权限请求：${curAuth.title}，请点击允许或拒绝"
+                    } else {
+                        "收到高危安全审批：${curAuth.title}，已禁止语音审批，请切回聊天页核对"
+                    }
+                    decisionCardContainer.announceForAccessibility(announce)
                 }
-                decisionCardContainer.announceForAccessibility(announce)
             }
-        } else if (question != null) {
-            buildQuestionDecisionCard(st, question)
-            if (lastAnnouncedDecisionKey != key) {
-                lastAnnouncedDecisionKey = key
-                decisionCardContainer.announceForAccessibility("收到会话提问：${question.firstQuestion}，请选择答案")
+            DecisionCardSlot.QUESTION -> {
+                val curQuestion = question ?: return
+                buildQuestionDecisionCard(st, curQuestion)
+                if (lastAnnouncedDecisionKey != key) {
+                    lastAnnouncedDecisionKey = key
+                    decisionCardContainer.announceForAccessibility("收到会话提问：${curQuestion.firstQuestion}，请选择答案")
+                }
             }
+            DecisionCardSlot.RULE_CHANGE -> {
+                val curRuleChange = ruleChange ?: return
+                buildRuleChangeDecisionCard(st, curRuleChange)
+                if (lastAnnouncedDecisionKey != key) {
+                    lastAnnouncedDecisionKey = key
+                    val label = ruleChangeBadgeTitle(curRuleChange)
+                    val detail = curRuleChange.summary.ifBlank {
+                        curRuleChange.afterContent.ifBlank { curRuleChange.beforeContent }
+                    }
+                    decisionCardContainer.announceForAccessibility("收到个性化规则确认：$label，$detail，请点击确认或不用了")
+                }
+            }
+            DecisionCardSlot.NONE -> Unit
         }
         applyDrivingModeLayout(st)
+    }
+
+    private fun ruleChangeBadgeTitle(pending: VoicePendingRuleChange): String = when (pending.op.trim().lowercase(Locale.US)) {
+        "add" -> "记住新规则"
+        "update" -> "修改规则"
+        "delete" -> "删除规则"
+        "toggle" -> "切换规则状态"
+        "set_behavior" -> "调整播报规则"
+        else -> "确认规则变更"
+    }
+
+    private fun ruleChangeConfirmButtonLabel(pending: VoicePendingRuleChange): String = when (pending.op.trim().lowercase(Locale.US)) {
+        "delete" -> "确认删除"
+        "update" -> "确认修改"
+        "toggle" -> if (pending.afterEnabled == false) "确认停用" else "确认启用"
+        "set_behavior" -> "确认调整"
+        else -> "确认记住"
+    }
+
+    private fun formatRuleBehaviorKeyLabel(key: String): String = when (key.trim().lowercase(Locale.US)) {
+        "proactive_push_idle_sec" -> "主会话主动播报空闲门禁"
+        "proactive_push_enabled" -> "主会话主动播报"
+        else -> key.ifBlank { "播报规则" }
+    }
+
+    private fun formatRuleBehaviorValueLabel(key: String, rawValue: String): String {
+        val clean = rawValue.trim()
+        if (clean.isEmpty()) return "默认"
+        return when (key.trim().lowercase(Locale.US)) {
+            "proactive_push_idle_sec" -> {
+                val sec = clean.toIntOrNull()
+                when {
+                    sec == null -> clean
+                    sec <= 0 -> "立即播报 (0 秒)"
+                    else -> "空闲 $sec 秒"
+                }
+            }
+            "proactive_push_enabled" -> when (clean.lowercase(Locale.US)) {
+                "true", "1", "on" -> "开启"
+                "false", "0", "off" -> "关闭"
+                else -> clean
+            }
+            else -> clean
+        }
+    }
+
+    private fun buildRuleChangeDecisionCard(
+        st: VoiceSessionService.UiState,
+        pending: VoicePendingRuleChange
+    ) {
+        val op = pending.op.trim().lowercase(Locale.US)
+        val isDelete = op == "delete"
+        val badgeLabel = ruleChangeBadgeTitle(pending)
+        val confirmLabel = ruleChangeConfirmButtonLabel(pending)
+        val badgeIconRes = when (op) {
+            "delete" -> R.drawable.ic_delete
+            "update" -> R.drawable.ic_voice_edit
+            "toggle" -> R.drawable.ic_check
+            "set_behavior" -> R.drawable.ic_voice_settings
+            else -> R.drawable.ic_fed_shield
+        }
+        val badgeFg = if (isDelete) 0xFFFCA5A5.toInt() else 0xFF93C5FD.toInt()
+        val badgeBg = if (isDelete) 0xFF3B151B.toInt() else 0xFF182844.toInt()
+        val cardBg = if (isDelete) 0xFF1E1318.toInt() else 0xFF131D30.toInt()
+        val cardStroke = if (isDelete) 0xFFEF4444.toInt() else 0xFF3B82F6.toInt()
+        val confirmBg = if (isDelete) 0xFFDC2626.toInt() else 0xFF2563EB.toInt()
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = pillBg(cardBg, dp(18).toFloat(), strokeColor = cardStroke)
+            setPadding(dp(16), dp(14), dp(16), dp(16))
+        }
+
+        // Top badge row (operation type + optional category pill, zero bare emoji)
+        val badgeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val badge = TextView(this).apply {
+            text = badgeLabel
+            textSize = 12f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(badgeFg)
+            background = pillBg(badgeBg, dp(12).toFloat())
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            val icon = ContextCompat.getDrawable(this@VoiceCallActivity, badgeIconRes)?.mutate()
+            icon?.setTint(badgeFg)
+            icon?.setBounds(0, 0, dp(15), dp(15))
+            setCompoundDrawablesRelative(icon, null, null, null)
+            compoundDrawablePadding = dp(6)
+        }
+        badgeRow.addView(badge, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+
+        if (pending.category.isNotBlank()) {
+            badgeRow.addView(
+                TextView(this).apply {
+                    text = pending.category
+                    textSize = 11.5f
+                    setTextColor(0xFFCBD5E1.toInt())
+                    background = pillBg(0xFF1E293B.toInt(), dp(10).toFloat())
+                    setPadding(dp(8), dp(4), dp(8), dp(4))
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                },
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    marginStart = dp(8)
+                }
+            )
+        }
+        card.addView(badgeRow)
+
+        // Summary / primary content (expandable on tap)
+        val headlineText = pending.summary.ifBlank {
+            when (op) {
+                "add" -> pending.afterContent.ifBlank { "将新增一条个性化规则" }
+                "update" -> pending.afterContent.ifBlank { "将修改已有个性化规则" }
+                "delete" -> pending.beforeContent.ifBlank { "将删除这条个性化规则" }
+                "toggle" -> {
+                    val targetState = if (pending.afterEnabled == false) "停用" else "启用"
+                    val body = pending.afterContent.ifBlank { pending.beforeContent }
+                    if (body.isNotBlank()) "将${targetState}规则：$body" else "将${targetState}这条个性化规则"
+                }
+                "set_behavior" -> {
+                    val kLabel = formatRuleBehaviorKeyLabel(pending.behaviorKey)
+                    val vLabel = formatRuleBehaviorValueLabel(pending.behaviorKey, pending.afterValue)
+                    "将「$kLabel」调整为 $vLabel"
+                }
+                else -> pending.afterContent.ifBlank { pending.beforeContent.ifBlank { "是否确认应用这条个性化规则变更？" } }
+            }
+        }
+        var headlineExpanded = false
+        val titleTv = TextView(this).apply {
+            text = headlineText
+            textSize = 16f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(0xFFF8FAFC.toInt())
+            maxLines = 3
+            ellipsize = TextUtils.TruncateAt.END
+            setLineSpacing(0f, 1.32f)
+            setPadding(0, dp(10), 0, dp(10))
+            setOnClickListener {
+                headlineExpanded = !headlineExpanded
+                maxLines = if (headlineExpanded) 20 else 3
+            }
+        }
+        card.addView(titleTv)
+
+        // Structured detail / before -> after diff box
+        val detailBoxBg = if (isDelete) 0xFF2A1217.toInt() else 0xFF1C2940.toInt()
+        val detailBoxStroke = if (isDelete) 0x66F87171 else 0xFF2D405E.toInt()
+        val detailContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = pillBg(detailBoxBg, dp(12).toFloat(), strokeColor = detailBoxStroke)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        var hasDetailContent = false
+
+        when (op) {
+            "add" -> {
+                val content = pending.afterContent.trim()
+                if (content.isNotEmpty() && content != headlineText.trim()) {
+                    detailContainer.addView(TextView(this).apply {
+                        text = content
+                        textSize = 14f
+                        setTextColor(0xFFF8FAFC.toInt())
+                        setLineSpacing(0f, 1.32f)
+                    })
+                    hasDetailContent = true
+                }
+            }
+            "update" -> {
+                val before = pending.beforeContent.trim()
+                val after = pending.afterContent.trim()
+                if (before.isNotEmpty()) {
+                    detailContainer.addView(TextView(this).apply {
+                        text = "原规则：$before"
+                        textSize = 13f
+                        setTextColor(0xFF94A3B8.toInt())
+                        setLineSpacing(0f, 1.28f)
+                    })
+                    hasDetailContent = true
+                }
+                if (after.isNotEmpty()) {
+                    detailContainer.addView(TextView(this).apply {
+                        text = "修改后：$after"
+                        textSize = 14f
+                        setTypeface(typeface, Typeface.BOLD)
+                        setTextColor(0xFFF8FAFC.toInt())
+                        setLineSpacing(0f, 1.32f)
+                        if (before.isNotEmpty()) setPadding(0, dp(6), 0, 0)
+                    })
+                    hasDetailContent = true
+                }
+            }
+            "delete" -> {
+                val target = pending.beforeContent.trim().ifEmpty { pending.afterContent.trim() }
+                if (target.isNotEmpty() && target != headlineText.trim()) {
+                    detailContainer.addView(TextView(this).apply {
+                        text = "将删除：$target"
+                        textSize = 13.5f
+                        setTextColor(0xFFFECACA.toInt())
+                        setLineSpacing(0f, 1.32f)
+                    })
+                    hasDetailContent = true
+                }
+            }
+            "toggle" -> {
+                val body = pending.afterContent.trim().ifEmpty { pending.beforeContent.trim() }
+                if (body.isNotEmpty() && body != headlineText.trim()) {
+                    detailContainer.addView(TextView(this).apply {
+                        text = body
+                        textSize = 13.5f
+                        setTextColor(0xFFF8FAFC.toInt())
+                        setLineSpacing(0f, 1.3f)
+                    })
+                    hasDetailContent = true
+                }
+                val toggleStatusText = when {
+                    pending.beforeEnabled != null && pending.afterEnabled != null -> {
+                        val beforeLabel = if (pending.beforeEnabled) "已启用" else "已停用"
+                        val afterLabel = if (pending.afterEnabled) "已启用" else "已停用"
+                        "状态变更：$beforeLabel → $afterLabel"
+                    }
+                    pending.afterEnabled != null -> {
+                        val afterLabel = if (pending.afterEnabled) "已启用" else "已停用"
+                        "状态将变更为：$afterLabel"
+                    }
+                    pending.beforeEnabled != null -> {
+                        val beforeLabel = if (pending.beforeEnabled) "已启用" else "已停用"
+                        "当前状态：$beforeLabel"
+                    }
+                    else -> ""
+                }
+                if (toggleStatusText.isNotEmpty()) {
+                    detailContainer.addView(TextView(this).apply {
+                        text = toggleStatusText
+                        textSize = 13f
+                        setTypeface(typeface, Typeface.BOLD)
+                        setTextColor(0xFF93C5FD.toInt())
+                        if (hasDetailContent) setPadding(0, dp(6), 0, 0)
+                    })
+                    hasDetailContent = true
+                }
+            }
+            "set_behavior" -> {
+                if (pending.behaviorKey.isNotBlank() || pending.afterValue.isNotBlank()) {
+                    val kLabel = formatRuleBehaviorKeyLabel(pending.behaviorKey)
+                    val afterLabel = formatRuleBehaviorValueLabel(pending.behaviorKey, pending.afterValue)
+                    val changeLine = if (pending.beforeValue.isNotBlank()) {
+                        val beforeLabel = formatRuleBehaviorValueLabel(pending.behaviorKey, pending.beforeValue)
+                        "$beforeLabel → $afterLabel"
+                    } else {
+                        "调整为：$afterLabel"
+                    }
+                    detailContainer.addView(TextView(this).apply {
+                        text = kLabel
+                        textSize = 12.5f
+                        setTextColor(0xFF94A3B8.toInt())
+                    })
+                    detailContainer.addView(TextView(this).apply {
+                        text = changeLine
+                        textSize = 14f
+                        setTypeface(typeface, Typeface.BOLD)
+                        setTextColor(0xFFF8FAFC.toInt())
+                        setPadding(0, dp(4), 0, 0)
+                    })
+                    hasDetailContent = true
+                }
+            }
+            else -> {
+                val content = pending.afterContent.trim().ifEmpty { pending.beforeContent.trim() }
+                if (content.isNotEmpty() && content != headlineText.trim()) {
+                    detailContainer.addView(TextView(this).apply {
+                        text = content
+                        textSize = 14f
+                        setTextColor(0xFFF8FAFC.toInt())
+                        setLineSpacing(0f, 1.32f)
+                    })
+                    hasDetailContent = true
+                }
+            }
+        }
+        if (hasDetailContent) {
+            card.addView(
+                detailContainer,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(10)
+                }
+            )
+        }
+
+        // Subtle voice confirmation hint
+        card.addView(
+            TextView(this).apply {
+                text = "可直接点下方大按钮，或口头说「确认 / 不用了」"
+                textSize = 12f
+                setTextColor(0xFF94A3B8.toInt())
+                setPadding(0, 0, 0, dp(12))
+            }
+        )
+
+        // Bottom 64dp blind-op dual action buttons
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val cancelBtn = createRuleBlindOpButton(
+            label = "不用了",
+            bgColor = 0xFF1E293B.toInt(),
+            textColor = 0xFFE2E8F0.toInt(),
+            strokeColor = 0xFF475569.toInt()
+        ) { anchor ->
+            if (latestUiState.ruleChangeSubmitting) return@createRuleBlindOpButton
+            anchor.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_CANCEL_RULE_CHANGE) {
+                putExtra(VoiceSessionService.EXTRA_RULE_CHANGE_ID, pending.proposalId)
+            }
+        }
+        val confirmBtn = createRuleBlindOpButton(
+            label = confirmLabel,
+            bgColor = confirmBg,
+            textColor = Color.WHITE
+        ) { anchor ->
+            if (latestUiState.ruleChangeSubmitting) return@createRuleBlindOpButton
+            val feedback = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                HapticFeedbackConstants.CONFIRM
+            } else {
+                HapticFeedbackConstants.KEYBOARD_TAP
+            }
+            anchor.performHapticFeedback(feedback)
+            VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_CONFIRM_RULE_CHANGE) {
+                putExtra(VoiceSessionService.EXTRA_RULE_CHANGE_ID, pending.proposalId)
+            }
+        }
+        ruleChangeCancelBtn = cancelBtn
+        ruleChangeConfirmBtn = confirmBtn
+        ruleChangeConfirmIdleLabel = confirmLabel
+        syncRuleChangeCardSubmittingState(st.ruleChangeSubmitting)
+
+        btnRow.addView(
+            cancelBtn,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(12)
+            }
+        )
+        btnRow.addView(
+            confirmBtn,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.2f)
+        )
+        card.addView(btnRow)
+        decisionCardContainer.addView(card)
+    }
+
+    private fun createRuleBlindOpButton(
+        label: String,
+        bgColor: Int,
+        textColor: Int,
+        strokeColor: Int = 0,
+        onClick: (View) -> Unit
+    ): TextView = TextView(this).apply {
+        text = label
+        textSize = 15.5f
+        setTypeface(typeface, Typeface.BOLD)
+        setTextColor(textColor)
+        gravity = Gravity.CENTER
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+        minimumHeight = dp(64)
+        isClickable = true
+        isFocusable = true
+        contentDescription = label
+        val ripple = pillRippleBg(bgColor, dp(14).toFloat(), strokeColor = strokeColor)
+        background = InsetDrawable(ripple, 0, dp(2), 0, dp(2))
+        // Always setPadding AFTER background = InsetDrawable(...) so padding is never clobbered.
+        setPadding(dp(12), dp(14), dp(12), dp(14))
+        setOnClickListener { onClick(it) }
     }
 
     private fun buildAuthDecisionCard(st: VoiceSessionService.UiState, auth: VoicePendingAuthSummary) {
@@ -2709,7 +3143,7 @@ class VoiceCallActivity : AppCompatActivity() {
                     }
                 }
 
-                // 64dp blind-op decision cards (Auth Approval / Multi-Choice Questions)
+                // 64dp blind-op decision cards (Auth Approval > Multi-Choice Questions > Pending Rule Change)
                 renderDecisionCardIfNeeded(st)
 
                 // Driving blind mode layout sync

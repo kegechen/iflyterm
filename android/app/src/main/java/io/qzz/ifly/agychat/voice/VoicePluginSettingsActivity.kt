@@ -86,6 +86,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     // Scroll & voice-navigation section highlight targets
     private lateinit var mainScrollView: ScrollView
     private lateinit var sectionVoiceTtsView: View
+    private lateinit var sectionPersonalRulesView: View
     private lateinit var sectionPerfTraceView: View
     private lateinit var sectionBargeInView: View
     private lateinit var sectionVoiceprintView: View
@@ -107,6 +108,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     private lateinit var valAssistantName: TextView
     private lateinit var valVoiceName: TextView
     private lateinit var btnPreviewPill: TextView
+    private lateinit var valPersonalRules: TextView
     private lateinit var valEouSilence: TextView
     private lateinit var valMutedSpeechReminder: TextView
     private lateinit var valNavFilter: TextView
@@ -138,6 +140,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     private var cachedPcStatus: VoiceConciergeStatus? = null
     private var pcStatusError: String = ""
     private var pcStatusLoading: Boolean = true
+    private var personalRulesCountStale: Boolean = false
     private var pcStatusJob: Job? = null
     private var pcStatusSeq: Long = 0L
     private var savingExternalConfig: Boolean = false
@@ -323,6 +326,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     private fun scrollToAndHighlightSection(section: String) {
         val targetView: View = when (section) {
             VoiceUiActionLogic.SECTION_VOICE_TTS -> if (::sectionVoiceTtsView.isInitialized) sectionVoiceTtsView else return
+            VoiceUiActionLogic.SECTION_PERSONAL_RULES -> if (::sectionPersonalRulesView.isInitialized) sectionPersonalRulesView else return
             VoiceUiActionLogic.SECTION_PERF_TRACE -> if (::sectionPerfTraceView.isInitialized) sectionPerfTraceView else return
             VoiceUiActionLogic.SECTION_BARGE_IN -> if (::sectionBargeInView.isInitialized) sectionBargeInView else return
             VoiceUiActionLogic.SECTION_VOICEPRINT -> if (::sectionVoiceprintView.isInitialized) sectionVoiceprintView else return
@@ -370,6 +374,9 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         super.onResume()
         lastVpLayoutKey = ""
         refreshUi()
+        if (personalRulesCountStale) {
+            refreshPcStatus(showToast = false, silent = true)
+        }
     }
 
     override fun onPause() {
@@ -886,13 +893,24 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         group.addView(voiceRow)
         group.addView(insetDivider())
 
-        // Row 3: EOU silence tolerance
+        // Row 3: Personal rules entry (>=52dp touch target, sole entry point in voice settings)
+        val (personalRulesRow, personalRulesVal) = buildSettingRow("个性化规则", "检测中") {
+            personalRulesCountStale = true
+            startActivity(VoicePersonalRulesActivity.createIntent(this))
+        }
+        personalRulesRow.minimumHeight = dp(52)
+        valPersonalRules = personalRulesVal
+        sectionPersonalRulesView = personalRulesRow
+        group.addView(personalRulesRow)
+        group.addView(insetDivider())
+
+        // Row 4: EOU silence tolerance
         val (eouRow, eouVal) = buildSettingRow("说话停顿", "1.3 秒") { showEouSilenceSheet() }
         valEouSilence = eouVal
         group.addView(eouRow)
         group.addView(insetDivider())
 
-        // Row 4: Soft-mute speech attempt reminder switch
+        // Row 5: Soft-mute speech attempt reminder switch
         val (mutedRemRow, mutedRemVal) = buildSettingRow("静音时开口提醒", "已开启（软静音开口提醒）") {
             showMutedSpeechReminderSheet()
         }
@@ -900,13 +918,13 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         group.addView(mutedRemRow)
         group.addView(insetDivider())
 
-        // Row 5: Driving navigation broadcast interference filter
+        // Row 6: Driving navigation broadcast interference filter
         val (navRow, navVal) = buildSettingRow("驾驶防干扰", "智能过滤导航（推荐）") { showNavFilterSheet() }
         valNavFilter = navVal
         group.addView(navRow)
         group.addView(insetDivider())
 
-        // Row 6: End-to-end voice performance trace toggle (zero overhead when off)
+        // Row 7: End-to-end voice performance trace toggle (zero overhead when off)
         val (perfRow, perfVal) = buildSettingRow("性能耗时记录", "已关闭（零开销）") { showPerfTraceSheet() }
         valPerfTrace = perfVal
         sectionPerfTraceView = perfRow
@@ -1342,6 +1360,28 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         // Grouped values
         valAssistantName.text = assistantName
         valVoiceName.text = voiceOpt.shortLabel
+        val activeHostId = AgyChatApp.instance.getActiveHostId()
+        val cachedPersonalRules = VoicePersonalRulesCache.load(this, activeHostId)
+        valPersonalRules.text = if (pc == null && pcStatusLoading && cachedPersonalRules == null) {
+            "检测中"
+        } else {
+            val rulesCount = if (personalRulesCountStale) {
+                cachedPersonalRules?.personalRules?.size
+            } else {
+                pc?.personalRulesCount
+            }
+            val rulesEnabledCount = if (personalRulesCountStale) {
+                cachedPersonalRules?.personalRules?.count { it.enabled }
+            } else {
+                pc?.personalRulesEnabledCount
+            }
+            VoicePersonalRulesLogic.formatSettingsEntrySummary(
+                personalRulesCount = rulesCount,
+                personalRulesEnabledCount = rulesEnabledCount,
+                cached = cachedPersonalRules,
+                serverReachable = pc != null || pcStatusLoading
+            )
+        }
         valEouSilence.text = if (eouMs % 100L == 0L) {
             String.format(Locale.US, "%.1f 秒", silenceSec)
         } else {
@@ -2416,12 +2456,14 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         }
     }
 
-    private fun refreshPcStatus(showToast: Boolean = false) {
+    private fun refreshPcStatus(showToast: Boolean = false, silent: Boolean = false) {
         val reqTag = AgyChatApp.instance.currentHostTag()
         val seq = ++pcStatusSeq
         pcStatusJob?.cancel()
-        pcStatusLoading = true
-        refreshUi()
+        if (!silent) {
+            pcStatusLoading = true
+            refreshUi()
+        }
         pcStatusJob = scope.launch {
             val res = withContext(Dispatchers.IO) {
                 runCatching { AgyChatApp.instance.api.fetchVoiceStatus(reqTag) }
@@ -2430,6 +2472,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
                 return@launch
             }
             pcStatusLoading = false
+            personalRulesCountStale = false
             res.onSuccess { st ->
                 cachedPcStatus = st
                 pcStatusError = ""
