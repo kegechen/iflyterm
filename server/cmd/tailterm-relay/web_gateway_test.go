@@ -656,6 +656,16 @@ func TestWebProxyDenylistCSRFHeadersSSEUploadAndWS(t *testing.T) {
 		w.Header().Set("Cache-Control", "public, max-age=86400")
 		_, _ = w.Write([]byte("secret-file"))
 	})
+	pcMux.HandleFunc("/api/sessions", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	})
+	pcMux.HandleFunc("/assets/web/app.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Content-Type", "application/javascript")
+		_, _ = w.Write([]byte(`console.log("ok");`))
+	})
 	pcMux.HandleFunc("/api/agy/btw", func(w http.ResponseWriter, r *http.Request) {
 		fl, _ := w.(http.Flusher)
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -808,14 +818,32 @@ func TestWebProxyDenylistCSRFHeadersSSEUploadAndWS(t *testing.T) {
 		t.Fatalf("gateway must strip upstream Set-Cookie, got %v", rOK.Header.Values("Set-Cookie"))
 	}
 
-	// 4. /api/agy/file overwrites Cache-Control: private, no-store.
-	fileReq, _ := http.NewRequest(http.MethodGet, gwTS.URL+"/api/agy/file", nil)
-	fileReq.Host = webHost
-	fileReq.AddCookie(fix.sessionCok)
-	rFile, _ := http.DefaultClient.Do(fileReq)
-	rFile.Body.Close()
-	if got := rFile.Header.Get("Cache-Control"); got != "private, no-store" {
-		t.Fatalf("expected Cache-Control 'private, no-store', got %q", got)
+	// 4. /api/agy/file AND all other /api/* routes overwrite Cache-Control: private, no-store,
+	//    while static /assets/web/* preserves upstream Cache-Control untouched.
+	for _, apiPath := range []string{"/api/agy/file", "/api/sessions"} {
+		apiReq, _ := http.NewRequest(http.MethodGet, gwTS.URL+apiPath, nil)
+		apiReq.Host = webHost
+		apiReq.AddCookie(fix.sessionCok)
+		rAPI, err := http.DefaultClient.Do(apiReq)
+		if err != nil {
+			t.Fatalf("GET %s failed: %v", apiPath, err)
+		}
+		rAPI.Body.Close()
+		vals := rAPI.Header.Values("Cache-Control")
+		if len(vals) != 1 || vals[0] != "private, no-store" {
+			t.Fatalf("%s expected single Cache-Control 'private, no-store', got %v", apiPath, vals)
+		}
+	}
+	staticReq, _ := http.NewRequest(http.MethodGet, gwTS.URL+"/assets/web/app.js", nil)
+	staticReq.Host = webHost
+	staticReq.AddCookie(fix.sessionCok)
+	rStatic, err := http.DefaultClient.Do(staticReq)
+	if err != nil {
+		t.Fatalf("GET /assets/web/app.js failed: %v", err)
+	}
+	rStatic.Body.Close()
+	if got := rStatic.Header.Get("Cache-Control"); got != "no-cache" {
+		t.Fatalf("static asset must preserve upstream Cache-Control 'no-cache', got %q", got)
 	}
 
 	// 5. /api/agy/btw streaming SSE.

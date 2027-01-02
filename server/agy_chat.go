@@ -5155,6 +5155,42 @@ func sliceChatItems(all []AgyChatItem, beforeSeq int, limit int) ([]AgyChatItem,
 	return out, hasMore
 }
 
+// sliceChatItemsAfterAnchor validates an incremental (after_seq, after_id) anchor strictly
+// against visible items[] (never hidden-step lastSeq). AStudio sessions, missing/mismatched
+// anchors, or deltas exceeding limit fail closed with fullResetRequired=true and return a
+// fresh tail window so the client can atomically replace its local snapshot in one round-trip.
+func sliceChatItemsAfterAnchor(all []AgyChatItem, provider string, afterSeq int, afterID string, limit int) ([]AgyChatItem, bool, bool, bool) {
+	if limit <= 0 {
+		limit = 40
+	} else if limit > 200 {
+		limit = 200
+	}
+	fallback := func() ([]AgyChatItem, bool, bool, bool) {
+		tail, hasMore := sliceChatItems(all, 0, limit)
+		return tail, hasMore, false, true
+	}
+	if provider == providerAStudio || afterSeq < 0 || strings.TrimSpace(afterID) == "" {
+		return fallback()
+	}
+	anchorIdx := -1
+	for i := len(all) - 1; i >= 0; i-- {
+		if all[i].Seq == afterSeq && all[i].ID == afterID {
+			anchorIdx = i
+			break
+		}
+	}
+	if anchorIdx < 0 {
+		return fallback()
+	}
+	delta := all[anchorIdx+1:]
+	if len(delta) > limit {
+		return fallback()
+	}
+	out := make([]AgyChatItem, len(delta))
+	copy(out, delta)
+	return out, false, true, false
+}
+
 func deriveTitleAndPreview(convID string, items []AgyChatItem) (string, string) {
 	title := convID[:minInt(8, len(convID))]
 	for i, it := range items {
@@ -8838,9 +8874,19 @@ func registerAgyChatRoutes(
 		if !checkAuth(w, r) {
 			return
 		}
+		w.Header().Set("Cache-Control", "private, no-store")
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			http.Error(w, "GET/HEAD only", http.StatusMethodNotAllowed)
 			return
+		}
+		thumbPx := 0
+		if rawThumb := strings.TrimSpace(r.URL.Query().Get("thumb")); rawThumb != "" {
+			sz, ok := parseAllowedThumbSize(rawThumb)
+			if !ok {
+				http.Error(w, "invalid thumb size (allowed: 144, 360, 480)", http.StatusBadRequest)
+				return
+			}
+			thumbPx = sz
 		}
 		pol := newDownloadFilePolicy()
 		isWebGateway := false
@@ -8895,6 +8941,77 @@ func registerAgyChatRoutes(
 
 		baseName := filepath.Base(absPath)
 		ext := strings.ToLower(filepath.Ext(baseName))
+		mtimeMsStr := strconv.FormatInt(fstat.ModTime().UnixMilli(), 10)
+		inlineAllowed := r.URL.Query().Get("inline") == "1" && isSafeInlinePreviewImageExt(ext)
+		applyDisposition := func() {
+			disposition := "attachment"
+			if inlineAllowed {
+				disposition = "inline"
+				w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox")
+			}
+			w.Header().Set("Content-Disposition", fmt.Sprintf("%s; filename*=UTF-8''%s", disposition, url.PathEscape(baseName)))
+		}
+
+		// Check thumbnail eligibility (.jpg/.jpeg/.png and <= 20 MiB) BEFORE computing t1 ETag.
+		if thumbPx > 0 && isThumbEligible(ext, fstat.Size()) {
+			thumbETag := computeThumbFileETag(thumbPx, fstat)
+			thumbLabel := strconv.Itoa(thumbPx)
+			if matchIfNoneMatchValues(r.Header.Values("If-None-Match"), thumbETag) {
+				w.Header().Set("ETag", thumbETag)
+				w.Header().Set("X-File-Mtime-Ms", mtimeMsStr)
+				w.Header().Set("X-iFlyTerm-Thumb", thumbLabel)
+				w.Header().Set("Cache-Control", "private, no-store")
+				w.Header().Set("X-Content-Type-Options", "nosniff")
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			if r.Method == http.MethodHead {
+				thumbCT := "image/jpeg"
+				if ext == ".png" {
+					thumbCT = "image/png"
+				}
+				w.Header().Set("Content-Type", thumbCT)
+				w.Header().Set("ETag", thumbETag)
+				w.Header().Set("X-File-Mtime-Ms", mtimeMsStr)
+				w.Header().Set("X-iFlyTerm-Thumb", thumbLabel)
+				w.Header().Set("Cache-Control", "private, no-store")
+				w.Header().Set("X-Content-Type-Options", "nosniff")
+				applyDisposition()
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			thumbBytes, thumbCT, canceled, thumbErr := buildSafeThumbnail(r.Context(), f, thumbPx)
+			if canceled {
+				return
+			}
+			if thumbErr == nil && len(thumbBytes) > 0 {
+				w.Header().Set("Content-Type", thumbCT)
+				w.Header().Set("Content-Length", strconv.Itoa(len(thumbBytes)))
+				w.Header().Set("ETag", thumbETag)
+				w.Header().Set("X-File-Mtime-Ms", mtimeMsStr)
+				w.Header().Set("X-iFlyTerm-Thumb", thumbLabel)
+				w.Header().Set("Cache-Control", "private, no-store")
+				w.Header().Set("X-Content-Type-Options", "nosniff")
+				w.Header().Set("Last-Modified", fstat.ModTime().UTC().Format(http.TimeFormat))
+				applyDisposition()
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(thumbBytes)
+				return
+			}
+			// Fallback smoothly to original v1 path when decode fails or exceeds pixel-bomb limits.
+			_, _ = f.Seek(0, io.SeekStart)
+		}
+
+		origETag := computeOriginalFileETag(fstat)
+		w.Header().Set("ETag", origETag)
+		w.Header().Set("X-File-Mtime-Ms", mtimeMsStr)
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if matchIfNoneMatchValues(r.Header.Values("If-None-Match"), origETag) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+
 		ct := mime.TypeByExtension(ext)
 		if ext == ".apk" {
 			ct = "application/vnd.android.package-archive"
@@ -8902,14 +9019,8 @@ func registerAgyChatRoutes(
 			ct = "application/octet-stream"
 		}
 		w.Header().Set("Content-Type", ct)
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		disposition := "attachment"
-		if r.URL.Query().Get("inline") == "1" && isSafeInlinePreviewImageExt(ext) {
-			disposition = "inline"
-			w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox")
-		}
-		w.Header().Set("Content-Disposition", fmt.Sprintf("%s; filename*=UTF-8''%s", disposition, url.PathEscape(baseName)))
-		http.ServeContent(w, r, baseName, fi.ModTime(), f)
+		applyDisposition()
+		http.ServeContent(w, r, baseName, fstat.ModTime(), f)
 	})
 
 	// Session Files Hub: list, categorize, deduplicate, and full-history search files referenced in one session.
@@ -9610,8 +9721,21 @@ func registerAgyChatRoutes(
 		beforeSeq, _ := strconv.Atoi(r.URL.Query().Get("before_seq"))
 		aroundSeq, _ := strconv.Atoi(r.URL.Query().Get("around_seq"))
 		includeSeq, _ := strconv.Atoi(r.URL.Query().Get("include_seq"))
+		rawAfterSeq := strings.TrimSpace(r.URL.Query().Get("after_seq"))
+		afterSeq, afterSeqErr := strconv.Atoi(rawAfterSeq)
+		afterID := strings.TrimSpace(r.URL.Query().Get("after_id"))
+		hasAfterReq := rawAfterSeq != "" && beforeSeq <= 0 && aroundSeq <= 0
+		if hasAfterReq && afterSeqErr != nil {
+			afterSeq = -1
+		}
 		limit, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("limit")))
 		if beforeSeq <= 0 && aroundSeq > 0 {
+			if limit <= 0 {
+				limit = 40
+			} else if limit > 200 {
+				limit = 200
+			}
+		} else if hasAfterReq {
 			if limit <= 0 {
 				limit = 40
 			} else if limit > 200 {
@@ -9673,6 +9797,10 @@ func registerAgyChatRoutes(
 				applyResumeMetaToMap(resp, mgr.sessionMeta.BuildResumeMetaView("", boundPID, "", ""))
 			}
 			applyRoundtableStateToMap(resp, mgr.roundtables.LookupSessionRoundtableState("", boundPID))
+			if hasAfterReq {
+				resp["incremental"] = false
+				resp["full_reset_required"] = true
+			}
 			_ = json.NewEncoder(w).Encode(resp)
 			return
 		}
@@ -9738,6 +9866,10 @@ func registerAgyChatRoutes(
 					applyResumeMetaToMap(resp, mgr.sessionMeta.BuildResumeMetaView(convID, boundPID, lookupSessionCwd(convID), cwdSourceTranscript))
 				}
 				applyRoundtableStateToMap(resp, mgr.roundtables.LookupSessionRoundtableState(convID, boundPID))
+				if hasAfterReq {
+					resp["incremental"] = false
+					resp["full_reset_required"] = true
+				}
 				_ = json.NewEncoder(w).Encode(resp)
 				return
 			}
@@ -9755,17 +9887,22 @@ func registerAgyChatRoutes(
 			activeTasks = []AgyTaskSummary{}
 		}
 		sv := mgr.resolveUnifiedSessionStateWithReviewTargetNonBlocking(convID, boundPID, parsed.runState, parsed.stateReason, parsed.stateSeq, parsed.reviewTargetSeq, parsed.size, hookRunState, hookStateReason, liveTitle, runningTasks, runningSubagents, waitingTimers)
+		prov, rawChatID := splitConvID(convID)
 		var (
-			pageItems    []AgyChatItem
-			hasMore      bool
-			windowMode   string
-			anchorSeq    int
-			hasMoreOlder bool
-			hasMoreNewer bool
+			pageItems         []AgyChatItem
+			hasMore           bool
+			windowMode        string
+			anchorSeq         int
+			hasMoreOlder      bool
+			hasMoreNewer      bool
+			incremental       bool
+			fullResetRequired bool
 		)
 		if beforeSeq <= 0 && aroundSeq > 0 {
 			pageItems, windowMode, anchorSeq, hasMoreOlder, hasMoreNewer = sliceChatItemsAroundSeq(parsed.items, aroundSeq, limit)
 			hasMore = hasMoreOlder
+		} else if hasAfterReq {
+			pageItems, hasMore, incremental, fullResetRequired = sliceChatItemsAfterAnchor(parsed.items, prov, afterSeq, afterID, limit)
 		} else {
 			pageItems, hasMore = sliceChatItemsWithIncludeSeq(parsed.items, beforeSeq, includeSeq, limit)
 		}
@@ -9775,7 +9912,6 @@ func registerAgyChatRoutes(
 			respType = "page"
 		}
 		pendingQ := findPendingQuestion(parsed.items)
-		prov, rawChatID := splitConvID(convID)
 		if prov == providerAStudio && mgr.astudio != nil {
 			if _, apq, avpid, aerr := mgr.astudio.GetTranscript(rawChatID); aerr == nil {
 				pendingQ = apq
@@ -9844,6 +9980,10 @@ func registerAgyChatRoutes(
 			resp["anchor_seq"] = anchorSeq
 			resp["has_more_older"] = hasMoreOlder
 			resp["has_more_newer"] = hasMoreNewer
+		}
+		if hasAfterReq {
+			resp["incremental"] = incremental
+			resp["full_reset_required"] = fullResetRequired
 		}
 		if mgr.sessionMeta != nil {
 			applyResumeMetaToMap(resp, mgr.sessionMeta.BuildResumeMetaView(convID, boundPID, lookupSessionCwd(convID), cwdSourceTranscript))

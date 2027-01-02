@@ -774,7 +774,8 @@ func (gw *WebGateway) handleProxy(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	targetHost := gw.webCanonicalHost(r)
-	isAgyPath := cleanPath == "/api/agy" || strings.HasPrefix(cleanPath, "/api/agy/")
+	lowerCleanPath := strings.ToLower(cleanPath)
+	isAPIPath := lowerCleanPath == "/api" || strings.HasPrefix(lowerCleanPath, "/api/")
 
 	proxy := &httputil.ReverseProxy{
 		Transport:     transport,
@@ -798,7 +799,7 @@ func (gw *WebGateway) handleProxy(w http.ResponseWriter, r *http.Request) {
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			resp.Header.Del("Set-Cookie")
-			if isAgyPath {
+			if isAPIPath {
 				resp.Header.Set("Cache-Control", "private, no-store")
 			}
 			return nil

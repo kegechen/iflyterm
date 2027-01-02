@@ -322,6 +322,7 @@ func (h *diagHub) registerRoutes(mux *http.ServeMux, checkAuth func(http.Respons
 		if !checkAuth(w, r) {
 			return
 		}
+		w.Header().Set("Cache-Control", "private, no-store")
 		switch r.Method {
 		case http.MethodPost:
 			r.Body = http.MaxBytesReader(w, r.Body, 768*1024)

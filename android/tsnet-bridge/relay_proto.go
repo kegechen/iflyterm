@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/rand"
@@ -476,15 +477,55 @@ func (w *staticAssetCacheGuardWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
+// nonStaticCacheGuardWriter enforces a single-value Cache-Control: no-store header at
+// WriteHeader time (after ReverseProxy.copyHeader copies upstream headers) so upstream
+// Cache-Control headers never produce duplicate values or weaken no-store guarantees,
+// while preserving Flusher (SSE) and Hijacker (WebSocket Upgrade) semantics.
+type nonStaticCacheGuardWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+	hijacked    bool
+}
+
+func (w *nonStaticCacheGuardWriter) WriteHeader(statusCode int) {
+	if !w.wroteHeader {
+		w.wroteHeader = true
+		w.Header().Set("Cache-Control", "no-store")
+	}
+	w.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (w *nonStaticCacheGuardWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *nonStaticCacheGuardWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *nonStaticCacheGuardWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if h, ok := w.ResponseWriter.(http.Hijacker); ok {
+		w.hijacked = true
+		return h.Hijack()
+	}
+	return nil, nil, http.ErrNotSupported
+}
+
+func (w *nonStaticCacheGuardWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 func newLocalAuthMiddleware(proxyPort int, localToken string, next http.Handler) http.Handler {
 	expectedOriginHost := fmt.Sprintf("127.0.0.1:%d", proxyPort)
 	tokBytes := []byte(localToken)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		isStaticAsset := isCacheableXtermAssetRequest(r)
-		if !isStaticAsset {
-			w.Header().Set("Cache-Control", "no-store")
-		}
 		w.Header().Set("Referrer-Policy", "no-referrer")
 
 		// Step 0: Reject DNS Rebinding via unexpected Host header.
@@ -512,6 +553,7 @@ func newLocalAuthMiddleware(proxyPort int, localToken string, next http.Handler)
 			q := r.URL.Query()
 			if qv := strings.TrimSpace(q.Get(localProxyQueryParam)); qv != "" {
 				if subtle.ConstantTimeCompare([]byte(qv), tokBytes) != 1 {
+					w.Header().Set("Cache-Control", "no-store")
 					w.Header().Set("Connection", "close")
 					http.Error(w, "Unauthorized: invalid local proxy token", http.StatusUnauthorized)
 					return
@@ -528,6 +570,7 @@ func newLocalAuthMiddleware(proxyPort int, localToken string, next http.Handler)
 				if enc := q.Encode(); enc != "" {
 					redir += "?" + enc
 				}
+				w.Header().Set("Cache-Control", "no-store")
 				http.Redirect(w, r, redir, http.StatusFound)
 				return
 			}
@@ -559,7 +602,11 @@ func newLocalAuthMiddleware(proxyPort int, localToken string, next http.Handler)
 			next.ServeHTTP(&staticAssetCacheGuardWriter{ResponseWriter: w}, r)
 			return
 		}
-		next.ServeHTTP(w, r)
+		nw := &nonStaticCacheGuardWriter{ResponseWriter: w}
+		next.ServeHTTP(nw, r)
+		if !nw.wroteHeader && !nw.hijacked {
+			nw.Header().Set("Cache-Control", "no-store")
+		}
 	})
 }
 

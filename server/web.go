@@ -1570,6 +1570,7 @@ func runWebServer(args []string) (exitCode int) {
 		if !checkAuth(w, r) {
 			return
 		}
+		w.Header().Set("Cache-Control", "private, no-store")
 		if r.Method == http.MethodDelete {
 			pidNum, _ := strconv.Atoi(r.URL.Query().Get("pid"))
 			if pidNum <= 0 {
