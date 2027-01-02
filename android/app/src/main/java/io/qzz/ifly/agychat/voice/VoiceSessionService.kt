@@ -20,6 +20,7 @@ import android.media.AudioFormat
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaDataSource
 import android.media.MediaExtractor
@@ -163,6 +164,11 @@ class VoiceSessionService : Service() {
         val voiceprintActive: Boolean = false,
         val lastNoiseOrSpeakerRejectedAtMs: Long = 0L,
         val lastGrayZoneHintAtMs: Long = 0L,
+        val speakerFilterActive: Boolean = false,
+        val speakerFilterSessionBypassed: Boolean = false,
+        val speakerIgnoredEventSeq: Long = 0L,
+        val lastSpeakerIgnoredAtMs: Long = 0L,
+        val consecutiveSpeakerIgnoreCount: Int = 0,
         val sseReconnecting: Boolean = false,
         val offlineFallbackActive: Boolean = false,
         val draftUndoAvailable: Boolean = false,
@@ -230,7 +236,9 @@ class VoiceSessionService : Service() {
         const val ACTION_PAUSE_DISPATCH_COUNTDOWN = "io.qzz.ifly.agychat.voice.PAUSE_DISPATCH_COUNTDOWN"
         const val ACTION_UPDATE_DISPATCH_PROMPT = "io.qzz.ifly.agychat.voice.UPDATE_DISPATCH_PROMPT"
         const val ACTION_SAVE_DISPATCH_TO_DRAFT = "io.qzz.ifly.agychat.voice.SAVE_DISPATCH_TO_DRAFT"
+        const val ACTION_TOGGLE_SPEAKER_FILTER_BYPASS = "io.qzz.ifly.agychat.voice.TOGGLE_SPEAKER_FILTER_BYPASS"
         const val EXTRA_ENABLED = "enabled"
+        const val EXTRA_BYPASS = "bypass"
         const val EXTRA_PROMPT_TEXT = "prompt_text"
         const val EXTRA_MODE = "mode"
         const val EXTRA_HOST_ID = "host_id"
@@ -267,6 +275,7 @@ class VoiceSessionService : Service() {
         private val _state = MutableStateFlow(UiState())
         val state: StateFlow<UiState> = _state
         private val handoffDraftSeqCounter = AtomicLong(0L)
+        private val speakerIgnoredEventSeqCounter = AtomicLong(0L)
         private val hasOfflineRecordedDraft = AtomicBoolean(false)
         private val announceDedupLock = Any()
         private var lastAnnouncedKey: String = ""
@@ -419,14 +428,18 @@ class VoiceSessionService : Service() {
     @Volatile
     private var voiceprintEnabledFlag: Boolean = true
     @Volatile
-    private var drivingBlindModeFlag: Boolean = false
+    private var speakerFilterEnabledFlag: Boolean = false
     @Volatile
-    private var voiceprintCircuitBroken: Boolean = false
+    private var speakerIgnoreToneEnabledFlag: Boolean = false
+    @Volatile
+    private var drivingBlindModeFlag: Boolean = false
     @Volatile
     private var svEngine: SpeakerVerifyEngine? = null
     @Volatile
     private var ownerVoiceprintProfile: VoiceprintMatcher.OwnerVoiceprintProfile? = null
     private val bargeInGate = BargeInGate()
+    private val listeningFilter = ListeningSpeakerFilter()
+    private val ignoreTonePlayer = SpeakerIgnoreTonePlayer()
     private val svRingBuffer = SpscFloatRingBuffer(32_000)
     private val speakingTurnGen = AtomicLong(0L)
     private val svWakeLock = Object()
@@ -436,6 +449,10 @@ class VoiceSessionService : Service() {
     private var svWorkerThread: Thread? = null
     private var svReloadJob: Job? = null
     private val svPendingRequest = AtomicReference<SvVerifyRequest?>(null)
+    private val listeningSvQueue =
+        ListeningSpeakerFilter.SingleSlotSvRequestQueue<ListeningSpeakerFilter.ListeningSvRequest> {
+            it.complete()
+        }
     private val svLastTriggerAtMs = AtomicLong(0L)
 
     private data class SvVerifyRequest(
@@ -445,27 +462,162 @@ class VoiceSessionService : Service() {
         val sensitivity: VoiceBargeInConfig.BargeInSensitivity
     )
 
+    /**
+     * Reusable single-instance `MODE_STATIC` AudioTrack playing a gentle 75ms low-pitched tone
+     * strictly on `USAGE_VOICE_COMMUNICATION + CONTENT_TYPE_SONIFICATION` without AudioFocus so
+     * hardware VoIP AEC cancels it cleanly and never self-triggers VAD/ASR.
+     */
+    private class SpeakerIgnoreTonePlayer {
+        private val lock = Any()
+        private var track: AudioTrack? = null
+        private var released = false
+
+        private fun buildPcm16Tone(): ShortArray {
+            val sampleRate = ListeningSpeakerFilter.SAMPLE_RATE_HZ
+            val totalSamples = ((sampleRate * ListeningSpeakerFilter.IGNORE_TONE_DURATION_MS) / 1000)
+                .coerceAtLeast(160)
+            val fadeSamples = (sampleRate * 12) / 1000
+            val gain = ListeningSpeakerFilter.IGNORE_TONE_GAIN.toDouble()
+            val pcm = ShortArray(totalSamples)
+            var phase = 0.0
+            for (i in 0 until totalSamples) {
+                val progress = i.toDouble() / totalSamples.toDouble()
+                val freqHz = 330.0 - 55.0 * progress
+                phase += 2.0 * kotlin.math.PI * freqHz / sampleRate.toDouble()
+                val env = when {
+                    i < fadeSamples ->
+                        0.5 * (1.0 - kotlin.math.cos(kotlin.math.PI * i.toDouble() / fadeSamples.toDouble()))
+                    i >= totalSamples - fadeSamples -> {
+                        val rem = (totalSamples - 1 - i).coerceAtLeast(0)
+                        0.5 * (1.0 - kotlin.math.cos(kotlin.math.PI * rem.toDouble() / fadeSamples.toDouble()))
+                    }
+                    else -> 1.0
+                }
+                val sample = (kotlin.math.sin(phase) * gain * env * Short.MAX_VALUE.toDouble())
+                    .toInt()
+                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                pcm[i] = sample.toShort()
+            }
+            return pcm
+        }
+
+        private fun ensureTrackLocked(): AudioTrack? {
+            if (released) return null
+            val existing = track
+            if (existing != null && existing.state == AudioTrack.STATE_INITIALIZED) {
+                return existing
+            }
+            if (existing != null) {
+                runCatching { existing.release() }
+                track = null
+            }
+            val pcm = buildPcm16Tone()
+            val bufBytes = pcm.size * 2
+            val created = runCatching {
+                AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(ListeningSpeakerFilter.SAMPLE_RATE_HZ)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(bufBytes)
+                    .setTransferMode(AudioTrack.MODE_STATIC)
+                    .build()
+            }.getOrNull() ?: return null
+            if (created.state != AudioTrack.STATE_INITIALIZED) {
+                runCatching { created.release() }
+                return null
+            }
+            val written = runCatching { created.write(pcm, 0, pcm.size) }.getOrDefault(-1)
+            if (written <= 0) {
+                runCatching { created.release() }
+                return null
+            }
+            track = created
+            return created
+        }
+
+        fun resetForNewCall() {
+            synchronized(lock) {
+                released = false
+            }
+        }
+
+        fun playAsync(scope: CoroutineScope) {
+            scope.launch(Dispatchers.IO) {
+                synchronized(lock) {
+                    val t = ensureTrackLocked() ?: return@launch
+                    runCatching {
+                        if (t.playState != AudioTrack.PLAYSTATE_STOPPED) {
+                            t.stop()
+                        }
+                        t.reloadStaticData()
+                        t.play()
+                    }
+                }
+            }
+        }
+
+        fun release() {
+            synchronized(lock) {
+                released = true
+                val t = track
+                track = null
+                if (t != null) {
+                    runCatching {
+                        if (t.playState != AudioTrack.PLAYSTATE_STOPPED) {
+                            t.stop()
+                        }
+                    }
+                    runCatching { t.release() }
+                }
+            }
+        }
+    }
+
     private val svResetPending = AtomicBoolean(false)
     private val svEngineLock = Any()
     private val svLifecycleLock = Any()
 
-    private fun isVoiceprintGuardActiveNow(): Boolean {
-        return autoBargeInEnabled &&
-            voiceprintEnabledFlag &&
-            !voiceprintCircuitBroken &&
-            svEngine != null &&
-            ownerVoiceprintProfile != null
+    private fun currentVoiceprintActivation(): ListeningSpeakerFilter.VoiceprintActivationState {
+        return ListeningSpeakerFilter.computeActivationState(
+            supportedInBuild = VoicePluginProvider.isSupportedInBuild(),
+            autoBargeInEnabled = autoBargeInEnabled,
+            voiceprintBargeInEnabled = voiceprintEnabledFlag,
+            voiceprintSpeakerFilterEnabled = speakerFilterEnabledFlag,
+            hasEnrolledProfile = ownerVoiceprintProfile != null,
+            svEngineReady = svEngine != null,
+            speakerFilterSessionBypassed = listeningFilter.isSessionBypassed(),
+            circuitBroken = listeningFilter.circuitBreaker.isBroken()
+        )
     }
+
+    private fun isVoiceprintGuardActiveNow(): Boolean =
+        currentVoiceprintActivation().bargeInVoiceprintActive
+
+    private fun isListeningSpeakerFilterActiveNow(): Boolean =
+        currentVoiceprintActivation().speakerFilterActive
 
     private fun syncBargeInGuardUiState() {
         val en = autoBargeInEnabled
         val sens = VoiceBargeInConfig.BargeInSensitivity.fromPref(bargeInSensitivity)
-        val vpActive = isVoiceprintGuardActiveNow()
+        val act = currentVoiceprintActivation()
+        val bypassed = listeningFilter.isSessionBypassed()
         updateState {
             it.copy(
                 bargeInEnabled = en,
                 bargeInSensitivity = sens,
-                voiceprintActive = vpActive
+                voiceprintActive = act.bargeInVoiceprintActive,
+                speakerFilterActive = act.speakerFilterActive,
+                speakerFilterSessionBypassed = bypassed
             )
         }
     }
@@ -482,141 +634,257 @@ class VoiceSessionService : Service() {
         )
     }
 
+    private fun handleListeningSvRequest(
+        req: ListeningSpeakerFilter.ListeningSvRequest,
+        scratchBuf: FloatArray
+    ) {
+        try {
+            if (!svWorkerRunning || stopping.get() || hangingUp.get()) return
+            if (!ListeningSpeakerFilter.isListeningEpochStillValid(
+                    requestEpoch = req.epoch,
+                    currentUtteranceEpoch = utteranceEpoch.get(),
+                    pendingCommitEpoch = pendingCommitEpoch.get()
+                )
+            ) {
+                return
+            }
+            val commitInFlight = pendingCommitEpoch.get() == req.epoch
+            val curPhase = _state.value.phase
+            if (!commitInFlight && curPhase != Phase.LISTENING && curPhase != Phase.BUFFERING_SEND) {
+                return
+            }
+            if (!isListeningSpeakerFilterActiveNow()) {
+                return
+            }
+            val engSv = svEngine ?: return
+            val ownerProf = ownerVoiceprintProfile ?: return
+
+            if (req.slot.verdictRef.get()?.verdict == ListeningSpeakerFilter.Verdict.OWNER_CONFIRMED) {
+                return
+            }
+
+            val copied = ListeningSpeakerFilter.readWindowForListening(
+                svRingBuffer = svRingBuffer,
+                scratchBuf = scratchBuf,
+                avgSnrDb = req.avgSnrDb
+            )
+            if (copied < ListeningSpeakerFilter.MIN_VERIFY_SAMPLES) {
+                return
+            }
+
+            val startedNs = System.nanoTime()
+            val emb = try {
+                val windowSlice = if (copied == scratchBuf.size) scratchBuf else scratchBuf.copyOf(copied)
+                try {
+                    runCatching {
+                        engSv.extractEmbedding(windowSlice, ListeningSpeakerFilter.SAMPLE_RATE_HZ)
+                    }.getOrNull()
+                } finally {
+                    if (windowSlice !== scratchBuf) java.util.Arrays.fill(windowSlice, 0f)
+                }
+            } finally {
+                java.util.Arrays.fill(scratchBuf, 0, copied, 0f)
+            }
+            val costMs = (System.nanoTime() - startedNs) / 1_000_000L
+
+            val wasBroken = listeningFilter.circuitBreaker.isBroken()
+            val nowBroken = listeningFilter.circuitBreaker.record(embeddingPresent = emb != null, costMs = costMs)
+            if (emb == null || costMs > ListeningSpeakerFilter.SV_TIMEOUT_THRESHOLD_MS) {
+                DiagLogStore.log(
+                    "Voice",
+                    "listening sv slow/fail epoch=${req.epoch} cost=${costMs}ms embNull=${emb == null} streak=${listeningFilter.circuitBreaker.consecutiveFailureStreak()}"
+                )
+            }
+            if (nowBroken) {
+                if (!wasBroken) {
+                    DiagLogStore.log("Voice", "sv circuit breaker tripped -> Fail-Open & sync speakerFilterActive=false")
+                    syncBargeInGuardUiState()
+                }
+                return
+            }
+            if (emb == null) {
+                listeningFilter.evaluateListeningEmbedding(
+                    request = req,
+                    probeEmbedding = null,
+                    profile = ownerProf
+                )
+                return
+            }
+
+            if (!ListeningSpeakerFilter.isListeningEpochStillValid(
+                    requestEpoch = req.epoch,
+                    currentUtteranceEpoch = utteranceEpoch.get(),
+                    pendingCommitEpoch = pendingCommitEpoch.get()
+                )
+            ) {
+                return
+            }
+
+            val verdict = listeningFilter.evaluateListeningEmbedding(
+                request = req,
+                probeEmbedding = emb,
+                profile = ownerProf
+            )
+            DiagLogStore.log(
+                "Voice",
+                "listening sv epoch=${req.epoch} verdict=${verdict.verdict} score=${if (verdict.score.isFinite()) String.format(Locale.US, "%.2f", verdict.score) else "NaN"} snr=${if (req.avgSnrDb.isFinite()) String.format(Locale.US, "%.1f", req.avgSnrDb) else "NaN"}dB speechMs=${req.speechMs} cost=${costMs}ms"
+            )
+        } catch (t: Throwable) {
+            DiagLogStore.log(
+                "Voice",
+                "listening sv err epoch=${req.epoch}: ${t.javaClass.simpleName}:${t.message?.take(80)}"
+            )
+        } finally {
+            req.complete()
+        }
+    }
+
     private fun startSvWorkerIfNeeded() {
         synchronized(svWakeLock) {
             if (svWorkerRunning && svWorkerThread?.isAlive == true) return
             svWorkerRunning = true
             val th = Thread({
                 val scratchBuf = FloatArray(24_000) // up to 1.5s @ 16kHz, reused zero-alloc
-                var consecutiveTimeouts = 0
                 var lowSnrHits = 0
                 var lastLowSnrTurnGen = -1L
-                while (svWorkerRunning) {
-                    synchronized(svWakeLock) {
-                        while (svWorkerRunning && !svPending.getAndSet(false)) {
-                            try {
-                                svWakeLock.wait(1000L)
-                            } catch (_: InterruptedException) {
-                                break
+                try {
+                    while (svWorkerRunning) {
+                        synchronized(svWakeLock) {
+                            while (svWorkerRunning && !svPending.getAndSet(false)) {
+                                try {
+                                    svWakeLock.wait(1000L)
+                                } catch (_: InterruptedException) {
+                                    break
+                                }
                             }
                         }
-                    }
-                    if (!svWorkerRunning) break
-                    val req = svPendingRequest.getAndSet(null) ?: continue
-                    if (req.turnGen != speakingTurnGen.get() ||
-                        _state.value.phase != Phase.SPEAKING ||
-                        !autoBargeInEnabled ||
-                        !voiceprintEnabledFlag ||
-                        voiceprintCircuitBroken
-                    ) {
-                        continue
-                    }
-                    val engSv = svEngine ?: continue
-                    val ownerProf = ownerVoiceprintProfile ?: continue
-                    if (lastLowSnrTurnGen != req.turnGen) {
-                        lowSnrHits = 0
-                        lastLowSnrTurnGen = req.turnGen
-                    }
-                    val wantMs = if (req.effectiveSnrDb < 15.0f) 1200 else req.profile.voiceprintWindowMs
-                    val wantSamples = ((wantMs * VoiceBargeInConfig.SAMPLE_RATE_HZ) / 1000)
-                        .coerceIn(6_400, scratchBuf.size)
-                    val avail = svRingBuffer.availableSamples()
-                    val copyLen = if (avail >= wantSamples) wantSamples else avail
-                    if (copyLen < 6_400) continue
-                    val copied = svRingBuffer.copyLatestWindow(scratchBuf, copyLen)
-                    if (copied < 6_400) continue
+                        if (!svWorkerRunning) break
 
-                    val startedNs = System.nanoTime()
-                    val emb = try {
-                        val windowSlice = if (copied == scratchBuf.size) scratchBuf else scratchBuf.copyOf(copied)
-                        try {
-                            engSv.extractEmbedding(windowSlice, VoiceBargeInConfig.SAMPLE_RATE_HZ)
-                        } finally {
-                            if (windowSlice !== scratchBuf) java.util.Arrays.fill(windowSlice, 0f)
+                        // 1. Process LISTENING speaker-filter request first (bounded commit waiter may be waiting).
+                        val listeningReq = listeningSvQueue.poll()
+                        if (listeningReq != null) {
+                            handleListeningSvRequest(listeningReq, scratchBuf)
                         }
-                    } finally {
-                        java.util.Arrays.fill(scratchBuf, 0, copied, 0f)
-                    }
-                    val costMs = (System.nanoTime() - startedNs) / 1_000_000L
-                    if (emb == null || costMs > 180L) {
-                        consecutiveTimeouts++
-                        DiagLogStore.log(
-                            "Voice",
-                            "sv slow/fail cost=${costMs}ms embNull=${emb == null} streak=$consecutiveTimeouts"
-                        )
-                        if (consecutiveTimeouts >= 3) {
-                            voiceprintCircuitBroken = true
-                            DiagLogStore.log("Voice", "sv circuit breaker tripped -> fallback to hardened acoustic gate")
-                            syncBargeInGuardUiState()
+
+                        // 2. Process SPEAKING barge-in voiceprint request (serialized on same SV thread).
+                        val req = svPendingRequest.getAndSet(null) ?: continue
+                        if (req.turnGen != speakingTurnGen.get() ||
+                            _state.value.phase != Phase.SPEAKING ||
+                            !isVoiceprintGuardActiveNow()
+                        ) {
+                            continue
+                        }
+                        val engSv = svEngine ?: continue
+                        val ownerProf = ownerVoiceprintProfile ?: continue
+                        if (lastLowSnrTurnGen != req.turnGen) {
+                            lowSnrHits = 0
+                            lastLowSnrTurnGen = req.turnGen
+                        }
+                        val wantMs = if (req.effectiveSnrDb < 15.0f) 1200 else req.profile.voiceprintWindowMs
+                        val wantSamples = ((wantMs * VoiceBargeInConfig.SAMPLE_RATE_HZ) / 1000)
+                            .coerceIn(6_400, scratchBuf.size)
+                        val avail = svRingBuffer.availableSamples()
+                        val copyLen = if (avail >= wantSamples) wantSamples else avail
+                        if (copyLen < 6_400) continue
+                        val copied = svRingBuffer.copyLatestWindow(scratchBuf, copyLen)
+                        if (copied < 6_400) continue
+
+                        val startedNs = System.nanoTime()
+                        val emb = try {
+                            val windowSlice = if (copied == scratchBuf.size) scratchBuf else scratchBuf.copyOf(copied)
+                            try {
+                                engSv.extractEmbedding(windowSlice, VoiceBargeInConfig.SAMPLE_RATE_HZ)
+                            } finally {
+                                if (windowSlice !== scratchBuf) java.util.Arrays.fill(windowSlice, 0f)
+                            }
+                        } finally {
+                            java.util.Arrays.fill(scratchBuf, 0, copied, 0f)
+                        }
+                        val costMs = (System.nanoTime() - startedNs) / 1_000_000L
+                        val wasBroken = listeningFilter.circuitBreaker.isBroken()
+                        val nowBroken = listeningFilter.circuitBreaker.record(embeddingPresent = emb != null, costMs = costMs)
+                        if (emb == null || costMs > ListeningSpeakerFilter.SV_TIMEOUT_THRESHOLD_MS) {
+                            DiagLogStore.log(
+                                "Voice",
+                                "sv slow/fail cost=${costMs}ms embNull=${emb == null} streak=${listeningFilter.circuitBreaker.consecutiveFailureStreak()}"
+                            )
+                        }
+                        if (nowBroken) {
+                            if (!wasBroken) {
+                                DiagLogStore.log("Voice", "sv circuit breaker tripped -> fallback to hardened acoustic gate")
+                                syncBargeInGuardUiState()
+                            }
                             continue
                         }
                         if (emb == null) continue
-                    } else {
-                        consecutiveTimeouts = 0
-                    }
 
-                    // Discard stale inference if playback ended or switched turn during compute.
-                    if (req.turnGen != speakingTurnGen.get() || _state.value.phase != Phase.SPEAKING) {
-                        continue
-                    }
+                        // Discard stale inference if playback ended or switched turn during compute.
+                        if (req.turnGen != speakingTurnGen.get() || _state.value.phase != Phase.SPEAKING) {
+                            continue
+                        }
 
-                    val match = VoiceprintMatcher.evaluateMatch(
-                        probe = emb,
-                        profile = ownerProf,
-                        snrDb = req.effectiveSnrDb,
-                        sensitivity = req.sensitivity,
-                        consecutiveLowSnrHits = lowSnrHits
-                    )
-                    val nowMs = System.currentTimeMillis()
-                    when (match.outcome) {
-                        VoiceprintMatcher.MatchOutcome.MATCHED -> {
-                            lowSnrHits = 0
-                            // Atomically validate turnGen + apply cooldown inside bargeInLock before interrupting.
-                            val fired = performBargeIn(
-                                source = "auto_voiceprint",
-                                preRoll = emptyList(),
-                                eng = engine,
-                                expectedTurnGen = req.turnGen,
-                                onConfirmedInLock = {
-                                    bargeInGate.clearVoiceprintGrayZone()
-                                    bargeInGate.onAutoBargeInFired(nowMs, req.profile)
+                        val match = VoiceprintMatcher.evaluateMatch(
+                            probe = emb,
+                            profile = ownerProf,
+                            snrDb = req.effectiveSnrDb,
+                            sensitivity = req.sensitivity,
+                            consecutiveLowSnrHits = lowSnrHits
+                        )
+                        val nowMs = System.currentTimeMillis()
+                        when (match.outcome) {
+                            VoiceprintMatcher.MatchOutcome.MATCHED -> {
+                                lowSnrHits = 0
+                                // Atomically validate turnGen + apply cooldown + arm 4s single-utterance grace inside bargeInLock.
+                                val fired = performBargeIn(
+                                    source = "auto_voiceprint",
+                                    preRoll = emptyList(),
+                                    eng = engine,
+                                    expectedTurnGen = req.turnGen,
+                                    onConfirmedInLock = {
+                                        bargeInGate.clearVoiceprintGrayZone()
+                                        listeningFilter.onOwnerBargeInConfirmed(nowMs)
+                                        bargeInGate.onAutoBargeInFired(nowMs, req.profile)
+                                    }
+                                )
+                                if (fired) {
+                                    DiagLogStore.log(
+                                        "Voice",
+                                        "sv matched score=${String.format(Locale.US, "%.2f", match.score)} thresh=${String.format(Locale.US, "%.2f", match.effectiveThreshold)} snr=${String.format(Locale.US, "%.1f", req.effectiveSnrDb)}dB cost=${costMs}ms"
+                                    )
                                 }
-                            )
-                            if (fired) {
+                            }
+                            VoiceprintMatcher.MatchOutcome.NEED_SECOND_PASS -> {
+                                lowSnrHits++
+                            }
+                            VoiceprintMatcher.MatchOutcome.REJECTED_GRAY_ZONE -> {
+                                lowSnrHits = 0
+                                val showAntiLockout = bargeInGate.recordVoiceprintGrayZoneRejection(nowMs)
                                 DiagLogStore.log(
                                     "Voice",
-                                    "sv matched score=${String.format(Locale.US, "%.2f", match.score)} thresh=${String.format(Locale.US, "%.2f", match.effectiveThreshold)} snr=${String.format(Locale.US, "%.1f", req.effectiveSnrDb)}dB cost=${costMs}ms"
+                                    "sv gray_zone score=${String.format(Locale.US, "%.2f", match.score)} thresh=${String.format(Locale.US, "%.2f", match.effectiveThreshold)} hint=$showAntiLockout"
                                 )
+                                updateState {
+                                    it.copy(
+                                        lastNoiseOrSpeakerRejectedAtMs = nowMs,
+                                        lastGrayZoneHintAtMs = if (showAntiLockout) nowMs else it.lastGrayZoneHintAtMs
+                                    )
+                                }
                             }
-                        }
-                        VoiceprintMatcher.MatchOutcome.NEED_SECOND_PASS -> {
-                            lowSnrHits++
-                        }
-                        VoiceprintMatcher.MatchOutcome.REJECTED_GRAY_ZONE -> {
-                            lowSnrHits = 0
-                            val showAntiLockout = bargeInGate.recordVoiceprintGrayZoneRejection(nowMs)
-                            DiagLogStore.log(
-                                "Voice",
-                                "sv gray_zone score=${String.format(Locale.US, "%.2f", match.score)} thresh=${String.format(Locale.US, "%.2f", match.effectiveThreshold)} hint=$showAntiLockout"
-                            )
-                            updateState {
-                                it.copy(
-                                    lastNoiseOrSpeakerRejectedAtMs = nowMs,
-                                    lastGrayZoneHintAtMs = if (showAntiLockout) nowMs else it.lastGrayZoneHintAtMs
+                            VoiceprintMatcher.MatchOutcome.REJECTED_OTHER_SPEAKER,
+                            VoiceprintMatcher.MatchOutcome.REJECTED_INVALID -> {
+                                lowSnrHits = 0
+                                bargeInGate.clearVoiceprintGrayZone()
+                                DiagLogStore.log(
+                                    "Voice",
+                                    "sv rejected outcome=${match.outcome} score=${String.format(Locale.US, "%.2f", match.score)} thresh=${String.format(Locale.US, "%.2f", match.effectiveThreshold)}"
                                 )
+                                updateState { it.copy(lastNoiseOrSpeakerRejectedAtMs = nowMs) }
                             }
-                        }
-                        VoiceprintMatcher.MatchOutcome.REJECTED_OTHER_SPEAKER,
-                        VoiceprintMatcher.MatchOutcome.REJECTED_INVALID -> {
-                            lowSnrHits = 0
-                            bargeInGate.clearVoiceprintGrayZone()
-                            DiagLogStore.log(
-                                "Voice",
-                                "sv rejected outcome=${match.outcome} score=${String.format(Locale.US, "%.2f", match.score)} thresh=${String.format(Locale.US, "%.2f", match.effectiveThreshold)}"
-                            )
-                            updateState { it.copy(lastNoiseOrSpeakerRejectedAtMs = nowMs) }
                         }
                     }
+                } finally {
+                    listeningSvQueue.clearAndRelease()
+                    svPendingRequest.set(null)
                 }
             }, "iflyterm-voice-sv")
             th.isDaemon = true
@@ -632,11 +900,16 @@ class VoiceSessionService : Service() {
                 svWorkerRunning = false
                 svPending.set(false)
                 svPendingRequest.set(null)
+                listeningSvQueue.clearAndRelease()
                 th = svWorkerThread
                 svWorkerThread = null
                 svWakeLock.notifyAll()
             }
+            // Release any active utterance slot latch before join so commit gate can never deadlock.
+            listeningFilter.activeUtteranceSvSlot.getAndSet(null)?.completeInFlight()
             runCatching { th?.join(800L) }
+            listeningSvQueue.clearAndRelease()
+            listeningFilter.activeUtteranceSvSlot.getAndSet(null)?.completeInFlight()
             // SPSC producer invariant: only clear ring buffer directly after audio thread has joined;
             // otherwise schedule producer-side reset via svResetPending.
             if (clearRingBuffer) {
@@ -658,10 +931,31 @@ class VoiceSessionService : Service() {
         svReloadJob?.cancel()
         svReloadJob = serviceScope.launch(Dispatchers.IO) {
             val supported = VoicePluginProvider.isSupportedInBuild()
-            if (!supported || !voiceprintEnabledFlag || !autoBargeInEnabled) {
+            val wantedByPrefs = ListeningSpeakerFilter.computeActivationState(
+                supportedInBuild = supported,
+                autoBargeInEnabled = autoBargeInEnabled,
+                voiceprintBargeInEnabled = voiceprintEnabledFlag,
+                voiceprintSpeakerFilterEnabled = speakerFilterEnabledFlag,
+                hasEnrolledProfile = true,
+                svEngineReady = true,
+                speakerFilterSessionBypassed = false,
+                circuitBroken = false
+            ).svEngineWanted
+            val anyEffective = VoiceModelPluginStore.isAnyVoiceprintFeatureEffectivelyActive(this@VoiceSessionService)
+            if (!wantedByPrefs || !anyEffective) {
                 synchronized(svLifecycleLock) {
                     if (!isActive || stopping.get()) return@launch
-                    if (!supported || !voiceprintEnabledFlag || !autoBargeInEnabled) {
+                    val stillWantedCheck = ListeningSpeakerFilter.computeActivationState(
+                        supportedInBuild = VoicePluginProvider.isSupportedInBuild(),
+                        autoBargeInEnabled = autoBargeInEnabled,
+                        voiceprintBargeInEnabled = voiceprintEnabledFlag,
+                        voiceprintSpeakerFilterEnabled = speakerFilterEnabledFlag,
+                        hasEnrolledProfile = true,
+                        svEngineReady = true,
+                        speakerFilterSessionBypassed = false,
+                        circuitBroken = false
+                    ).svEngineWanted && VoiceModelPluginStore.isAnyVoiceprintFeatureEffectivelyActive(this@VoiceSessionService)
+                    if (!stillWantedCheck) {
                         stopSvWorkerAndReleaseEngine(clearRingBuffer = false)
                     }
                 }
@@ -695,8 +989,16 @@ class VoiceSessionService : Service() {
                 val stillWanted = isActive &&
                     !stopping.get() &&
                     _state.value.running &&
-                    voiceprintEnabledFlag &&
-                    autoBargeInEnabled
+                    ListeningSpeakerFilter.computeActivationState(
+                        supportedInBuild = VoicePluginProvider.isSupportedInBuild(),
+                        autoBargeInEnabled = autoBargeInEnabled,
+                        voiceprintBargeInEnabled = voiceprintEnabledFlag,
+                        voiceprintSpeakerFilterEnabled = speakerFilterEnabledFlag,
+                        hasEnrolledProfile = true,
+                        svEngineReady = true,
+                        speakerFilterSessionBypassed = false,
+                        circuitBroken = false
+                    ).svEngineWanted
                 if (!stillWanted) {
                     discardCreated = (created != null)
                 } else {
@@ -710,7 +1012,7 @@ class VoiceSessionService : Service() {
                         }
                         if (svEngine != null) {
                             ownerVoiceprintProfile = profile
-                            voiceprintCircuitBroken = false
+                            listeningFilter.circuitBreaker.reset()
                         }
                     }
                     if (svEngine != null) {
@@ -933,6 +1235,7 @@ class VoiceSessionService : Service() {
     // - utteranceResetPending lets the main thread schedule async ASR/VAD reset on audioThread without JNI blocking.
     private val utteranceCommitLock = Any()
     private val utteranceEpoch = AtomicLong(0L)
+    private val pendingCommitEpoch = AtomicLong(-1L)
     private val pendingMuteFlushEpoch = AtomicLong(-1L)
     private val utteranceResetPending = AtomicBoolean(false)
     @Volatile
@@ -1033,6 +1336,8 @@ class VoiceSessionService : Service() {
         autoBargeInEnabled = VoiceModelPluginStore.isAutoBargeInEnabled(this)
         bargeInSensitivity = VoiceModelPluginStore.getBargeInSensitivity(this)
         voiceprintEnabledFlag = VoiceModelPluginStore.isVoiceprintEnabled(this)
+        speakerFilterEnabledFlag = VoiceModelPluginStore.isVoiceprintSpeakerFilterEnabled(this)
+        speakerIgnoreToneEnabledFlag = VoiceModelPluginStore.isVoiceprintIgnoreToneEnabled(this)
         drivingBlindModeFlag = VoiceModelPluginStore.isDrivingBlindMode(this)
         mutedSpeechReminderEnabled = VoiceModelPluginStore.isMutedSpeechReminderEnabled(this)
         navFilterMode = VoiceModelPluginStore.getNavFilterMode(this)
@@ -1066,6 +1371,9 @@ class VoiceSessionService : Service() {
             ACTION_PAUSE_DISPATCH_COUNTDOWN -> handlePauseDispatchCountdown()
             ACTION_UPDATE_DISPATCH_PROMPT -> handleUpdateDispatchPrompt(intent.getStringExtra(EXTRA_PROMPT_TEXT).orEmpty())
             ACTION_SAVE_DISPATCH_TO_DRAFT -> handleSaveDispatchToDraft(intent.getStringExtra(EXTRA_PROMPT_TEXT).orEmpty())
+            ACTION_TOGGLE_SPEAKER_FILTER_BYPASS -> handleToggleSpeakerFilterBypass(
+                intent.getBooleanExtra(EXTRA_BYPASS, true)
+            )
             ACTION_SEND_NOW -> handleManualSendNow()
             ACTION_REFRESH_PREFS -> {
                 val name = VoiceModelPluginStore.getAssistantName(this)
@@ -1074,11 +1382,21 @@ class VoiceSessionService : Service() {
                 autoBargeInEnabled = VoiceModelPluginStore.isAutoBargeInEnabled(this)
                 bargeInSensitivity = VoiceModelPluginStore.getBargeInSensitivity(this)
                 voiceprintEnabledFlag = VoiceModelPluginStore.isVoiceprintEnabled(this)
+                speakerFilterEnabledFlag = VoiceModelPluginStore.isVoiceprintSpeakerFilterEnabled(this)
+                speakerIgnoreToneEnabledFlag = VoiceModelPluginStore.isVoiceprintIgnoreToneEnabled(this)
                 drivingBlindModeFlag = VoiceModelPluginStore.isDrivingBlindMode(this)
                 VoiceprintStore.invalidateMemoryCache()
+                listeningFilter.onPrefsRefreshed()
                 if (!autoBargeInEnabled) {
                     bargeInGate.requestResetFromAnyThread()
-                    svResetPending.set(true)
+                }
+                svResetPending.set(true)
+                listeningSvQueue.clearAndRelease()
+                updateState {
+                    it.copy(
+                        speakerFilterSessionBypassed = false,
+                        consecutiveSpeakerIgnoreCount = 0
+                    )
                 }
                 reloadSpeakerVerifierAsync()
                 syncBargeInGuardUiState()
@@ -1233,8 +1551,10 @@ class VoiceSessionService : Service() {
         autoBargeInEnabled = VoiceModelPluginStore.isAutoBargeInEnabled(this)
         bargeInSensitivity = VoiceModelPluginStore.getBargeInSensitivity(this)
         voiceprintEnabledFlag = VoiceModelPluginStore.isVoiceprintEnabled(this)
+        speakerFilterEnabledFlag = VoiceModelPluginStore.isVoiceprintSpeakerFilterEnabled(this)
+        speakerIgnoreToneEnabledFlag = VoiceModelPluginStore.isVoiceprintIgnoreToneEnabled(this)
         drivingBlindModeFlag = VoiceModelPluginStore.isDrivingBlindMode(this)
-        voiceprintCircuitBroken = false
+        listeningFilter.circuitBreaker.reset()
         mutedSpeechReminderEnabled = VoiceModelPluginStore.isMutedSpeechReminderEnabled(this)
         navFilterMode = VoiceModelPluginStore.getNavFilterMode(this)
         perfTraceEnabled = VoiceModelPluginStore.isPerfTraceEnabled(this)
@@ -1278,6 +1598,9 @@ class VoiceSessionService : Service() {
                     announcedPushKeys.clear()
                     pendingPushQueue.clear()
                 }
+                listeningFilter.clearConsecutiveIgnores()
+                svResetPending.set(true)
+                listeningSvQueue.clearAndRelease()
                 updateState {
                     it.copy(
                         assistantName = assistantName,
@@ -1291,6 +1614,7 @@ class VoiceSessionService : Service() {
                         entries = emptyList(),
                         pendingDispatch = null,
                         revokeCountdownMs = 0L,
+                        consecutiveSpeakerIgnoreCount = 0,
                         phase = Phase.LISTENING,
                         statusHint = "已切换到会话：${focusTitle.ifBlank { "#$focusWtPid" }}"
                     )
@@ -1332,6 +1656,9 @@ class VoiceSessionService : Service() {
         stopping.set(false)
         micMutedFlag = false
         resetAssistantTurnTracking(clearPendingInterrupted = true)
+        listeningFilter.onCallEnded()
+        ignoreTonePlayer.resetForNewCall()
+        svResetPending.set(true)
 
         app.setVoiceSessionActive(true)
         SoundEffectManager.setVoiceCallSuppressed(true)
@@ -1350,6 +1677,11 @@ class VoiceSessionService : Service() {
                 startedAtMs = System.currentTimeMillis(),
                 speakerOn = true,
                 statusHint = "正在唤醒 $assistantName...",
+                speakerFilterActive = false,
+                speakerFilterSessionBypassed = false,
+                speakerIgnoredEventSeq = prev.speakerIgnoredEventSeq,
+                lastSpeakerIgnoredAtMs = 0L,
+                consecutiveSpeakerIgnoreCount = 0,
                 handoffDraftSeq = prev.handoffDraftSeq,
                 handoffDraftHostId = prev.handoffDraftHostId,
                 handoffDraftHostEpoch = prev.handoffDraftHostEpoch,
@@ -1522,6 +1854,35 @@ class VoiceSessionService : Service() {
         }
     }
 
+    private fun handleToggleSpeakerFilterBypass(bypass: Boolean) {
+        if (hangingUp.get() || stopping.get() || !_state.value.running) return
+        lastVoiceActivityAtMs = System.currentTimeMillis()
+        listeningFilter.setSessionBypassed(bypass)
+        listeningFilter.clearConsecutiveIgnores()
+        svResetPending.set(true)
+        if (bypass) {
+            listeningSvQueue.clearAndRelease()
+        }
+        val act = currentVoiceprintActivation()
+        DiagLogStore.log(
+            "Voice",
+            "speaker_filter session bypass=$bypass active=${act.speakerFilterActive}"
+        )
+        updateState { cur ->
+            val nextHint = if (cur.phase == Phase.LISTENING && !cur.micMuted) {
+                if (bypass) "本次通话已暂停仅本人收音" else "已恢复仅本人收音"
+            } else {
+                cur.statusHint
+            }
+            cur.copy(
+                speakerFilterSessionBypassed = bypass,
+                speakerFilterActive = act.speakerFilterActive,
+                consecutiveSpeakerIgnoreCount = 0,
+                statusHint = nextHint
+            )
+        }
+    }
+
     private fun handleUnmuteMicOnly() {
         if (hangingUp.get() || stopping.get() || !_state.value.running || !micMutedFlag) return
         handleTogglePause()
@@ -1600,6 +1961,8 @@ class VoiceSessionService : Service() {
             micMutedFlag = true
             utteranceEpoch.incrementAndGet()
             utteranceResetPending.set(true)
+            svResetPending.set(true)
+            listeningSvQueue.clearAndRelease()
             resetUtterancePerfCounters()
             latestPartial = ""
             lastSpeechAtMs = 0L
@@ -1645,6 +2008,8 @@ class VoiceSessionService : Service() {
                 pendingMuteFlushEpoch.set(-1L)
                 utteranceEpoch.incrementAndGet()
                 utteranceResetPending.set(true)
+                svResetPending.set(true)
+                listeningSvQueue.clearAndRelease()
                 resetUtterancePerfCounters()
                 latestPartial = ""
                 lastSpeechAtMs = 0L
@@ -3009,6 +3374,8 @@ class VoiceSessionService : Service() {
             utteranceResetPending.set(false)
             synchronized(utteranceCommitLock) {
                 utteranceEpoch.incrementAndGet()
+                svResetPending.set(true)
+                listeningSvQueue.clearAndRelease()
                 eng?.resetUtterance()
                 latestPartial = ""
                 bufferStartedAtMs = 0L
@@ -3119,6 +3486,7 @@ class VoiceSessionService : Service() {
             val preRollBuf = ArrayDeque<FloatArray>(BARGE_IN_PREROLL_FRAMES + 2)
             var mutedSpeechFrames = 0
             var wasSpeaking = false
+            var listeningNeedsReset = true
             try {
                 while (recording.get()) {
                     val read = try {
@@ -3142,11 +3510,14 @@ class VoiceSessionService : Service() {
                         phase == Phase.IDLE
                     ) {
                         val resetRequested = svResetPending.getAndSet(false)
-                        if (wasSpeaking || resetRequested) {
+                        if (wasSpeaking || resetRequested || !listeningNeedsReset) {
                             wasSpeaking = false
+                            listeningNeedsReset = true
                             speakingTurnGen.incrementAndGet()
                             bargeInGate.resetForPlayback()
                             svRingBuffer.clearAndZero()
+                            listeningSvQueue.clearAndRelease()
+                            listeningFilter.resetUtteranceState(-1L)
                         }
                         bargeInSpeechFrames = 0
                         mutedSpeechFrames = 0
@@ -3159,6 +3530,7 @@ class VoiceSessionService : Service() {
                     }
                     if (hasPendingMuteFlush()) {
                         consumeMuteFlushIfPending(engine)
+                        listeningNeedsReset = true
                         bargeInSpeechFrames = 0
                         mutedSpeechFrames = 0
                         preRollBuf.clear()
@@ -3169,14 +3541,18 @@ class VoiceSessionService : Service() {
                         synchronized(utteranceCommitLock) {
                             engine?.resetUtterance()
                         }
+                        listeningNeedsReset = true
                     }
                     if (micMutedFlag) {
                         val resetRequested = svResetPending.getAndSet(false)
-                        if (wasSpeaking || resetRequested) {
+                        if (wasSpeaking || resetRequested || !listeningNeedsReset) {
                             wasSpeaking = false
+                            listeningNeedsReset = true
                             speakingTurnGen.incrementAndGet()
                             bargeInGate.resetForPlayback()
                             svRingBuffer.clearAndZero()
+                            listeningSvQueue.clearAndRelease()
+                            listeningFilter.resetUtteranceState(-1L)
                         }
                         bargeInSpeechFrames = 0
                         preRollBuf.clear()
@@ -3238,9 +3614,12 @@ class VoiceSessionService : Service() {
                         val resetRequested = svResetPending.getAndSet(false)
                         if (!wasSpeaking || resetRequested) {
                             wasSpeaking = true
+                            listeningNeedsReset = true
                             speakingTurnGen.incrementAndGet()
                             bargeInGate.resetForPlayback()
                             svRingBuffer.clearAndZero()
+                            listeningSvQueue.clearAndRelease()
+                            listeningFilter.resetUtteranceState(-1L)
                             preRollBuf.clear()
                         }
                         bargeInSpeechFrames = 0
@@ -3272,9 +3651,12 @@ class VoiceSessionService : Service() {
                         val resetRequested = svResetPending.getAndSet(false)
                         if (!wasSpeaking || resetRequested) {
                             wasSpeaking = true
+                            listeningNeedsReset = true
                             speakingTurnGen.incrementAndGet()
                             bargeInGate.resetForPlayback()
                             svRingBuffer.clearAndZero()
+                            listeningSvQueue.clearAndRelease()
+                            listeningFilter.resetUtteranceState(-1L)
                             preRollBuf.clear()
                         }
                         // Priority 2: Total switch OFF -> strict 0-overhead short-circuit (0 VAD / 0 SV / 0 preRoll).
@@ -3365,6 +3747,7 @@ class VoiceSessionService : Service() {
                     }
                     if (wasSpeaking) {
                         wasSpeaking = false
+                        listeningNeedsReset = true
                         speakingTurnGen.incrementAndGet()
                         bargeInGate.resetForPlayback()
                         svRingBuffer.clearAndZero()
@@ -3373,12 +3756,38 @@ class VoiceSessionService : Service() {
                     preRollBuf.clear()
 
                     if (phase == Phase.THINKING) {
+                        val resetRequested = svResetPending.getAndSet(false)
+                        if (resetRequested || !listeningNeedsReset) {
+                            listeningNeedsReset = true
+                            svRingBuffer.clearAndZero()
+                            listeningSvQueue.clearAndRelease()
+                            listeningFilter.resetUtteranceState(-1L)
+                        }
                         publishLiveMicLevel(0f)
                         continue
                     }
 
-                    // Ignore trailing loudspeaker reverberation right after playback stops.
-                    if (System.currentTimeMillis() < echoGuardUntilMs) {
+                    // Ignore trailing loudspeaker reverberation right after playback stops,
+                    // while still completing any pending SPSC producer-side reset cleanly.
+                    val nowBeforeFeed = System.currentTimeMillis()
+                    if (nowBeforeFeed < echoGuardUntilMs) {
+                        val forceGuardReset = svResetPending.getAndSet(false) || listeningNeedsReset
+                        if (forceGuardReset) {
+                            listeningNeedsReset = false
+                            listeningFilter.onListeningAudioFrame(
+                                epoch = utteranceEpoch.get(),
+                                forceReset = true,
+                                samples = samples,
+                                length = samples.size,
+                                speechDetected = false,
+                                partialTextBlank = true,
+                                inBufferingSend = false,
+                                nowMs = nowBeforeFeed,
+                                echoGuardUntilMs = echoGuardUntilMs,
+                                svRingBuffer = svRingBuffer,
+                                filterActive = false
+                            )
+                        }
                         publishLiveMicLevel(0f)
                         continue
                     }
@@ -3431,6 +3840,29 @@ class VoiceSessionService : Service() {
                         }
                     }
 
+                    // SPSC single-producer listening speaker filter frame feed (6-frame pre-VAD lookback,
+                    // 10ms splice fade-in, independent listeningNoiseTracker, 1500ms empty-ASR reset).
+                    val forceListeningReset = svResetPending.getAndSet(false) || listeningNeedsReset
+                    listeningNeedsReset = false
+                    val listeningFrameRes = listeningFilter.onListeningAudioFrame(
+                        epoch = utteranceEpoch.get(),
+                        forceReset = forceListeningReset,
+                        samples = samples,
+                        length = samples.size,
+                        speechDetected = feed.speechDetected,
+                        partialTextBlank = latestPartial.isBlank() && feed.partialText.isBlank(),
+                        inBufferingSend = (_state.value.phase == Phase.BUFFERING_SEND) || (bufferStartedAtMs != 0L),
+                        nowMs = now,
+                        echoGuardUntilMs = echoGuardUntilMs,
+                        svRingBuffer = svRingBuffer,
+                        filterActive = isListeningSpeakerFilterActiveNow()
+                    )
+                    listeningFrameRes.dispatchRequest?.let { req ->
+                        listeningSvQueue.offerReplacing(req)
+                        svPending.set(true)
+                        synchronized(svWakeLock) { svWakeLock.notify() }
+                    }
+
                     if (feed.speechDetected || textChanged) {
                         lastSpeechAtMs = now
                         if (bufferStartedAtMs != 0L) {
@@ -3468,9 +3900,10 @@ class VoiceSessionService : Service() {
 
                     val manualTail = currentMode == "brainstorm" && VoiceTurnController.hasManualSendTail(latestPartial)
                     if ((forceSendRequested || manualTail) && latestPartial.isNotBlank()) {
+                        val explicitManualSend = forceSendRequested
                         forceSendRequested = false
                         if (!micMutedFlag) {
-                            commitCurrentUtterance(eng)
+                            commitCurrentUtterance(eng, bypassSpeakerFilter = explicitManualSend)
                         }
                         continue
                     }
@@ -3591,12 +4024,14 @@ class VoiceSessionService : Service() {
     private fun commitCurrentUtterance(
         eng: VoicePluginEngine,
         allowWhileMuted: Boolean = false,
-        expectedEpoch: Long = -1L
+        expectedEpoch: Long = -1L,
+        bypassSpeakerFilter: Boolean = false
     ) {
         var finalText = ""
         var perfSnap: UtterancePerfSnapshot? = null
         var aborted = false
         var needSettleOnAbort = false
+        var committedEpoch = -1L
         synchronized(utteranceCommitLock) {
             if (hangingUp.get() || stopping.get()) {
                 aborted = true
@@ -3612,6 +4047,10 @@ class VoiceSessionService : Service() {
                 if ((curPhase != Phase.LISTENING && curPhase != Phase.BUFFERING_SEND) || (!hadSpeech && !allowWhileMuted)) {
                     aborted = true
                 } else {
+                    // Snapshot committedEpoch BEFORE incrementing utteranceEpoch so in-flight SV
+                    // inference for this utterance remains valid during the bounded <=80ms gate wait.
+                    committedEpoch = utteranceEpoch.get()
+                    pendingCommitEpoch.set(committedEpoch)
                     // Claim this utterance atomically so concurrent EOU and mute-flush can never double-commit.
                     utteranceEpoch.incrementAndGet()
                     pendingMuteFlushEpoch.set(-1L)
@@ -3654,121 +4093,182 @@ class VoiceSessionService : Service() {
             }
             return
         }
-        updateState { it.copy(livePartialText = "", commitBufferProgress = 0f) }
-        if (finalText.isEmpty()) {
-            bargeInGate.onSuspectedFalseTriggerBackoff(System.currentTimeMillis())
-            clearAbortedMuteFlushUi()
-            return
-        }
-
-        // Highest priority: strict anchored local hangup command (P1-3).
-        // Even if a pendingDispatch exists, hang up gracefully and save pendingDispatch.prompt to draft
-        // without ever sending the hangup command to the LLM.
-        val assistantName = _state.value.assistantName.ifBlank { VoiceModelPluginStore.getAssistantName(this) }
-        if (VoiceTurnController.matchesHangupCommand(finalText, assistantName)) {
-            appendEntry("user", finalText)
-            initiateLocalFastHangup()
-            return
-        }
-
-        // Immediate stop-broadcast fast path ("打断" / "别念了" / "停"): stop playback & in-flight SSE cleanly without sending noise to LLM.
-        if (VoiceTurnController.matchesStopSpeakingCommand(finalText, assistantName)) {
-            activeTurnPerfRef.getAndSet(null)?.finishAndReport("barge_in")
-            interruptPlaybackAndUpstream()
-            resetAssistantTurnTracking(clearPendingInterrupted = false)
-            updateState {
-                it.copy(
-                    phase = Phase.LISTENING,
-                    statusHint = if (micMutedFlag) "麦已静音 · 已停止播报" else "已停止播报"
-                )
-            }
-            updateNotification(if (micMutedFlag) "麦已静音 · 播报正常" else "聆听中 · 已停止播报")
-            return
-        }
-
-        // Pure voice dispatch confirmation/cancel whenever a NON-EXPIRED pending draft exists
-        // (no screen tap or short-code memorization required during a voice call!).
-        val rawPending = _state.value.pendingDispatch
-        val pending = if (rawPending != null && rawPending.expiresAtMs > 0L && System.currentTimeMillis() > rawPending.expiresAtMs) {
-            updateState { it.copy(pendingDispatch = null, revokeCountdownMs = 0L) }
-            null
-        } else {
-            rawPending
-        }
-        val askedToSend = lastAssistantAskedToSend()
-        if (pending != null) {
-            if (VoiceTurnController.matchesCancelCommand(finalText)) {
-                appendEntry("user", finalText)
-                cancelPendingDispatch("已语音取消派发")
-                speakQuickPrompt("好的，已经取消了。")
+        try {
+            updateState { it.copy(livePartialText = "", commitBufferProgress = 0f) }
+            if (finalText.isEmpty()) {
+                bargeInGate.onSuspectedFalseTriggerBackoff(System.currentTimeMillis())
+                clearAbortedMuteFlushUi()
                 return
             }
-            if (VoiceTurnController.matchesNaturalVoiceDispatchConfirm(finalText)) {
+
+            // Highest priority (F4): strict anchored local hangup command (P1-3).
+            // Even if a pendingDispatch exists, hang up gracefully and save pendingDispatch.prompt to draft
+            // without ever sending the hangup command to the LLM.
+            val assistantName = _state.value.assistantName.ifBlank { VoiceModelPluginStore.getAssistantName(this) }
+            if (VoiceTurnController.matchesHangupCommand(finalText, assistantName)) {
                 appendEntry("user", finalText)
-                // User already reviewed the draft and gave an explicit send command: dispatch immediately without extra nagging.
-                if (!confirmPendingDispatchNow(enqueueIfBusy = true)) {
-                    clearAbortedMuteFlushUi()
+                initiateLocalFastHangup()
+                return
+            }
+
+            // Immediate stop-broadcast fast path (F4): ("打断" / "别念了" / "停")
+            // Stop playback & in-flight SSE cleanly without sending noise to LLM.
+            if (VoiceTurnController.matchesStopSpeakingCommand(finalText, assistantName)) {
+                activeTurnPerfRef.getAndSet(null)?.finishAndReport("barge_in")
+                interruptPlaybackAndUpstream()
+                resetAssistantTurnTracking(clearPendingInterrupted = false)
+                updateState {
+                    it.copy(
+                        phase = Phase.LISTENING,
+                        statusHint = if (micMutedFlag) "麦已静音 · 已停止播报" else "已停止播报"
+                    )
+                }
+                updateNotification(if (micMutedFlag) "麦已静音 · 播报正常" else "聆听中 · 已停止播报")
+                return
+            }
+
+            // On-device Listening Speaker Verification Gate (bounded <=80ms wait, Fail-Open by default).
+            val nowGateMs = System.currentTimeMillis()
+            val gateDecision = listeningFilter.evaluateCommitGate(
+                committedEpoch = committedEpoch,
+                nowMs = nowGateMs,
+                filterActive = isListeningSpeakerFilterActiveNow(),
+                sessionBypassed = listeningFilter.isSessionBypassed(),
+                bypassSpeakerFilter = bypassSpeakerFilter,
+                isSafetyControlCommand = false,
+                circuitBroken = listeningFilter.circuitBreaker.isBroken(),
+                waitTimeoutMs = ListeningSpeakerFilter.COMMIT_WAIT_TIMEOUT_MS
+            )
+            pendingCommitEpoch.compareAndSet(committedEpoch, -1L)
+            if (gateDecision.verdict == ListeningSpeakerFilter.Verdict.OWNER_CONFIRMED) {
+                updateState { cur ->
+                    if (cur.consecutiveSpeakerIgnoreCount != 0) {
+                        cur.copy(consecutiveSpeakerIgnoreCount = 0)
+                    } else {
+                        cur
+                    }
+                }
+            }
+            if (gateDecision.shouldReject) {
+                svResetPending.set(true)
+                bargeInGate.onSuspectedFalseTriggerBackoff(nowGateMs)
+                val nextSeq = speakerIgnoredEventSeqCounter.incrementAndGet()
+                DiagLogStore.log(
+                    "Voice",
+                    "speaker_filter rejected epoch=$committedEpoch score=${if (gateDecision.score.isFinite()) String.format(Locale.US, "%.2f", gateDecision.score) else "NaN"} snr=${if (gateDecision.avgSnrDb.isFinite()) String.format(Locale.US, "%.1f", gateDecision.avgSnrDb) else "NaN"}dB speechMs=${gateDecision.speechMs} streak=${gateDecision.consecutiveIgnoreCount} seq=$nextSeq chars=${finalText.length}"
+                )
+                updateState {
+                    it.copy(
+                        speakerIgnoredEventSeq = nextSeq,
+                        lastSpeakerIgnoredAtMs = nowGateMs,
+                        consecutiveSpeakerIgnoreCount = gateDecision.consecutiveIgnoreCount
+                    )
+                }
+                clearAbortedMuteFlushUi()
+                val toneDecision = listeningFilter.ignoreToneGuard.tryAcquirePlay(
+                    nowMs = nowGateMs,
+                    ignoreToneEnabled = speakerIgnoreToneEnabledFlag,
+                    audioFocusLost = audioFocusLost,
+                    micMuted = micMutedFlag,
+                    isListeningPhase = !allowWhileMuted &&
+                        !stopping.get() &&
+                        !hangingUp.get() &&
+                        _state.value.phase == Phase.LISTENING,
+                    currentEchoGuardUntilMs = echoGuardUntilMs
+                )
+                if (toneDecision.shouldPlay) {
+                    echoGuardUntilMs = toneDecision.nextEchoGuardUntilMs
+                    ignoreTonePlayer.playAsync(serviceScope)
                 }
                 return
             }
-        } else if (!askedToSend &&
-            VoiceModelPluginStore.getEngineMode(this) != VoiceModelPluginStore.ENGINE_DIRECT_MAIN &&
-            VoiceTurnController.matchesSingleCharPendingConfirm(finalText)
-        ) {
-            // Guard against race where pendingDispatch expired (and assistant did NOT just ask "要发吗")
-            // right before bare single-char "发" committed (concierge mode only).
-            updateState {
-                it.copy(
-                    phase = Phase.LISTENING,
-                    statusHint = if (micMutedFlag) "麦已静音 · 当前没有待确认的派发草稿" else "当前没有待确认的派发草稿"
-                )
-            }
-            updateNotification(if (micMutedFlag) "麦已静音 · 持续播报主会话新回复" else "聆听中 · 麦克风收音中")
-            drainNextPendingPushIfIdle()
-            return
-        }
 
-        // Driving navigation & ambient interference gate (does not alter on-device streaming ASR).
-        val navMode = navFilterMode
-        if (navMode != VoiceModelPluginStore.NAV_FILTER_OFF &&
-            VoiceTurnController.isLikelyNavigationPrompt(finalText, assistantName)
-        ) {
-            bargeInGate.onSuspectedFalseTriggerBackoff(System.currentTimeMillis())
-            DiagLogStore.log("Voice", "filtered navigation prompt: ${finalText.take(40)}")
-            updateState {
-                it.copy(
-                    phase = Phase.LISTENING,
-                    statusHint = if (micMutedFlag) "麦已静音 · 已过滤导航播报" else "已过滤导航播报"
-                )
+            // Pure voice dispatch confirmation/cancel whenever a NON-EXPIRED pending draft exists
+            // (no screen tap or short-code memorization required during a voice call!).
+            val rawPending = _state.value.pendingDispatch
+            val pending = if (rawPending != null && rawPending.expiresAtMs > 0L && System.currentTimeMillis() > rawPending.expiresAtMs) {
+                updateState { it.copy(pendingDispatch = null, revokeCountdownMs = 0L) }
+                null
+            } else {
+                rawPending
             }
-            updateNotification(if (micMutedFlag) "麦已静音 · 持续播报主会话新回复" else "聆听中 · 麦克风收音中")
-            drainNextPendingPushIfIdle()
-            return
-        }
-        if (navMode == VoiceModelPluginStore.NAV_FILTER_WAKE_WORD &&
-            !VoiceTurnController.passesDrivingWakeWordGate(finalText, assistantName, pending != null || askedToSend)
-        ) {
-            bargeInGate.onSuspectedFalseTriggerBackoff(System.currentTimeMillis())
-            DiagLogStore.log("Voice", "driving wake-word gate ignored: ${finalText.take(40)}")
-            updateState {
-                it.copy(
-                    phase = Phase.LISTENING,
-                    statusHint = if (micMutedFlag) "麦已静音 · 驾驶严控未命中唤醒词" else "驾驶严控：请带「$assistantName」开口"
-                )
+            val askedToSend = lastAssistantAskedToSend()
+            if (pending != null) {
+                if (VoiceTurnController.matchesCancelCommand(finalText)) {
+                    appendEntry("user", finalText)
+                    cancelPendingDispatch("已语音取消派发")
+                    speakQuickPrompt("好的，已经取消了。")
+                    return
+                }
+                if (VoiceTurnController.matchesNaturalVoiceDispatchConfirm(finalText)) {
+                    appendEntry("user", finalText)
+                    // User already reviewed the draft and gave an explicit send command: dispatch immediately without extra nagging.
+                    if (!confirmPendingDispatchNow(enqueueIfBusy = true)) {
+                        clearAbortedMuteFlushUi()
+                    }
+                    return
+                }
+            } else if (!askedToSend &&
+                VoiceModelPluginStore.getEngineMode(this) != VoiceModelPluginStore.ENGINE_DIRECT_MAIN &&
+                VoiceTurnController.matchesSingleCharPendingConfirm(finalText)
+            ) {
+                // Guard against race where pendingDispatch expired (and assistant did NOT just ask "要发吗")
+                // right before bare single-char "发" committed (concierge mode only).
+                updateState {
+                    it.copy(
+                        phase = Phase.LISTENING,
+                        statusHint = if (micMutedFlag) "麦已静音 · 当前没有待确认的派发草稿" else "当前没有待确认的派发草稿"
+                    )
+                }
+                updateNotification(if (micMutedFlag) "麦已静音 · 持续播报主会话新回复" else "聆听中 · 麦克风收音中")
+                drainNextPendingPushIfIdle()
+                return
             }
-            updateNotification(if (micMutedFlag) "麦已静音 · 持续播报主会话新回复" else "聆听中 · 麦克风收音中")
-            drainNextPendingPushIfIdle()
-            return
-        }
 
-        bargeInGate.clearPendingFalseTriggerWindow()
-        val turnId = "t_" + UUID.randomUUID().toString().replace("-", "").take(10)
-        appendEntry("user", finalText)
-        if (_state.value.offlineFallbackActive) {
-            persistOfflineUtteranceToLocalDraft(finalText)
-            return
+            // Driving navigation & ambient interference gate (does not alter on-device streaming ASR).
+            val navMode = navFilterMode
+            if (navMode != VoiceModelPluginStore.NAV_FILTER_OFF &&
+                VoiceTurnController.isLikelyNavigationPrompt(finalText, assistantName)
+            ) {
+                bargeInGate.onSuspectedFalseTriggerBackoff(System.currentTimeMillis())
+                DiagLogStore.log("Voice", "filtered navigation prompt: ${finalText.take(40)}")
+                updateState {
+                    it.copy(
+                        phase = Phase.LISTENING,
+                        statusHint = if (micMutedFlag) "麦已静音 · 已过滤导航播报" else "已过滤导航播报"
+                    )
+                }
+                updateNotification(if (micMutedFlag) "麦已静音 · 持续播报主会话新回复" else "聆听中 · 麦克风收音中")
+                drainNextPendingPushIfIdle()
+                return
+            }
+            if (navMode == VoiceModelPluginStore.NAV_FILTER_WAKE_WORD &&
+                !VoiceTurnController.passesDrivingWakeWordGate(finalText, assistantName, pending != null || askedToSend)
+            ) {
+                bargeInGate.onSuspectedFalseTriggerBackoff(System.currentTimeMillis())
+                DiagLogStore.log("Voice", "driving wake-word gate ignored: ${finalText.take(40)}")
+                updateState {
+                    it.copy(
+                        phase = Phase.LISTENING,
+                        statusHint = if (micMutedFlag) "麦已静音 · 驾驶严控未命中唤醒词" else "驾驶严控：请带「$assistantName」开口"
+                    )
+                }
+                updateNotification(if (micMutedFlag) "麦已静音 · 持续播报主会话新回复" else "聆听中 · 麦克风收音中")
+                drainNextPendingPushIfIdle()
+                return
+            }
+
+            bargeInGate.clearPendingFalseTriggerWindow()
+            val turnId = "t_" + UUID.randomUUID().toString().replace("-", "").take(10)
+            appendEntry("user", finalText)
+            if (_state.value.offlineFallbackActive) {
+                persistOfflineUtteranceToLocalDraft(finalText)
+                return
+            }
+            sendTurnToConcierge(finalText, turnId, allowAutoRetry = true, perfSnap = perfSnap, askedToSendBeforeTurn = askedToSend)
+        } finally {
+            pendingCommitEpoch.compareAndSet(committedEpoch, -1L)
         }
-        sendTurnToConcierge(finalText, turnId, allowAutoRetry = true, perfSnap = perfSnap, askedToSendBeforeTurn = askedToSend)
     }
 
     private fun persistOfflineUtteranceToLocalDraft(spokenText: String) {
@@ -4954,6 +5454,8 @@ class VoiceSessionService : Service() {
         utteranceResetPending.set(false)
         synchronized(utteranceCommitLock) {
             utteranceEpoch.incrementAndGet()
+            svResetPending.set(true)
+            listeningSvQueue.clearAndRelease()
             engine?.resetUtterance()
             resetUtterancePerfCounters()
             latestPartial = ""
@@ -5270,6 +5772,9 @@ class VoiceSessionService : Service() {
             announcedPushKeys.clear()
             pendingPushQueue.clear()
         }
+        listeningFilter.clearConsecutiveIgnores()
+        svResetPending.set(true)
+        listeningSvQueue.clearAndRelease()
         if (prevVoiceSid.isNotBlank() && prevHostId.isNotBlank()) {
             app.deleteVoiceSessionAsync(prevVoiceSid, io.qzz.ifly.agychat.HostTag(prevHostId, prevHostEpoch))
         }
@@ -5289,7 +5794,8 @@ class VoiceSessionService : Service() {
                 voiceSessionId = voiceSessionId,
                 entries = emptyList(),
                 pendingDispatch = null,
-                revokeCountdownMs = 0L
+                revokeCountdownMs = 0L,
+                consecutiveSpeakerIgnoreCount = 0
             )
         }
 
@@ -5679,7 +6185,12 @@ class VoiceSessionService : Service() {
         val rawPartial = flushedOnStop.ifBlank {
             snapBeforeStop.livePartialText.trim().ifBlank { latestPartial.trim() }
         }
-        val usablePartial = if (rawPartial.isNotEmpty() && !VoiceTurnController.matchesHangupCommand(rawPartial, assistantName)) {
+        // Hangup draft guard: never persist a bystander's rejected partial into ChatSessionStore.
+        val currentEpochRejected = listeningFilter.isEpochRejectedOtherSpeaker(utteranceEpoch.get())
+        val usablePartial = if (!currentEpochRejected &&
+            rawPartial.isNotEmpty() &&
+            !VoiceTurnController.matchesHangupCommand(rawPartial, assistantName)
+        ) {
             rawPartial
         } else ""
         val unsentDraft = pendingPrompt.ifBlank { usablePartial }
@@ -5707,6 +6218,8 @@ class VoiceSessionService : Service() {
         svReloadJob?.cancel()
         svReloadJob = null
         stopSvWorkerAndReleaseEngine(clearRingBuffer = true)
+        listeningFilter.onCallEnded()
+        ignoreTonePlayer.release()
         SoundEffectManager.setVoiceCallSuppressed(false)
         AgyChatApp.instance.setVoiceSessionActive(false)
         legacyScoTimeoutJob?.cancel()
@@ -5730,6 +6243,12 @@ class VoiceSessionService : Service() {
                 micLevel = 0f,
                 livePartialText = "",
                 commitBufferProgress = 0f,
+                voiceprintActive = false,
+                speakerFilterActive = false,
+                speakerFilterSessionBypassed = false,
+                speakerIgnoredEventSeq = prev.speakerIgnoredEventSeq,
+                lastSpeakerIgnoredAtMs = 0L,
+                consecutiveSpeakerIgnoreCount = 0,
                 bluetoothScoActive = false,
                 audioOutputRoute = AudioOutputRoute.SPEAKER,
                 audioInputRoute = AudioInputRoute.PHONE_MIC,
@@ -5754,6 +6273,7 @@ class VoiceSessionService : Service() {
 
     override fun onDestroy() {
         stopSessionAndSelf()
+        ignoreTonePlayer.release()
         releaseMediaSession()
         ttsWorkerJob?.cancel()
         ttsChannel.close()

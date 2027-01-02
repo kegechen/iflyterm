@@ -104,6 +104,12 @@ class VoiceCallActivity : AppCompatActivity() {
     private lateinit var drivingModeBtn: ImageButton
     private lateinit var voicePickerPill: TextView
 
+    private enum class TempGuardHintScope {
+        NONE,
+        SPEAKING,
+        LISTENING
+    }
+
     // Top hardware & link status bar (conditional 4th pill hwBargeInGuardPill hidden by default)
     private lateinit var hardwareStatusScroll: HorizontalScrollView
     private lateinit var hwAudioRoutePill: TextView
@@ -112,8 +118,18 @@ class VoiceCallActivity : AppCompatActivity() {
     private lateinit var hwLinkStatusPill: TextView
     private var lastHandledNoiseRejectAtMs: Long = 0L
     private var lastHandledGrayZoneAtMs: Long = 0L
+    private var lastHandledSpeakerIgnoredSeq: Long = VoiceSessionService.state.value.speakerIgnoredEventSeq
     private var tempGuardHintUntilMs: Long = 0L
     private var tempGuardHintText: String = ""
+    private var tempGuardHintScope: TempGuardHintScope = TempGuardHintScope.NONE
+    private var guardPillPulseAnimator: ObjectAnimator? = null
+
+    // Anti-lockout warm amber recovery strip (shown at most once per voice call on >=3 consecutive ignores)
+    private lateinit var antiLockoutCard: LinearLayout
+    private var antiLockoutShownVoiceSessionId: String = ""
+    private var antiLockoutShownCallStartMs: Long = 0L
+    private var antiLockoutHideJob: Job? = null
+    private var antiLockoutFadeAnimator: ObjectAnimator? = null
 
     private lateinit var orbContainer: LinearLayout
     private lateinit var orbStack: FrameLayout
@@ -352,6 +368,12 @@ class VoiceCallActivity : AppCompatActivity() {
         undoDraftJob = null
         tempGuardHintJob?.cancel()
         tempGuardHintJob = null
+        antiLockoutHideJob?.cancel()
+        antiLockoutHideJob = null
+        antiLockoutFadeAnimator?.cancel()
+        antiLockoutFadeAnimator = null
+        guardPillPulseAnimator?.cancel()
+        guardPillPulseAnimator = null
         VoiceAudioRouteSheet.dismissIfShowing()
         runCatching { activeSheet?.dismiss() }
         activeSheet = null
@@ -685,6 +707,94 @@ class VoiceCallActivity : AppCompatActivity() {
         }
         orbContainer.addView(statusLineText)
         rootLayout.addView(orbContainer)
+
+        // --- 2a-0. Anti-Lockout Warm Amber Recovery Strip (embedded below main status, non-modal) ---
+        antiLockoutCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            background = pillBg(0xFF2E2009.toInt(), dp(14).toFloat(), strokeColor = 0x80F59E0B.toInt())
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+        val antiLockoutHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        antiLockoutHeader.addView(
+            ImageView(this).apply {
+                setImageResource(R.drawable.ic_fed_warn)
+                setColorFilter(0xFFFCD34D.toInt())
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            },
+            LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(8) }
+        )
+        antiLockoutHeader.addView(
+            TextView(this).apply {
+                text = "多次未认出你的声音？"
+                textSize = 13f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(0xFFFCD34D.toInt())
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        antiLockoutCard.addView(antiLockoutHeader)
+
+        val antiLockoutBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, 0)
+        }
+        val btnPauseFilter = createAntiLockoutCapsuleButton(
+            label = "本次暂停过滤",
+            fgColor = 0xFF93C5FD.toInt(),
+            bgColor = 0xFF172554.toInt(),
+            strokeColor = 0x6660A5FA
+        ) {
+            hideAntiLockoutCardImmediate()
+            VoiceSessionService.sendCommand(
+                this@VoiceCallActivity,
+                VoiceSessionService.ACTION_TOGGLE_SPEAKER_FILTER_BYPASS
+            ) {
+                putExtra(VoiceSessionService.EXTRA_BYPASS, true)
+            }
+            Toast.makeText(
+                this@VoiceCallActivity,
+                "本次通话已暂停仅本人对话，挂断后自动恢复",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        val btnRecalibrate = createAntiLockoutCapsuleButton(
+            label = "重新校准",
+            fgColor = 0xFFE2E8F0.toInt(),
+            bgColor = 0xFF1E293B.toInt(),
+            strokeColor = 0xFF475569.toInt()
+        ) {
+            hideAntiLockoutCardImmediate()
+            // Unlock current call immediately BEFORE showing confirm sheet (P0-6 closure)
+            VoiceSessionService.sendCommand(
+                this@VoiceCallActivity,
+                VoiceSessionService.ACTION_TOGGLE_SPEAKER_FILTER_BYPASS
+            ) {
+                putExtra(VoiceSessionService.EXTRA_BYPASS, true)
+            }
+            showRecalibrateConfirmSheet()
+        }
+        antiLockoutBtnRow.addView(
+            btnPauseFilter,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        )
+        antiLockoutBtnRow.addView(
+            btnRecalibrate,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        antiLockoutCard.addView(antiLockoutBtnRow)
+        rootLayout.addView(
+            antiLockoutCard,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(dp(16), 0, dp(16), dp(8))
+            }
+        )
 
         // --- 2a. Mic Permission Denied Recovery Card ---
         permissionDeniedCard = LinearLayout(this).apply {
@@ -1533,9 +1643,7 @@ class VoiceCallActivity : AppCompatActivity() {
         }
         drivingBigCaptionText.text = mainText
         val nowMs = System.currentTimeMillis()
-        val guardHintActive = st.phase == VoiceSessionService.Phase.SPEAKING &&
-            nowMs < tempGuardHintUntilMs &&
-            tempGuardHintText.isNotEmpty()
+        val guardHintActive = isTempGuardHintVisible(st, nowMs)
         drivingSubStatusText.text = when {
             guardHintActive -> tempGuardHintText
             st.pttHolding -> "松手后立即发送本段语音"
@@ -1658,8 +1766,26 @@ class VoiceCallActivity : AppCompatActivity() {
             }
         }
 
-        // 2b. Conditional Barge-in / Voiceprint guard pill (strictly GONE in default state!)
+        // 2b. Conditional Barge-in / Voiceprint guard pill (strict 1-slot priority:
+        //     speakerFilterActive > !bargeInEnabled > voiceprintActive > GONE)
         when {
+            st.speakerFilterActive -> {
+                hwBargeInGuardPill.visibility = View.VISIBLE
+                val pillDesc = if (!st.bargeInEnabled) {
+                    "仅本人对话，已禁止打断，点击调整"
+                } else {
+                    "仅本人对话已生效，点击调整"
+                }
+                updateHardwarePill(
+                    hwBargeInGuardPill,
+                    "仅本人对话",
+                    R.drawable.ic_voice_speaker_id,
+                    0xFF0D2B22.toInt(),
+                    0xFF6EE7B7.toInt(),
+                    0xFF10B981.toInt(),
+                    pillDesc
+                )
+            }
             !st.bargeInEnabled -> {
                 hwBargeInGuardPill.visibility = View.VISIBLE
                 updateHardwarePill(
@@ -1701,9 +1827,8 @@ class VoiceCallActivity : AppCompatActivity() {
             }
         }
 
-        // Non-intrusive statusLine / drivingSubStatus feedback for filtered noise & gray-zone anti-lockout
-        // Always advance cursors with freshness gates (5s gray-zone / 3s noise-reject) so Activity recreate
-        // never replays stale timestamps and gray-zone never triggers a ghost 1.8s hint after 4.0s.
+        // Non-intrusive statusLine / drivingSubStatus feedback for filtered noise, gray-zone, and
+        // listening speaker ignore events (scoped cleanly so SPEAKING and LISTENING hints never clash).
         val nowMs = System.currentTimeMillis()
         var hintDelayMs = 0L
         if (st.lastGrayZoneHintAtMs > lastHandledGrayZoneAtMs && st.lastGrayZoneHintAtMs > 0L) {
@@ -1711,6 +1836,7 @@ class VoiceCallActivity : AppCompatActivity() {
             lastHandledGrayZoneAtMs = st.lastGrayZoneHintAtMs
             lastHandledNoiseRejectAtMs = maxOf(lastHandledNoiseRejectAtMs, st.lastNoiseOrSpeakerRejectedAtMs)
             if (ageMs in 0L..5000L) {
+                tempGuardHintScope = TempGuardHintScope.SPEAKING
                 tempGuardHintText = "环境较吵未认出声纹，可点屏幕打断或补充声纹"
                 tempGuardHintUntilMs = nowMs + 4000L
                 hintDelayMs = 4050L
@@ -1719,9 +1845,23 @@ class VoiceCallActivity : AppCompatActivity() {
             val ageMs = nowMs - st.lastNoiseOrSpeakerRejectedAtMs
             lastHandledNoiseRejectAtMs = st.lastNoiseOrSpeakerRejectedAtMs
             if (ageMs in 0L..3000L && nowMs >= tempGuardHintUntilMs) {
+                tempGuardHintScope = TempGuardHintScope.SPEAKING
                 tempGuardHintText = "已过滤非本人或噪音，继续播报"
                 tempGuardHintUntilMs = nowMs + 1800L
                 hintDelayMs = 1850L
+            }
+        }
+        if (st.speakerIgnoredEventSeq > lastHandledSpeakerIgnoredSeq) {
+            lastHandledSpeakerIgnoredSeq = st.speakerIgnoredEventSeq
+            val ageMs = if (st.lastSpeakerIgnoredAtMs > 0L) nowMs - st.lastSpeakerIgnoredAtMs else 0L
+            val inListening = st.phase == VoiceSessionService.Phase.LISTENING ||
+                st.phase == VoiceSessionService.Phase.BUFFERING_SEND
+            if (ageMs in 0L..3000L && inListening && !muted) {
+                tempGuardHintScope = TempGuardHintScope.LISTENING
+                tempGuardHintText = "已忽略旁人声音"
+                tempGuardHintUntilMs = nowMs + 2000L
+                hintDelayMs = 2050L
+                pulseGuardPillOnce()
             }
         }
         if (hintDelayMs > 0L) {
@@ -1732,7 +1872,9 @@ class VoiceCallActivity : AppCompatActivity() {
                     val cur = latestUiState
                     if (System.currentTimeMillis() >= tempGuardHintUntilMs) {
                         tempGuardHintText = ""
+                        tempGuardHintScope = TempGuardHintScope.NONE
                         statusLineText.text = cur.statusHint
+                        statusLineText.setTextColor(0xFFCBD5E1.toInt())
                         if (drivingBlindMode) {
                             renderDrivingCaption(cur)
                         }
@@ -2413,16 +2555,22 @@ class VoiceCallActivity : AppCompatActivity() {
                         st.phase
                     }
                     updateOrbAnimation(orbPhase)
-                    val guardHintActive = st.phase == VoiceSessionService.Phase.SPEAKING &&
-                        System.currentTimeMillis() < tempGuardHintUntilMs &&
-                        tempGuardHintText.isNotEmpty()
+                    val guardHintActive = isTempGuardHintVisible(st, System.currentTimeMillis())
                     statusLineText.text = if (guardHintActive) tempGuardHintText else st.statusHint
+                    statusLineText.setTextColor(
+                        if (guardHintActive && tempGuardHintScope == TempGuardHintScope.LISTENING) {
+                            0xFF94A3B8.toInt()
+                        } else {
+                            0xFFCBD5E1.toInt()
+                        }
+                    )
                     orbStack.contentDescription = if (st.running) {
                         "语音通话球，点击立即发送当前语音"
                     } else {
                         "语音通话球，点击重新开始通话"
                     }
                 }
+                renderAntiLockoutCardIfNeeded(st)
                 mutedSpeechBanner.visibility = if (st.micMuted && st.mutedSpeechHintVisible) View.VISIBLE else View.GONE
 
                 if (!st.draftUndoAvailable) {
@@ -2839,6 +2987,140 @@ class VoiceCallActivity : AppCompatActivity() {
             focusSessionBadge.setCompoundDrawablesRelative(null, null, null, null)
             focusSessionBadge.compoundDrawablePadding = 0
         }
+    }
+
+    private fun isTempGuardHintVisible(st: VoiceSessionService.UiState, nowMs: Long): Boolean {
+        if (nowMs >= tempGuardHintUntilMs || tempGuardHintText.isEmpty()) return false
+        val muted = st.micMuted || st.phase == VoiceSessionService.Phase.PAUSED
+        return when (tempGuardHintScope) {
+            TempGuardHintScope.SPEAKING -> st.phase == VoiceSessionService.Phase.SPEAKING
+            TempGuardHintScope.LISTENING ->
+                (st.phase == VoiceSessionService.Phase.LISTENING ||
+                    st.phase == VoiceSessionService.Phase.BUFFERING_SEND) && !muted
+            TempGuardHintScope.NONE -> false
+        }
+    }
+
+    private fun pulseGuardPillOnce() {
+        if (!ValueAnimator.areAnimatorsEnabled()) return
+        if (hwBargeInGuardPill.visibility != View.VISIBLE) return
+        guardPillPulseAnimator?.cancel()
+        hwBargeInGuardPill.alpha = 1f
+        guardPillPulseAnimator = ObjectAnimator.ofFloat(hwBargeInGuardPill, View.ALPHA, 1f, 0.52f, 1f).apply {
+            duration = 600L
+            start()
+        }
+    }
+
+    private fun renderAntiLockoutCardIfNeeded(st: VoiceSessionService.UiState) {
+        if (!st.running || !st.speakerFilterActive || st.speakerFilterSessionBypassed) {
+            hideAntiLockoutCardImmediate()
+            return
+        }
+        if (st.consecutiveSpeakerIgnoreCount < 3) return
+        val sessionKey = st.voiceSessionId.ifBlank { "started_${st.startedAtMs}" }
+        val alreadyShownForCall = antiLockoutShownVoiceSessionId == sessionKey ||
+            (st.startedAtMs > 0L && antiLockoutShownCallStartMs == st.startedAtMs)
+        if (alreadyShownForCall) return
+
+        antiLockoutShownVoiceSessionId = sessionKey
+        antiLockoutShownCallStartMs = st.startedAtMs
+        antiLockoutFadeAnimator?.cancel()
+        antiLockoutFadeAnimator = null
+        antiLockoutCard.alpha = 1f
+        antiLockoutCard.visibility = View.VISIBLE
+        antiLockoutCard.announceForAccessibility("多次未认出你的声音，可点击本次暂停过滤或重新校准声纹")
+
+        antiLockoutHideJob?.cancel()
+        antiLockoutHideJob = scope.launch {
+            delay(8_000L)
+            if (isFinishing || isDestroyed || antiLockoutCard.visibility != View.VISIBLE) return@launch
+            if (!ValueAnimator.areAnimatorsEnabled()) {
+                antiLockoutCard.visibility = View.GONE
+                antiLockoutCard.alpha = 1f
+                return@launch
+            }
+            antiLockoutFadeAnimator?.cancel()
+            antiLockoutFadeAnimator = ObjectAnimator.ofFloat(antiLockoutCard, View.ALPHA, 1f, 0f).apply {
+                duration = 250L
+                addListener(object : android.animation.AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: android.animation.Animator) {
+                        if (!isFinishing && !isDestroyed) {
+                            antiLockoutCard.visibility = View.GONE
+                            antiLockoutCard.alpha = 1f
+                        }
+                    }
+                })
+                start()
+            }
+        }
+    }
+
+    private fun hideAntiLockoutCardImmediate() {
+        antiLockoutHideJob?.cancel()
+        antiLockoutHideJob = null
+        antiLockoutFadeAnimator?.cancel()
+        antiLockoutFadeAnimator = null
+        if (::antiLockoutCard.isInitialized && antiLockoutCard.visibility != View.GONE) {
+            antiLockoutCard.visibility = View.GONE
+            antiLockoutCard.alpha = 1f
+        }
+    }
+
+    private fun showRecalibrateConfirmSheet() {
+        if (isFinishing || isDestroyed) return
+        runCatching { activeSheet?.dismiss() }
+        activeSheet = ThemeHelper.showConfirmSheet(
+            context = this,
+            title = "挂断当前通话并重新校准声纹",
+            message = "已为您临时暂停本次通话的声纹过滤，当前可直接畅通说话。\n\n因录入声纹需要独占麦克风，如需立即重新校准声纹，请确认挂断当前通话并前往声纹设置。",
+            positiveText = "挂断并去校准",
+            negativeText = "保持暂停继续通话",
+            onPositive = {
+                VoiceSessionService.sendCommand(this, VoiceSessionService.ACTION_STOP)
+                startActivity(
+                    Intent(this, VoicePluginSettingsActivity::class.java).apply {
+                        putExtra(
+                            VoicePluginSettingsActivity.EXTRA_FOCUS_SECTION,
+                            VoiceUiActionLogic.SECTION_VOICEPRINT
+                        )
+                        addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    }
+                )
+                finish()
+            }
+        )
+    }
+
+    private fun createAntiLockoutCapsuleButton(
+        label: String,
+        fgColor: Int,
+        bgColor: Int,
+        strokeColor: Int = 0,
+        onClick: () -> Unit
+    ): TextView = TextView(this).apply {
+        text = label
+        textSize = 12.5f
+        setTypeface(typeface, Typeface.BOLD)
+        setTextColor(fgColor)
+        gravity = Gravity.CENTER
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+        minimumHeight = dp(44)
+        isClickable = true
+        isFocusable = true
+        contentDescription = label
+        val insetV = dp(4)
+        background = InsetDrawable(
+            pillRippleBg(bgColor, dp(99).toFloat(), strokeColor = strokeColor),
+            0,
+            insetV,
+            0,
+            insetV
+        )
+        // Always call setPadding AFTER setting InsetDrawable background
+        setPadding(dp(10), dp(8), dp(10), dp(8))
+        setOnClickListener { onClick() }
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()

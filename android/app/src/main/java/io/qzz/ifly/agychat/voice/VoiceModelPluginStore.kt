@@ -68,6 +68,8 @@ object VoiceModelPluginStore {
     private const val KEY_AUTO_BARGE_IN_ENABLED = "auto_barge_in_enabled"
     private const val KEY_BARGE_IN_SENSITIVITY = "barge_in_sensitivity"
     private const val KEY_VOICEPRINT_ENABLED = "voiceprint_enabled"
+    internal const val KEY_VOICEPRINT_SPEAKER_FILTER_ENABLED = "voiceprint_speaker_filter_enabled"
+    internal const val KEY_VOICEPRINT_IGNORE_TONE_ENABLED = "voiceprint_ignore_tone_enabled"
     private const val KEY_MUTED_SPEECH_REMINDER_ENABLED = "muted_speech_reminder_enabled"
     private const val KEY_NAV_FILTER_MODE = "nav_filter_mode"
     private const val KEY_PERF_TRACE_ENABLED = "voice_perf_trace_enabled"
@@ -1274,13 +1276,53 @@ object VoiceModelPluginStore {
         prefs(context).edit().putBoolean(KEY_VOICEPRINT_ENABLED, enabled).apply()
     }
 
-    fun isVoiceprintEffectivelyActive(context: Context): Boolean {
+    fun isVoiceprintSpeakerFilterEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_VOICEPRINT_SPEAKER_FILTER_ENABLED, false)
+
+    fun setVoiceprintSpeakerFilterEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_VOICEPRINT_SPEAKER_FILTER_ENABLED, enabled).apply()
+    }
+
+    fun isVoiceprintIgnoreToneEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_VOICEPRINT_IGNORE_TONE_ENABLED, false)
+
+    fun setVoiceprintIgnoreToneEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_VOICEPRINT_IGNORE_TONE_ENABLED, enabled).apply()
+    }
+
+    /**
+     * Returns whether on-device voiceprint barge-in guard is effectively active
+     * (requires `auto_barge_in_enabled == true`).
+     */
+    fun isVoiceprintBargeInEffectivelyActive(context: Context): Boolean {
         if (!VoicePluginProvider.isSupportedInBuild()) return false
         if (!isAutoBargeInEnabled(context)) return false
         if (!isVoiceprintEnabled(context)) return false
         if (!isSpeakerModelInstalled(context)) return false
         return VoiceprintStore.isEnrolled(context)
     }
+
+    /**
+     * Returns whether on-device listening speaker filter ("仅本人可语音对话") is effectively active.
+     * Strictly orthogonal to [isAutoBargeInEnabled]: remains active even when barge-in is disabled.
+     */
+    fun isVoiceprintSpeakerFilterEffectivelyActive(context: Context): Boolean {
+        if (!VoicePluginProvider.isSupportedInBuild()) return false
+        if (!isVoiceprintSpeakerFilterEnabled(context)) return false
+        if (!isSpeakerModelInstalled(context)) return false
+        return VoiceprintStore.isEnrolled(context)
+    }
+
+    /**
+     * Returns whether EITHER voiceprint barge-in guard OR listening speaker filter needs the
+     * on-device speaker verification engine to be loaded and kept alive.
+     */
+    fun isAnyVoiceprintFeatureEffectivelyActive(context: Context): Boolean =
+        isVoiceprintBargeInEffectivelyActive(context) || isVoiceprintSpeakerFilterEffectivelyActive(context)
+
+    /** Backward-compatible alias for [isVoiceprintBargeInEffectivelyActive]. */
+    fun isVoiceprintEffectivelyActive(context: Context): Boolean =
+        isVoiceprintBargeInEffectivelyActive(context)
 
     fun getBargeInSummary(context: Context): String {
         if (!isAutoBargeInEnabled(context)) return "已关闭（仅手动打断）"

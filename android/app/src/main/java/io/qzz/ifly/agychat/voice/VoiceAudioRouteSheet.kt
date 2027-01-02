@@ -490,7 +490,7 @@ object VoiceAudioRouteSheet {
             val modelReady = VoiceModelPluginStore.isSpeakerModelInstalled(context)
             if (modelReady && enrolledCount >= VoiceprintMatcher.MIN_ENROLL_SAMPLES) {
                 val (rowVp, descVp) = addToggleCardRow(
-                    title = "本人声纹保护（$enrolledCount 句）",
+                    title = "仅本人可打断播报（$enrolledCount 句）",
                     desc = if (bargeInOnNow) vpNormalDesc else vpPausedDesc,
                     checked = VoiceModelPluginStore.isVoiceprintEnabled(context)
                 ) { enabledNow, _ ->
@@ -500,11 +500,37 @@ object VoiceAudioRouteSheet {
                 rowVp.alpha = if (bargeInOnNow) 1f else 0.72f
                 vpRowRef = rowVp
                 vpDescRef = descVp
+
+                val speakerFilterPrefOn = VoiceModelPluginStore.isVoiceprintSpeakerFilterEnabled(context)
+                val speakerFilterBypassed = st.speakerFilterSessionBypassed
+                val speakerFilterCheckedNow = speakerFilterPrefOn && !speakerFilterBypassed
+                val speakerFilterInitialDesc = when {
+                    speakerFilterBypassed -> "本次通话已临时暂停 · 开启可立即恢复"
+                    speakerFilterPrefOn -> "聆听阶段仅响应本人声音，自动忽略旁人说话"
+                    else -> "开启后仅响应本人声音，极短口令或强噪自动放行"
+                }
+                val (_, descSf) = addToggleCardRow(
+                    title = "仅本人可语音对话",
+                    desc = speakerFilterInitialDesc,
+                    checked = speakerFilterCheckedNow
+                ) { enabledNow, tvDesc ->
+                    VoiceModelPluginStore.setVoiceprintSpeakerFilterEnabled(context, enabledNow)
+                    VoiceSessionService.sendCommand(context, VoiceSessionService.ACTION_REFRESH_PREFS)
+                    tvDesc.text = if (enabledNow) {
+                        "聆听阶段仅响应本人声音，自动忽略旁人说话"
+                    } else {
+                        "开启后仅响应本人声音，极短口令或强噪自动放行"
+                    }
+                    tvDesc.setTextColor(0xFF94A3B8.toInt())
+                }
+                if (speakerFilterBypassed) {
+                    descSf.setTextColor(0xFFFCD34D.toInt())
+                }
             } else {
                 val navRow = LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    minimumHeight = dp(50)
+                    minimumHeight = dp(52)
                     background = darkCardRippleBg()
                     setPadding(dp(12), dp(8), dp(12), dp(8))
                     isClickable = true
@@ -513,6 +539,10 @@ object VoiceAudioRouteSheet {
                         dialog.dismiss()
                         context.startActivity(
                             android.content.Intent(context, VoicePluginSettingsActivity::class.java).apply {
+                                putExtra(
+                                    VoicePluginSettingsActivity.EXTRA_FOCUS_SECTION,
+                                    VoiceUiActionLogic.SECTION_VOICEPRINT
+                                )
                                 addFlags(android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP)
                             }
                         )
@@ -523,7 +553,7 @@ object VoiceAudioRouteSheet {
                     setPaddingRelative(0, 0, dp(10), 0)
                 }
                 infoCol.addView(TextView(context).apply {
-                    text = "本人声纹保护"
+                    text = "本人声纹（防打断 / 仅本人对话）"
                     textSize = 13.5f
                     setTypeface(typeface, Typeface.BOLD)
                     setTextColor(0xFFE2E8F0.toInt())
@@ -539,7 +569,7 @@ object VoiceAudioRouteSheet {
                     else -> "未录入 · 前往设置 ›"
                 }
                 val vpSubLabel = when {
-                    modelReady -> "模型已就绪 · 挂断通话后可录入 3~5 句本人声纹"
+                    modelReady -> "模型已就绪 · 挂断通话后录入声纹，即可开启仅本人可语音对话"
                     spState.active -> VoiceModelDownloadLogic.formatProgressMeta(
                         bytesDone = spState.bytesDone,
                         bytesTotal = spState.bytesTotal,
@@ -560,7 +590,7 @@ object VoiceAudioRouteSheet {
                         verifying = false,
                         paused = true
                     )
-                    else -> "可先下载 28 MB 声纹模型（通话不断线），挂断后录入"
+                    else -> "可先下载 28 MB 声纹模型（通话不断线），挂断后录入即可开启仅本人对话"
                 }
                 infoCol.addView(TextView(context).apply {
                     text = vpSubLabel

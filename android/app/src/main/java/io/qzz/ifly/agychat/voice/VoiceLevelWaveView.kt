@@ -3,6 +3,7 @@ package io.qzz.ifly.agychat.voice
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
 import android.util.AttributeSet
 import android.view.View
@@ -42,6 +43,8 @@ class VoiceLevelWaveView @JvmOverloads constructor(
     private var colorThinking = COLOR_THINKING
     private var colorIdle = COLOR_IDLE
     private var colorMuted = COLOR_MUTED
+    private var neutralFlashAnimator: ValueAnimator? = null
+    private var neutralFlashFraction = 0f
 
     enum class Mode {
         LISTENING,
@@ -62,6 +65,8 @@ class VoiceLevelWaveView @JvmOverloads constructor(
         private const val COLOR_THINKING = 0xB30EA5E9.toInt()
         private const val COLOR_IDLE = 0xFF64748B.toInt()
         private const val COLOR_MUTED = 0xFF94A3B8.toInt()
+        private const val COLOR_NEUTRAL_FLASH = 0xFF94A3B8.toInt()
+        private const val NEUTRAL_FLASH_DURATION_MS = 600L
 
         private val WEIGHTS_7 = floatArrayOf(0.42f, 0.70f, 0.92f, 1.0f, 0.92f, 0.70f, 0.42f)
         private val FREQS_7 = floatArrayOf(1.05f, 1.32f, 0.94f, 1.18f, 1.02f, 1.28f, 0.88f)
@@ -214,10 +219,38 @@ class VoiceLevelWaveView @JvmOverloads constructor(
         }
     }
 
+    /**
+     * Triggers a single gentle neutral-gray pulse when non-owner speech is silently ignored.
+     * Strictly respects system reduced-motion (`ValueAnimator.areAnimatorsEnabled()`).
+     */
+    fun flashNeutralOnce() {
+        if (!ValueAnimator.areAnimatorsEnabled()) return
+        neutralFlashAnimator?.cancel()
+        neutralFlashAnimator = ValueAnimator.ofFloat(0f, 1f, 0f).apply {
+            duration = NEUTRAL_FLASH_DURATION_MS
+            addUpdateListener { anim ->
+                neutralFlashFraction = (anim.animatedValue as? Float) ?: 0f
+                invalidate()
+            }
+            start()
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        neutralFlashAnimator?.cancel()
+        neutralFlashAnimator = null
+        neutralFlashFraction = 0f
+        super.onDetachedFromWindow()
+    }
+
     fun resetToIdle(muted: Boolean = false) {
+        neutralFlashAnimator?.cancel()
+        neutralFlashAnimator = null
+        val hadFlash = neutralFlashFraction != 0f
+        neutralFlashFraction = 0f
         val nextMode = if (muted) Mode.MUTED else Mode.IDLE
         val nextColor = resolveColorForMode(nextMode)
-        var changed = activeMode != nextMode || paint.color != nextColor || smoothedEnvelope != 0f
+        var changed = activeMode != nextMode || paint.color != nextColor || smoothedEnvelope != 0f || hadFlash
         activeMode = nextMode
         paint.color = nextColor
         smoothedEnvelope = 0f
@@ -273,8 +306,18 @@ class VoiceLevelWaveView @JvmOverloads constructor(
         val barW = (slotW * barWidthRatio).coerceAtLeast(3f)
         val radius = barW / 2f
         val minH = maxOf(barW, minBarHeightDp * density).coerceAtMost(h)
+        val baseColor = paint.color
+        val flashFrac = neutralFlashFraction.coerceIn(0f, 1f)
+        if (flashFrac > 0.001f) {
+            paint.color = blendColors(baseColor, COLOR_NEUTRAL_FLASH, flashFrac)
+        }
         for (i in 0 until barCount) {
-            val barH = (h * displayedLevels[i]).coerceIn(minH, h)
+            val level = if (flashFrac > 0.001f) {
+                maxOf(displayedLevels[i], baseline + 0.14f * barWeights[i] * flashFrac).coerceIn(baseline, 1f)
+            } else {
+                displayedLevels[i]
+            }
+            val barH = (h * level).coerceIn(minH, h)
             val cx = padL + slotW * i + slotW / 2f
             canvas.drawRoundRect(
                 cx - barW / 2f,
@@ -286,5 +329,17 @@ class VoiceLevelWaveView @JvmOverloads constructor(
                 paint
             )
         }
+        if (flashFrac > 0.001f) {
+            paint.color = baseColor
+        }
+    }
+
+    private fun blendColors(from: Int, to: Int, ratio: Float): Int {
+        val inv = 1f - ratio
+        val a = (Color.alpha(from) * inv + Color.alpha(to) * ratio).toInt().coerceIn(0, 255)
+        val r = (Color.red(from) * inv + Color.red(to) * ratio).toInt().coerceIn(0, 255)
+        val g = (Color.green(from) * inv + Color.green(to) * ratio).toInt().coerceIn(0, 255)
+        val b = (Color.blue(from) * inv + Color.blue(to) * ratio).toInt().coerceIn(0, 255)
+        return Color.argb(a, r, g, b)
     }
 }

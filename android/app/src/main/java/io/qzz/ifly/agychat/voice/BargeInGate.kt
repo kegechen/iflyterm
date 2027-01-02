@@ -22,14 +22,37 @@ class AdaptiveNoiseFloorTracker(
         const val MIN_FLOOR_DBFS = -62.0f
         const val MAX_FLOOR_DBFS = -22.0f
         const val DEFAULT_INITIAL_DBFS = -48.0f
+
+        /**
+         * Zero-allocation RMS dBFS computation for a 16 kHz mono float PCM frame (`[-1.0, 1.0]`).
+         * Shared by [BargeInGate] and [ListeningSpeakerFilter].
+         */
+        fun computeFrameRmsDbfs(samples: FloatArray, length: Int = samples.size): Float {
+            val n = length.coerceIn(0, samples.size)
+            if (n == 0) return -96f
+            var sumSq = 0.0
+            for (i in 0 until n) {
+                val raw = samples[i]
+                val v = if (raw.isFinite()) raw else 0f
+                sumSq += (v * v).toDouble()
+            }
+            val rms = sqrt(sumSq / n.toDouble()).toFloat()
+            return if (rms > 1e-6f) (20.0 * log10(rms.toDouble())).toFloat() else -96f
+        }
     }
 
     private var floorDbfs: Float = initialDbfs.coerceIn(MIN_FLOOR_DBFS, MAX_FLOOR_DBFS)
+    private var nonSpeechFrameCount: Int = 0
 
     fun currentNoiseFloorDbfs(): Float = floorDbfs
 
+    fun nonSpeechFramesObserved(): Int = nonSpeechFrameCount
+
+    fun isConverged(minNonSpeechFrames: Int): Boolean = nonSpeechFrameCount >= minNonSpeechFrames
+
     fun reset(initialDbfs: Float = DEFAULT_INITIAL_DBFS) {
         floorDbfs = initialDbfs.coerceIn(MIN_FLOOR_DBFS, MAX_FLOOR_DBFS)
+        nonSpeechFrameCount = 0
     }
 
     fun update(frameRmsDbfs: Float, isSpeechFrame: Boolean) {
@@ -42,6 +65,7 @@ class AdaptiveNoiseFloorTracker(
             }
             return
         }
+        nonSpeechFrameCount++
         val alpha = if (clamped < floorDbfs) alphaDown else alphaUp
         floorDbfs = (floorDbfs + alpha * (clamped - floorDbfs)).coerceIn(MIN_FLOOR_DBFS, MAX_FLOOR_DBFS)
     }

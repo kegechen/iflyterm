@@ -123,6 +123,24 @@ object VoiceprintMatcher {
     }
 
     /**
+     * Checks whether [profile] matches the expected schema version, speaker model ID, and
+     * embedding dimension before running similarity math.
+     */
+    fun isProfileCompatible(
+        profile: OwnerVoiceprintProfile?,
+        expectedModelId: String = DEFAULT_MODEL_ID,
+        expectedDim: Int = DEFAULT_EMBEDDING_DIM
+    ): Boolean {
+        return profile != null &&
+            profile.version == PROFILE_VERSION &&
+            profile.modelId == expectedModelId &&
+            profile.dim > 0 &&
+            (expectedDim <= 0 || profile.dim == expectedDim) &&
+            profile.centroid.size == profile.dim &&
+            profile.samples.isNotEmpty()
+    }
+
+    /**
      * Multi-template fused score (§2.6):
      * `score(e) = 0.60 * cos(e, centroid) + 0.40 * max_i cos(e, sample_i)`
      */
@@ -140,6 +158,22 @@ object VoiceprintMatcher {
         }
         val fused = (0.60f * cSim + 0.40f * top1).coerceIn(-1f, 1f)
         return Triple(fused, cSim, top1)
+    }
+
+    /**
+     * Validates [profile] (`version == PROFILE_VERSION` and `modelId == expectedModelId`) before
+     * computing [fuseScore]. Returns `null` on any mismatch or invalid vector so callers can
+     * fail-open (listening filter) or fail-closed (barge-in) explicitly.
+     */
+    fun fuseScoreValidated(
+        probe: FloatArray?,
+        profile: OwnerVoiceprintProfile?,
+        expectedModelId: String = DEFAULT_MODEL_ID
+    ): Triple<Float, Float, Float>? {
+        if (!isProfileCompatible(profile, expectedModelId = expectedModelId, expectedDim = 0)) {
+            return null
+        }
+        return fuseScore(probe, profile)
     }
 
     /**

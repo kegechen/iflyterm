@@ -70,6 +70,9 @@ object GlobalVoiceCallBanner {
         var lastAccent: Int = 0
         var lastMuted: Boolean? = null
         var latestState: VoiceSessionService.UiState = VoiceSessionService.UiState()
+        var lastHandledSpeakerIgnoredSeq: Long = VoiceSessionService.state.value.speakerIgnoredEventSeq
+        var speakerIgnoredHintUntilMs: Long = 0L
+        var speakerIgnoredResetRunnable: Runnable? = null
 
         fun startObserving() {
             stopObserving()
@@ -85,6 +88,7 @@ object GlobalVoiceCallBanner {
         }
 
         fun stopObserving() {
+            cancelSpeakerIgnoredHint()
             waveJob?.cancel()
             waveJob = null
             timerJob?.cancel()
@@ -92,6 +96,28 @@ object GlobalVoiceCallBanner {
             scope?.cancel()
             scope = null
             waveView?.resetToIdle(muted = false)
+        }
+
+        private fun cancelSpeakerIgnoredHint() {
+            speakerIgnoredResetRunnable?.let { r ->
+                wrapperView?.removeCallbacks(r)
+            }
+            speakerIgnoredResetRunnable = null
+            speakerIgnoredHintUntilMs = 0L
+        }
+
+        private fun scheduleSpeakerIgnoredReset() {
+            val host = wrapperView ?: return
+            speakerIgnoredResetRunnable?.let { host.removeCallbacks(it) }
+            val reset = Runnable {
+                speakerIgnoredResetRunnable = null
+                speakerIgnoredHintUntilMs = 0L
+                if (!activity.isFinishing && !activity.isDestroyed && wrapperView?.visibility == View.VISIBLE) {
+                    updateTitleAndSubtitle(latestState)
+                }
+            }
+            speakerIgnoredResetRunnable = reset
+            host.postDelayed(reset, 2050L)
         }
 
         fun detach() {
@@ -275,6 +301,7 @@ object GlobalVoiceCallBanner {
 
         private fun render(st: VoiceSessionService.UiState) {
             if (!shouldShow(st)) {
+                cancelSpeakerIgnoredHint()
                 wrapperView?.visibility = View.GONE
                 stopWaveAndTimer()
                 return
@@ -283,6 +310,18 @@ object GlobalVoiceCallBanner {
             wrapperView?.visibility = View.VISIBLE
 
             val muted = st.micMuted || st.phase == VoiceSessionService.Phase.PAUSED
+            val nowMs = System.currentTimeMillis()
+            if (st.speakerIgnoredEventSeq > lastHandledSpeakerIgnoredSeq) {
+                lastHandledSpeakerIgnoredSeq = st.speakerIgnoredEventSeq
+                val ageMs = if (st.lastSpeakerIgnoredAtMs > 0L) nowMs - st.lastSpeakerIgnoredAtMs else 0L
+                val inListening = st.phase == VoiceSessionService.Phase.LISTENING ||
+                    st.phase == VoiceSessionService.Phase.BUFFERING_SEND
+                if (ageMs in 0L..3000L && inListening && !muted) {
+                    speakerIgnoredHintUntilMs = nowMs + 2000L
+                    waveView?.flashNeutralOnce()
+                    scheduleSpeakerIgnoredReset()
+                }
+            }
             val accent = when {
                 st.phase == VoiceSessionService.Phase.SPEAKING ||
                     st.phase == VoiceSessionService.Phase.HANGING_UP -> ContextCompat.getColor(activity, R.color.accent_blue)
@@ -363,10 +402,20 @@ object GlobalVoiceCallBanner {
             tvTitle?.text = "$name · $phaseLabel · $timerStr"
 
             val subView = tvSubtitle ?: return
+            val inListening = st.phase == VoiceSessionService.Phase.LISTENING ||
+                st.phase == VoiceSessionService.Phase.BUFFERING_SEND
+            val showSpeakerIgnored = st.pendingDispatch == null &&
+                !muted &&
+                inListening &&
+                System.currentTimeMillis() < speakerIgnoredHintUntilMs
             when {
                 st.pendingDispatch != null -> {
                     subView.text = "⚡ 有待确认派发指令 · 点此返回对话"
                     subView.setTextColor(ContextCompat.getColor(activity, R.color.status_amber_text))
+                }
+                showSpeakerIgnored -> {
+                    subView.text = "已忽略旁人声音"
+                    subView.setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
                 }
                 muted && st.phase != VoiceSessionService.Phase.SPEAKING -> {
                     val target = st.focusTitle.ifBlank { "当前会话" }

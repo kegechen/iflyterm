@@ -352,6 +352,9 @@ class ChatActivity : AppCompatActivity() {
     private var lastInlineMicMuted: Boolean? = null
     private var lastInlineMicRouteKey: String = ""
     private var lastInlineSpeakerRoute: Int = -1 // 0=earpiece, 1=speaker, 2=bt, 3=wired
+    private var lastHandledInlineSpeakerIgnoredSeq: Long = 0L
+    private var inlineSpeakerIgnoredUntilMs: Long = 0L
+    private var inlineSpeakerIgnoredResetRunnable: Runnable? = null
 
     private val pickImagesLauncher = registerForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(4)
@@ -4812,12 +4815,24 @@ class ChatActivity : AppCompatActivity() {
             )
         }
 
+        lastHandledInlineSpeakerIgnoredSeq =
+            io.qzz.ifly.agychat.voice.VoiceSessionService.state.value.speakerIgnoredEventSeq
         scope.launch {
             io.qzz.ifly.agychat.voice.VoiceSessionService.state.collect { st ->
                 if (isFinishing || isDestroyed) return@collect
                 renderInlineVoiceCallState(st)
             }
         }
+    }
+
+    private fun cancelInlineSpeakerIgnoredHint() {
+        inlineSpeakerIgnoredResetRunnable?.let { r ->
+            if (::binding.isInitialized) {
+                binding.tvVoiceInlineStatus.removeCallbacks(r)
+            }
+        }
+        inlineSpeakerIgnoredResetRunnable = null
+        inlineSpeakerIgnoredUntilMs = 0L
     }
 
     private fun renderInlineVoiceCallState(st: io.qzz.ifly.agychat.voice.VoiceSessionService.UiState) {
@@ -4855,6 +4870,7 @@ class ChatActivity : AppCompatActivity() {
 
         val activeForThisChat = st.running && isVoiceCallTargetChat(st.boundHostId, st.focusWtPid, st.focusConvId)
         if (!activeForThisChat) {
+            cancelInlineSpeakerIgnoredHint()
             inlineVoiceComposerEditMode = false
             binding.barReturnToInlineVoice.visibility = View.GONE
             if (binding.cardInlineVoiceCall.visibility != View.GONE) {
@@ -4895,7 +4911,33 @@ class ChatActivity : AppCompatActivity() {
             io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.ERROR -> "异常"
             io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.IDLE -> "已挂断"
         }
-        binding.tvVoiceInlineStatus.text = "$name · $phaseLabel"
+        val nowMs = System.currentTimeMillis()
+        val inListening = st.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.LISTENING ||
+            st.phase == io.qzz.ifly.agychat.voice.VoiceSessionService.Phase.BUFFERING_SEND
+        if (st.speakerIgnoredEventSeq > lastHandledInlineSpeakerIgnoredSeq) {
+            lastHandledInlineSpeakerIgnoredSeq = st.speakerIgnoredEventSeq
+            val ageMs = if (st.lastSpeakerIgnoredAtMs > 0L) nowMs - st.lastSpeakerIgnoredAtMs else 0L
+            if (ageMs in 0L..3000L && inListening && !muted) {
+                inlineSpeakerIgnoredUntilMs = nowMs + 2000L
+                binding.voiceWaveView.flashNeutralOnce()
+                inlineSpeakerIgnoredResetRunnable?.let { binding.tvVoiceInlineStatus.removeCallbacks(it) }
+                val reset = Runnable {
+                    inlineSpeakerIgnoredResetRunnable = null
+                    inlineSpeakerIgnoredUntilMs = 0L
+                    if (isActivityStarted && !isFinishing && !isDestroyed && ::binding.isInitialized) {
+                        renderInlineVoiceCallState(io.qzz.ifly.agychat.voice.VoiceSessionService.state.value)
+                    }
+                }
+                inlineSpeakerIgnoredResetRunnable = reset
+                binding.tvVoiceInlineStatus.postDelayed(reset, 2050L)
+            }
+        }
+        val showInlineSpeakerIgnored = !muted && inListening && nowMs < inlineSpeakerIgnoredUntilMs
+        binding.tvVoiceInlineStatus.text = if (showInlineSpeakerIgnored) {
+            "已忽略旁人声音"
+        } else {
+            "$name · $phaseLabel"
+        }
 
         val latestEntry = st.entries.lastOrNull()
         binding.tvVoiceInlineCaption.text = when {
@@ -5465,6 +5507,7 @@ class ChatActivity : AppCompatActivity() {
     override fun onStop() {
         isActivityStarted = false
         composerVoiceController?.onPauseOrStop(releaseWarmEngine = true)
+        cancelInlineSpeakerIgnoredHint()
         stopVoiceWaveAnimation(muted = false)
         DownloadTaskStore.removeListener(downloadStoreListener)
         downloadCardRefreshPending = false
@@ -5508,6 +5551,7 @@ class ChatActivity : AppCompatActivity() {
     override fun onDestroy() {
         composerVoiceController?.dispose()
         composerVoiceController = null
+        cancelInlineSpeakerIgnoredHint()
         stopVoiceWaveAnimation(muted = false)
         io.qzz.ifly.agychat.voice.VoiceAudioRouteSheet.dismissIfShowing()
         if (::inlineAudioPlayer.isInitialized) {
