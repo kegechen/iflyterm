@@ -919,4 +919,133 @@ class ListeningSpeakerFilterTest {
         assertEquals(0L, slotB.inFlightLatch.count)
         assertEquals(true, waiterDecision.get())
     }
+
+    // -------------------------------------------------------------------------
+    // T15: Med-SNR (~9 dB) 1000ms dispatch alignment, heavy-noise (<6 dB) suppression,
+    //      and resetUtteranceState() immediate pre-VAD ring scrubbing
+    // -------------------------------------------------------------------------
+    @Test
+    fun t15_medSnrDispatchAlignmentHeavyNoiseSuppressionAndResetPreVadScrub() {
+        val filter = ListeningSpeakerFilter()
+        val ring = SpscFloatRingBuffer(32_000)
+        val profile = buildOwnerProfile()
+
+        // Converge noise floor at -48 dBFS so -39 dBFS speech ~= 9 dB SNR (medium noise)
+        // and -44 dBFS speech ~= 4 dB SNR (heavy noise < 6 dB).
+        var now = convergeNoiseFloor(filter, ring, epoch = 110L, noiseDbfs = -48f, startMs = 1_000L)
+
+        // 1) Medium noise (~9 dB): first 24 frames (960ms) MUST NOT dispatch even in BUFFERING_SEND,
+        //    so first-trigger quota is preserved for 1000ms.
+        val (reqAt960Ms, after960Ms) = feedSpeechUtterance(
+            filter = filter,
+            ring = ring,
+            epoch = 110L,
+            speechFrames = 24,
+            speechDbfs = -39f,
+            startMs = now,
+            inBufferingSend = true
+        )
+        assertNull("Medium noise (~9 dB) must not dispatch early at 960ms", reqAt960Ms)
+
+        // Frame 25 reaches 1000ms (MED_SNR_MIN_SPEECH_MS) -> dispatches cleanly with WANT_SAMPLES_MED_SNR
+        val frame25Res = filter.onListeningAudioFrame(
+            epoch = 110L,
+            forceReset = false,
+            samples = constantRmsFrame(-39f, seedIdx = 24),
+            speechDetected = true,
+            partialTextBlank = false,
+            inBufferingSend = false,
+            nowMs = after960Ms,
+            echoGuardUntilMs = 0L,
+            svRingBuffer = ring,
+            filterActive = true
+        )
+        val reqAt1000Ms = frame25Res.dispatchRequest
+        assertNotNull("Medium noise (~9 dB) must dispatch at 1000ms", reqAt1000Ms)
+        assertEquals(ListeningSpeakerFilter.MED_SNR_MIN_SPEECH_MS, reqAt1000Ms!!.speechMs)
+        assertEquals(ListeningSpeakerFilter.WANT_SAMPLES_MED_SNR, reqAt1000Ms.wantSamples)
+        assertTrue(
+            "Expected medium SNR in [6, 12) dB, got ${reqAt1000Ms.avgSnrDb}",
+            reqAt1000Ms.avgSnrDb >= ListeningSpeakerFilter.MED_SNR_THRESHOLD_DB &&
+                reqAt1000Ms.avgSnrDb < ListeningSpeakerFilter.NORMAL_SNR_THRESHOLD_DB
+        )
+
+        // Continue bystander speech to 1200ms (5 more frames) and settle bystander embedding -> REJECT
+        val (_, after1200Ms) = feedSpeechUtterance(
+            filter = filter,
+            ring = ring,
+            epoch = 110L,
+            speechFrames = 5,
+            speechDbfs = -39f,
+            startMs = after960Ms + 40L
+        )
+        assertEquals(1_200, filter.currentUtteranceSpeechMs(110L))
+        val medVerdict = filter.evaluateListeningEmbedding(reqAt1000Ms, unitVecWithCosine(0.15), profile)
+        reqAt1000Ms.complete()
+        assertEquals(ListeningSpeakerFilter.Verdict.REJECT_OTHER_SPEAKER, medVerdict.verdict)
+
+        val medCommit = filter.evaluateCommitGate(committedEpoch = 110L, nowMs = after1200Ms, filterActive = true)
+        assertTrue("Bystander 1200ms utterance in ~9 dB medium noise must be rejected", medCommit.shouldReject)
+        assertEquals(ListeningSpeakerFilter.Verdict.REJECT_OTHER_SPEAKER, medCommit.verdict)
+
+        // 2) Heavy noise (<6 dB, ~4 dB): 30 frames (1200ms) MUST NEVER dispatch ONNX inference
+        val (heavyReq, afterHeavyMs) = feedSpeechUtterance(
+            filter = filter,
+            ring = ring,
+            epoch = 111L,
+            speechFrames = 30,
+            speechDbfs = -44f,
+            startMs = after1200Ms + 100L,
+            inBufferingSend = true
+        )
+        assertNull("Heavy noise (<6 dB) must not dispatch SV inference through 1200ms", heavyReq)
+        val heavyCommit = filter.evaluateCommitGate(committedEpoch = 111L, nowMs = afterHeavyMs, filterActive = true)
+        assertTrue(heavyCommit.shouldAccept)
+        assertEquals(ListeningSpeakerFilter.FailOpenReason.HIGH_NOISE_OR_UNCONVERGED, heavyCommit.failOpenReason)
+
+        // 3) resetUtteranceState(...) MUST immediately clear and scrub preVadRing so leaving
+        //    LISTENING (PAUSED/micMuted/SPEAKING/THINKING) never leaks residual PCM into next speech.
+        ring.clearAndZero()
+        val stalePreVadFrame = FloatArray(frameSize) { 0.42f }
+        now = afterHeavyMs + 100L
+        repeat(4) { i ->
+            filter.onListeningAudioFrame(
+                epoch = 111L,
+                forceReset = false,
+                samples = stalePreVadFrame,
+                speechDetected = false,
+                partialTextBlank = true,
+                inBufferingSend = false,
+                nowMs = now + i * 40L,
+                echoGuardUntilMs = 0L,
+                svRingBuffer = ring,
+                filterActive = true
+            )
+        }
+        assertEquals(4, filter.preVadBufferedFrames())
+
+        ring.clearAndZero()
+        filter.resetUtteranceState(-1L)
+        assertEquals("resetUtteranceState must clear preVadRing immediately", 0, filter.preVadBufferedFrames())
+
+        // Feed one speech frame on the SAME observed epoch (forceReset=false) to prove preVadRing
+        // was already scrubbed by resetUtteranceState rather than epoch-mismatch reset.
+        val freshSpeechFrame = FloatArray(frameSize) { 0.15f }
+        filter.onListeningAudioFrame(
+            epoch = 111L,
+            forceReset = false,
+            samples = freshSpeechFrame,
+            speechDetected = true,
+            partialTextBlank = false,
+            inBufferingSend = false,
+            nowMs = now + 200L,
+            echoGuardUntilMs = 0L,
+            svRingBuffer = ring,
+            filterActive = true
+        )
+        assertEquals("No residual pre-VAD frames may be spliced after resetUtteranceState", frameSize, ring.availableSamples())
+        val copied = FloatArray(frameSize)
+        assertEquals(frameSize, ring.copyLatestWindow(copied, frameSize))
+        assertTrue("All samples must come solely from fresh speech frame", copied.all { kotlin.math.abs(it - 0.15f) < 1e-5f })
+    }
 }

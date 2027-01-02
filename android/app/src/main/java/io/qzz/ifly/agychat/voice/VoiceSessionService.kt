@@ -927,6 +927,8 @@ class VoiceSessionService : Service() {
                 ownerVoiceprintProfile = null
                 prev
             }
+            listeningSvQueue.clearAndRelease()
+            listeningFilter.activeUtteranceSvSlot.getAndSet(null)?.completeInFlight()
             runCatching { old?.release() }
         }
     }
@@ -4427,8 +4429,9 @@ class VoiceSessionService : Service() {
                 }
             }
             if (gateDecision.shouldReject) {
+                val rejectNowMs = System.currentTimeMillis()
                 svResetPending.set(true)
-                bargeInGate.onSuspectedFalseTriggerBackoff(nowGateMs)
+                bargeInGate.onSuspectedFalseTriggerBackoff(rejectNowMs)
                 val nextSeq = speakerIgnoredEventSeqCounter.incrementAndGet()
                 DiagLogStore.log(
                     "Voice",
@@ -4437,13 +4440,13 @@ class VoiceSessionService : Service() {
                 updateState {
                     it.copy(
                         speakerIgnoredEventSeq = nextSeq,
-                        lastSpeakerIgnoredAtMs = nowGateMs,
+                        lastSpeakerIgnoredAtMs = rejectNowMs,
                         consecutiveSpeakerIgnoreCount = gateDecision.consecutiveIgnoreCount
                     )
                 }
                 clearAbortedMuteFlushUi()
                 val toneDecision = listeningFilter.ignoreToneGuard.tryAcquirePlay(
-                    nowMs = nowGateMs,
+                    nowMs = rejectNowMs,
                     ignoreToneEnabled = speakerIgnoreToneEnabledFlag,
                     audioFocusLost = audioFocusLost,
                     micMuted = micMutedFlag,

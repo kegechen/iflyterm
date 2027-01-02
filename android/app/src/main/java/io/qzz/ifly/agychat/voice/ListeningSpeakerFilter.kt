@@ -635,6 +635,7 @@ class ListeningSpeakerFilter(
      * any superseded slot latch when switching to [newEpoch].
      */
     fun resetUtteranceState(newEpoch: Long) {
+        preVadRing.clearAndZero()
         prevSpeechDetected = false
         utteranceHasWrittenSpeech = false
         emptyAsrSilentSinceMs = 0L
@@ -686,7 +687,6 @@ class ListeningSpeakerFilter(
         // 1. SPSC single-producer epoch / external reset sync
         if (epoch != observedUtteranceEpoch || forceReset) {
             svRingBuffer.clearAndZero()
-            preVadRing.clearAndZero()
             resetUtteranceState(epoch)
             observedUtteranceEpoch = epoch
             clearedRing = true
@@ -726,7 +726,6 @@ class ListeningSpeakerFilter(
                     emptyAsrSilentSinceMs = nowMs
                 } else if ((nowMs - emptyAsrSilentSinceMs) >= EMPTY_ASR_SILENCE_RESET_MS) {
                     svRingBuffer.clearAndZero()
-                    preVadRing.clearAndZero()
                     resetUtteranceState(epoch)
                     activeUtteranceSvSlot.getAndSet(null)?.completeInFlight()
                     clearedRing = true
@@ -807,10 +806,16 @@ class ListeningSpeakerFilter(
             )
         }
 
+        val canVerifyByNoise = isNoiseTrackerConverged() &&
+            avgSnrDb.isFinite() &&
+            avgSnrDb >= MED_SNR_THRESHOLD_DB
+        val isMedSnr = avgSnrDb.isFinite() && avgSnrDb < NORMAL_SNR_THRESHOLD_DB
+        val firstVerifyMinMs = if (isMedSnr) MED_SNR_MIN_SPEECH_MS else FIRST_VERIFY_SPEECH_MS
+        val bufferingVerifyMinMs = if (isMedSnr) MED_SNR_MIN_SPEECH_MS else BUFFERING_SEND_MIN_SPEECH_MS
         val avail = svRingBuffer.availableSamples()
-        val shouldDispatch = avail >= MIN_VERIFY_SAMPLES && when {
-            verifyTriggerCountForEpoch == 0 && speechMs >= FIRST_VERIFY_SPEECH_MS -> true
-            verifyTriggerCountForEpoch == 0 && inBufferingSend && speechMs >= BUFFERING_SEND_MIN_SPEECH_MS -> true
+        val shouldDispatch = canVerifyByNoise && avail >= MIN_VERIFY_SAMPLES && when {
+            verifyTriggerCountForEpoch == 0 && speechMs >= firstVerifyMinMs -> true
+            verifyTriggerCountForEpoch == 0 && inBufferingSend && speechMs >= bufferingVerifyMinMs -> true
             verifyTriggerCountForEpoch > 0 &&
                 lastVerifyTriggeredSpeechMs >= 0 &&
                 (speechMs - lastVerifyTriggeredSpeechMs) >= REPEAT_VERIFY_INTERVAL_MS -> true
