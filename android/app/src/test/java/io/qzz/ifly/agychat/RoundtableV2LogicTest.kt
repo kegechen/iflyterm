@@ -1544,4 +1544,154 @@ class RoundtableV2LogicTest {
         )
         assertTrue(RoundtableV2Logic.isRoundtablePromptChatItem(fallbackReqPrompt))
     }
+
+    @Test
+    fun v3_preparingVoteGuardsNextRoundAndRetrySeat() {
+        val r2SettledSeats = listOf(
+            Wave3AndroidLogic.RoundtableSeat(seatId = "s1", alias = "架构师", state = RoundtableV2Logic.SEAT_REPLIED, replyCount = 2),
+            Wave3AndroidLogic.RoundtableSeat(seatId = "s2", alias = "测试", state = RoundtableV2Logic.SEAT_FAILED, errorReason = "连接异常")
+        )
+        val preparingRt = Wave3AndroidLogic.RoundtableRecord(
+            roundtableId = "rt_prep",
+            topic = "提炼投票议案过渡态",
+            schemaVersion = 3,
+            status = "RUNNING",
+            roundPhase = RoundtableV2Logic.PHASE_PREPARING_VOTE,
+            currentRound = 2,
+            maxRounds = 3,
+            seats = r2SettledSeats
+        )
+        assertTrue(Wave3AndroidLogic.isRoundtablePreparingVote(preparingRt))
+        assertTrue(Wave3AndroidLogic.isRoundtablePreparingVote(preparingRt.copy(roundPhase = "PREPARING_VOTE")))
+        assertFalse(Wave3AndroidLogic.canTriggerAnotherRound(preparingRt))
+        assertFalse(Wave3AndroidLogic.canRetryRoundtableSeat(preparingRt))
+        assertEquals(Wave3AndroidLogic.ROUNDTABLE_PREPARING_VOTE_TOAST, Wave3AndroidLogic.nextRoundBlockedReason(preparingRt))
+        assertEquals(Wave3AndroidLogic.ROUNDTABLE_PREPARING_VOTE_TOAST, Wave3AndroidLogic.retrySeatBlockedReason(preparingRt))
+
+        // Settled RUNNING outside preparing_vote allows both next round and seat retry
+        val settledCrossDebate = preparingRt.copy(roundPhase = RoundtableV2Logic.PHASE_CROSS_DEBATE)
+        assertFalse(Wave3AndroidLogic.isRoundtablePreparingVote(settledCrossDebate))
+        assertTrue(Wave3AndroidLogic.canTriggerAnotherRound(settledCrossDebate))
+        assertTrue(Wave3AndroidLogic.canRetryRoundtableSeat(settledCrossDebate))
+        assertNull(Wave3AndroidLogic.nextRoundBlockedReason(settledCrossDebate))
+        assertNull(Wave3AndroidLogic.retrySeatBlockedReason(settledCrossDebate))
+
+        // In-flight seat blocks next round while still allowing retry on a failed seat
+        val inFlightRt = settledCrossDebate.copy(
+            seats = listOf(
+                Wave3AndroidLogic.RoundtableSeat(seatId = "s1", alias = "架构师", state = RoundtableV2Logic.SEAT_THINKING, replyCount = 1),
+                Wave3AndroidLogic.RoundtableSeat(seatId = "s2", alias = "测试", state = RoundtableV2Logic.SEAT_FAILED)
+            )
+        )
+        assertFalse(Wave3AndroidLogic.canTriggerAnotherRound(inFlightRt))
+        assertTrue(Wave3AndroidLogic.canRetryRoundtableSeat(inFlightRt))
+
+        // CONVERGING blocks both next round and seat retry
+        val convergingRt = settledCrossDebate.copy(status = "CONVERGING", roundPhase = RoundtableV2Logic.PHASE_CONVERGING)
+        assertFalse(Wave3AndroidLogic.canTriggerAnotherRound(convergingRt))
+        assertFalse(Wave3AndroidLogic.canRetryRoundtableSeat(convergingRt))
+        assertEquals(Wave3AndroidLogic.ROUNDTABLE_CONVERGING_TOAST, Wave3AndroidLogic.nextRoundBlockedReason(convergingRt))
+        assertEquals(Wave3AndroidLogic.ROUNDTABLE_CONVERGING_TOAST, Wave3AndroidLogic.retrySeatBlockedReason(convergingRt))
+
+        // STOPPED (even if roundPhase remained preparing_vote) is not actively preparing_vote
+        val stoppedRt = preparingRt.copy(status = "STOPPED")
+        assertFalse(Wave3AndroidLogic.isRoundtablePreparingVote(stoppedRt))
+        assertTrue(Wave3AndroidLogic.canTriggerAnotherRound(stoppedRt))
+        assertTrue(Wave3AndroidLogic.canRetryRoundtableSeat(stoppedRt))
+        assertNull(Wave3AndroidLogic.nextRoundBlockedReason(stoppedRt))
+        assertNull(Wave3AndroidLogic.retrySeatBlockedReason(stoppedRt))
+
+        // DONE respects interject cap for next round while keeping retry/followup entry available
+        val doneUnderCap = settledCrossDebate.copy(status = "DONE", interjectCount = 1)
+        assertTrue(Wave3AndroidLogic.canTriggerAnotherRound(doneUnderCap))
+        assertTrue(Wave3AndroidLogic.canRetryRoundtableSeat(doneUnderCap))
+        val doneAtCap = doneUnderCap.copy(interjectCount = Wave3AndroidLogic.ROUNDTABLE_INTERJECT_HARD_MAX_COUNT)
+        assertFalse(Wave3AndroidLogic.canTriggerAnotherRound(doneAtCap))
+        assertTrue(Wave3AndroidLogic.canRetryRoundtableSeat(doneAtCap))
+    }
+
+    @Test
+    fun v3_summaryConclusionCountsFollowHasVoteSummaryAcrossOverviewAndWsSync() {
+        val baseRt = Wave3AndroidLogic.RoundtableRecord(
+            roundtableId = "rt_counts",
+            topic = "汇总计数口径测试",
+            schemaVersion = 3,
+            status = "DONE",
+            currentRound = 3,
+            maxRounds = 3
+        )
+        val dummyTally = Wave3AndroidLogic.RoundtableVoteTally(
+            proposalId = "p1",
+            topic = "议案 1",
+            approveCount = 0,
+            rejectCount = 3,
+            totalVoters = 3,
+            outcome = "rejected"
+        )
+        val agreedTally1 = dummyTally.copy(proposalId = "p_a1", outcome = "agreed", approveCount = 3, rejectCount = 0)
+        val agreedTally2 = dummyTally.copy(proposalId = "p_a2", outcome = "agreed", approveCount = 2, rejectCount = 1)
+        val disputedTally = dummyTally.copy(proposalId = "p_d1", outcome = "disputed", approveCount = 1, rejectCount = 1)
+        val legacyDissent = Wave3AndroidLogic.RoundtableDissent(seat = "测试", point = "分歧点", reason = "保留")
+        val legacyDivergence = Wave3AndroidLogic.RoundtableDivergence(point = "旧分歧")
+
+        // 1. Only voteTally present (e.g. all rejected) -> strictly 0 agreed / 0 disputed, must NOT leak legacy consensus/dissents
+        val voteTallyOnlyCard = Wave3AndroidLogic.RoundtableSummaryCard(
+            consensus = listOf("旧共识 1", "旧共识 2"),
+            divergences = listOf(legacyDivergence),
+            dissents = listOf(legacyDissent),
+            voteTally = listOf(dummyTally)
+        )
+        assertEquals(0 to 0, Wave3AndroidLogic.computeSummaryConclusionCounts(voteTallyOnlyCard))
+        val ov1 = baseRt.copy(summaryCard = voteTallyOnlyCard).toOverview()
+        assertEquals(0, ov1.agreedCount)
+        assertEquals(0, ov1.disputedCount)
+        assertEquals(
+            0 to 0,
+            Wave3AndroidLogic.resolveOverviewConclusionCounts(voteTallyOnlyCard, existingAgreedCount = 3, existingDisputedCount = 2)
+        )
+
+        // 2. Only agreedItems present -> 2 agreed / 0 disputed, must NOT fall back to legacy dissents/divergences
+        val agreedOnlyCard = Wave3AndroidLogic.RoundtableSummaryCard(
+            consensus = listOf("旧共识"),
+            divergences = listOf(legacyDivergence, legacyDivergence),
+            dissents = listOf(legacyDissent),
+            agreedItems = listOf(agreedTally1, agreedTally2)
+        )
+        assertEquals(2 to 0, Wave3AndroidLogic.computeSummaryConclusionCounts(agreedOnlyCard))
+        val ov2 = baseRt.copy(summaryCard = agreedOnlyCard).toOverview()
+        assertEquals(2, ov2.agreedCount)
+        assertEquals(0, ov2.disputedCount)
+        assertEquals(2 to 0, Wave3AndroidLogic.resolveOverviewConclusionCounts(agreedOnlyCard, existingAgreedCount = 0, existingDisputedCount = 5))
+
+        // 3. Only disputedItems present -> 0 agreed / 1 disputed, must NOT fall back to legacy consensus
+        val disputedOnlyCard = Wave3AndroidLogic.RoundtableSummaryCard(
+            consensus = listOf("旧共识 1", "旧共识 2"),
+            dissents = listOf(legacyDissent, legacyDissent),
+            disputedItems = listOf(disputedTally)
+        )
+        assertEquals(0 to 1, Wave3AndroidLogic.computeSummaryConclusionCounts(disputedOnlyCard))
+        val ov3 = baseRt.copy(summaryCard = disputedOnlyCard).toOverview()
+        assertEquals(0, ov3.agreedCount)
+        assertEquals(1, ov3.disputedCount)
+        assertEquals(0 to 1, Wave3AndroidLogic.resolveOverviewConclusionCounts(disputedOnlyCard, existingAgreedCount = 4, existingDisputedCount = 0))
+
+        // 4. All vote arrays empty -> falls back to legacy non-blank consensus & dissents (1:1 with Go/Web)
+        val fallbackCard = Wave3AndroidLogic.RoundtableSummaryCard(
+            consensus = listOf("共识 1", "   ", "共识 2"),
+            divergences = listOf(legacyDivergence, legacyDivergence, legacyDivergence),
+            dissents = listOf(legacyDissent)
+        )
+        assertEquals(2 to 1, Wave3AndroidLogic.computeSummaryConclusionCounts(fallbackCard))
+        val ov4 = baseRt.copy(summaryCard = fallbackCard).toOverview()
+        assertEquals(2, ov4.agreedCount)
+        assertEquals(1, ov4.disputedCount)
+        assertEquals(2 to 1, Wave3AndroidLogic.resolveOverviewConclusionCounts(fallbackCard, existingAgreedCount = 0, existingDisputedCount = 0))
+
+        // 5. Null summaryCard -> toOverview is (0, 0), WS delta preserves cached counts
+        assertEquals(0 to 0, Wave3AndroidLogic.computeSummaryConclusionCounts(null))
+        val ovNull = baseRt.copy(summaryCard = null).toOverview()
+        assertEquals(0, ovNull.agreedCount)
+        assertEquals(0, ovNull.disputedCount)
+        assertEquals(2 to 1, Wave3AndroidLogic.resolveOverviewConclusionCounts(null, existingAgreedCount = 2, existingDisputedCount = 1))
+    }
 }

@@ -938,12 +938,11 @@ object ChatSessionStore {
             }
             else -> existing?.thinkingCount ?: 0
         }
-        val agreedCount = event.summaryCard?.let { sc ->
-            if (sc.agreedItems.isNotEmpty()) sc.agreedItems.size else sc.consensus.size
-        } ?: existing?.agreedCount ?: 0
-        val disputedCount = event.summaryCard?.let { sc ->
-            if (sc.disputedItems.isNotEmpty()) sc.disputedItems.size else sc.divergences.size
-        } ?: existing?.disputedCount ?: 0
+        val (agreedCount, disputedCount) = io.qzz.ifly.agychat.Wave3AndroidLogic.resolveOverviewConclusionCounts(
+            summaryCard = event.summaryCard,
+            existingAgreedCount = existing?.agreedCount ?: 0,
+            existingDisputedCount = existing?.disputedCount ?: 0
+        )
 
         val updatedOverview = io.qzz.ifly.agychat.Wave3AndroidLogic.RoundtableOverview(
             roundtableId = event.roundtableId,

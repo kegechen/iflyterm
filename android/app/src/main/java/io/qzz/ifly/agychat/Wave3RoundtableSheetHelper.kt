@@ -1267,14 +1267,18 @@ object Wave3RoundtableSheetHelper {
                 "STOPPED" -> "已暂停 · 第 ${rt.currentRound} 轮"
                 "TIMED_OUT" -> "部分超时 · $repliedCount/$totalSeats 已发言"
                 else -> buildString {
-                    if (phase == RoundtableV2Logic.PHASE_FORMAL_VOTE) {
+                    if (phase == RoundtableV2Logic.PHASE_PREPARING_VOTE) {
+                        append("正在提炼第 3 轮投票议案…")
+                    } else if (phase == RoundtableV2Logic.PHASE_FORMAL_VOTE) {
                         val votedCount = rt.messages.filter { it.round == rt.currentRound && it.votes.isNotEmpty() }
                             .map { it.seatId.ifBlank { it.alias } }.distinct().size
                         append("第 ${rt.currentRound} 轮 · $votedCount/$totalSeats 已亮票")
                     } else {
                         append("第 ${rt.currentRound} 轮 · $repliedCount/$totalSeats 已发言")
                     }
-                    if (countdown.isNotEmpty()) append(" · 剩 $countdown") else append(" · $elapsed")
+                    if (phase != RoundtableV2Logic.PHASE_PREPARING_VOTE) {
+                        if (countdown.isNotEmpty()) append(" · 剩 $countdown") else append(" · $elapsed")
+                    }
                 }
             }
             for ((tv, prefix) in liveSpeakerTimers) {
@@ -1284,12 +1288,13 @@ object Wave3RoundtableSheetHelper {
 
         fun setControlsEnabled(enabled: Boolean) {
             val policy = RoundtableV2Logic.resolveInterjectPolicy(currentRt)
+            val preparingVote = Wave3AndroidLogic.isRoundtablePreparingVote(currentRt)
             btnConverge.isEnabled = enabled
-            btnNextRound.isEnabled = enabled
+            btnNextRound.isEnabled = enabled && !preparingVote
             btnStopAll.isEnabled = enabled
             val alpha = if (enabled) 1f else 0.48f
             btnConverge.alpha = alpha
-            btnNextRound.alpha = alpha
+            btnNextRound.alpha = if (btnNextRound.isEnabled) 1f else 0.48f
             btnStopAll.alpha = alpha
             etInterject.isEnabled = enabled && policy.inputEnabled
             btnSendInterject.isEnabled = enabled && policy.sendEnabled
@@ -1753,7 +1758,6 @@ object Wave3RoundtableSheetHelper {
 
             // Bottom control bar & interject composer policy
             val inFlight = RoundtableV2Logic.hasInFlightSeats(rt)
-            val anyReplied = rt.seats.any { RoundtableV2Logic.normalizeSeatState(it.state) == RoundtableV2Logic.SEAT_REPLIED || it.replyCount > 0 }
             val policy = RoundtableV2Logic.resolveInterjectPolicy(rt)
 
             statusDot.background = circleBg(
@@ -1766,9 +1770,7 @@ object Wave3RoundtableSheetHelper {
                 }
             )
             btnConverge.visibility = if (RoundtableV2Logic.canConvergeRoundtable(rt)) View.VISIBLE else View.GONE
-            val canTriggerAnotherRound = !inFlight && !isConverging && anyReplied &&
-                rt.currentRound < RoundtableV2Logic.HARD_MAX_ROUNDS &&
-                (if (isRunning) rt.currentRound < rt.maxRounds else rt.interjectCount < RoundtableV2Logic.HARD_MAX_INTERJECTS)
+            val canTriggerAnotherRound = Wave3AndroidLogic.canTriggerAnotherRound(rt)
             btnNextRound.visibility = if (canTriggerAnotherRound) View.VISIBLE else View.GONE
             btnStopAll.visibility = if (isRunning) View.VISIBLE else View.GONE
 
@@ -2388,6 +2390,7 @@ object Wave3RoundtableSheetHelper {
                     },
                     LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (6 * dp).toInt() }
                 )
+                val showRetryBtn = Wave3AndroidLogic.canRetryRoundtableSeat(rt)
                 val btnRetry = TextView(activity).apply {
                     text = if (isDone) "单独追问此席" else "重试此席"
                     textSize = 11.5f
@@ -2403,12 +2406,14 @@ object Wave3RoundtableSheetHelper {
                     setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
                     isClickable = true
                     isFocusable = true
+                    visibility = if (showRetryBtn) View.VISIBLE else View.GONE
                     setOnClickListener {
-                        val curStatusUp = currentRt.status.uppercase()
-                        if (curStatusUp == "CONVERGING") {
-                            Toast.makeText(activity, "正在汇总结论，请稍候再操作", Toast.LENGTH_SHORT).show()
+                        val blocked = Wave3AndroidLogic.retrySeatBlockedReason(currentRt)
+                        if (blocked != null) {
+                            Toast.makeText(activity, blocked, Toast.LENGTH_SHORT).show()
                             return@setOnClickListener
                         }
+                        val curStatusUp = currentRt.status.uppercase()
                         if (curStatusUp != "DONE") {
                             runRoomAction("正在原地重试 ${RoundtableV2Logic.seatDisplayName(seat)}…", forceScrollBottom = true) {
                                 app.api.retryRoundtableSeat(
@@ -2708,12 +2713,7 @@ object Wave3RoundtableSheetHelper {
                                 rippleRes = R.color.fed_ripple_blue
                             ) {
                                 val prompt = RoundtableV2Logic.buildAdoptMajorityPrompt(disp)
-                                val curPol = RoundtableV2Logic.resolveInterjectPolicy(currentRt)
-                                if (curPol.sendEnabled) {
-                                    triggerInterject(prompt, explicitTargets = emptyList())
-                                } else {
-                                    prefillInterjectText(prompt, "已填入拍板决定，可编辑后发送")
-                                }
+                                prefillInterjectText(prompt, "已预填拍板决定，请确认后发送")
                             }
                         )
                         actionFlow.addView(
@@ -2738,12 +2738,7 @@ object Wave3RoundtableSheetHelper {
                             ) {
                                 val topicSafe = disp.topic.ifBlank { "该争议议题" }
                                 val prompt = "我拍板驳回「$topicSafe」，暂不采纳该方案，请按此决定调整后续执行。"
-                                val curPol = RoundtableV2Logic.resolveInterjectPolicy(currentRt)
-                                if (curPol.sendEnabled) {
-                                    triggerInterject(prompt, explicitTargets = emptyList())
-                                } else {
-                                    prefillInterjectText(prompt, "已填入驳回决定，可编辑后发送")
-                                }
+                                prefillInterjectText(prompt, "已预填驳回决定，请确认后发送")
                             }
                         )
                         dispCard.addView(
@@ -3053,6 +3048,11 @@ object Wave3RoundtableSheetHelper {
         }
 
         btnNextRound.setOnClickListener {
+            val blocked = Wave3AndroidLogic.nextRoundBlockedReason(currentRt)
+            if (blocked != null) {
+                Toast.makeText(activity, blocked, Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
             if (currentRt.status.equals("RUNNING", ignoreCase = true) && currentRt.currentRound < currentRt.maxRounds) {
                 runRoomAction("正在推进至第 ${currentRt.currentRound + 1} 轮…", forceScrollBottom = true) {
                     app.api.advanceRoundtableNext(currentRt.roundtableId, reqTag)
@@ -3388,7 +3388,7 @@ object Wave3RoundtableSheetHelper {
         RoundtableV2Logic.SeatStage4.SPEAKING -> Color.parseColor(if (night) "#34D399" else "#059669")
         RoundtableV2Logic.SeatStage4.SPOKEN -> Color.parseColor(if (night) "#34D399" else "#047857")
         RoundtableV2Logic.SeatStage4.ERROR -> Color.parseColor(if (night) "#F87171" else "#DC2626")
-        RoundtableV2Logic.SeatStage4.INACTIVE -> Color.parseColor(if (night) "#64748B" else "#94A3B8")
+        RoundtableV2Logic.SeatStage4.INACTIVE -> Color.parseColor("#64748B")
     }
 
     private fun seatStatusDotColor(state: String, night: Boolean): Int = when (RoundtableV2Logic.normalizeSeatState(state)) {
@@ -3399,7 +3399,7 @@ object Wave3RoundtableSheetHelper {
         RoundtableV2Logic.SEAT_REPLIED -> Color.parseColor(if (night) "#34D399" else "#047857")
         RoundtableV2Logic.SEAT_FAILED -> Color.parseColor(if (night) "#F87171" else "#DC2626")
         RoundtableV2Logic.SEAT_TIMED_OUT -> Color.parseColor(if (night) "#FBBF24" else "#D97706")
-        else -> Color.parseColor(if (night) "#64748B" else "#94A3B8")
+        else -> Color.parseColor("#64748B")
     }
 
     private fun hubStatusVisual(rt: Wave3AndroidLogic.RoundtableRecord, night: Boolean): Triple<String, Int, Int> {

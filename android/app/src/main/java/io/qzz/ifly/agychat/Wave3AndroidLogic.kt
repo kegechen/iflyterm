@@ -424,12 +424,7 @@ object Wave3AndroidLogic {
                 val st = it.state.trim().lowercase(Locale.ROOT)
                 st == "thinking" || st == "pending" || st == "queued"
             }
-            val agreedCnt = summaryCard?.let { sc ->
-                if (sc.agreedItems.isNotEmpty()) sc.agreedItems.size else sc.consensus.size
-            } ?: 0
-            val disputedCnt = summaryCard?.let { sc ->
-                if (sc.disputedItems.isNotEmpty()) sc.disputedItems.size else sc.divergences.size
-            } ?: 0
+            val (agreedCnt, disputedCnt) = computeSummaryConclusionCounts(summaryCard)
             return RoundtableOverview(
                 roundtableId = roundtableId,
                 topic = topic,
@@ -478,6 +473,109 @@ object Wave3AndroidLogic {
         val updatedAtMs: Long = 0L,
         val topic: String = ""
     )
+
+    const val ROUNDTABLE_PREPARING_VOTE_TOAST = "正在提炼第 3 轮投票议案，请稍候"
+    const val ROUNDTABLE_CONVERGING_TOAST = "正在汇总结论，请稍候再操作"
+
+    /**
+     * Pure-JVM summary conclusion counter aligned 1:1 with Go `buildRoundtableOverview`
+     * (`server/collab_roundtable_v3.go`) and Web `normalizeActiveRoundtableOverview`
+     * (`server/assets/web/wave3_panels.js`).
+     *
+     * When any vote summary array is present (`voteTally`, `agreedItems`, or `disputedItems`),
+     * both counts strictly come from `agreedItems.size` and `disputedItems.size` (even if one or
+     * both are 0, e.g. all proposals rejected) instead of leaking legacy `consensus`/`dissents`.
+     * Otherwise falls back to legacy `consensus` and `dissents`.
+     */
+    fun computeSummaryConclusionCounts(summaryCard: RoundtableSummaryCard?): Pair<Int, Int> {
+        if (summaryCard == null) return 0 to 0
+        val hasVoteSummary = summaryCard.voteTally.isNotEmpty() ||
+            summaryCard.agreedItems.isNotEmpty() ||
+            summaryCard.disputedItems.isNotEmpty()
+        return if (hasVoteSummary) {
+            summaryCard.agreedItems.size to summaryCard.disputedItems.size
+        } else {
+            summaryCard.consensus.count { it.isNotBlank() } to summaryCard.dissents.size
+        }
+    }
+
+    /**
+     * Resolves `(agreedCount, disputedCount)` for incremental WS overview synchronization
+     * (`ChatSessionStore.syncRoundtableUpdateAcrossCaches`): recomputes via
+     * [computeSummaryConclusionCounts] when `summaryCard != null`, or preserves cached counts
+     * when the delta event does not carry a `summaryCard`.
+     */
+    fun resolveOverviewConclusionCounts(
+        summaryCard: RoundtableSummaryCard?,
+        existingAgreedCount: Int = 0,
+        existingDisputedCount: Int = 0
+    ): Pair<Int, Int> {
+        if (summaryCard == null) {
+            return existingAgreedCount.coerceAtLeast(0) to existingDisputedCount.coerceAtLeast(0)
+        }
+        return computeSummaryConclusionCounts(summaryCard)
+    }
+
+    fun isRoundtablePreparingVote(rt: RoundtableRecord): Boolean {
+        return rt.status.trim().equals("RUNNING", ignoreCase = true) &&
+            rt.roundPhase.trim().equals("preparing_vote", ignoreCase = true)
+    }
+
+    private fun isRoundtableSeatInFlightState(raw: String): Boolean {
+        return when (raw.trim().lowercase(Locale.ROOT)) {
+            "replied", "spoken", "failed", "timed_out", "skipped", "stopped" -> false
+            else -> true
+        }
+    }
+
+    /**
+     * Pure-JVM visibility/click guard for the "再聊一轮" (`btnNextRound`) control, aligned with
+     * Web `renderRoundtableDockCtrlHtml` and Go `/next` + `/interject` 409 rules.
+     */
+    fun canTriggerAnotherRound(rt: RoundtableRecord): Boolean {
+        val statusUp = rt.status.trim().uppercase(Locale.ROOT)
+        if (statusUp == "CONVERGING") return false
+        if (isRoundtablePreparingVote(rt)) return false
+        val isRunning = statusUp == "RUNNING"
+        val inFlight = isRunning && rt.seats.any { isRoundtableSeatInFlightState(it.state) }
+        if (inFlight) return false
+        val anyReplied = rt.seats.any {
+            val s = it.state.trim().lowercase(Locale.ROOT)
+            s == "replied" || s == "spoken" || it.replyCount > 0
+        }
+        if (!anyReplied) return false
+        if (rt.currentRound >= ROUNDTABLE_INTERJECT_HARD_MAX_ROUNDS) return false
+        return if (isRunning) {
+            rt.currentRound < rt.maxRounds
+        } else {
+            rt.interjectCount < ROUNDTABLE_INTERJECT_HARD_MAX_COUNT
+        }
+    }
+
+    /**
+     * Pure-JVM visibility guard for failed/timed-out seat card action ("重试此席" / "单独追问此席").
+     * Hidden during `CONVERGING` and `RUNNING + preparing_vote` to prevent 409 `proposal_preparing`.
+     */
+    fun canRetryRoundtableSeat(rt: RoundtableRecord): Boolean {
+        val statusUp = rt.status.trim().uppercase(Locale.ROOT)
+        if (statusUp == "CONVERGING") return false
+        if (isRoundtablePreparingVote(rt)) return false
+        return true
+    }
+
+    fun nextRoundBlockedReason(rt: RoundtableRecord): String? {
+        val statusUp = rt.status.trim().uppercase(Locale.ROOT)
+        if (statusUp == "CONVERGING") return ROUNDTABLE_CONVERGING_TOAST
+        if (isRoundtablePreparingVote(rt)) return ROUNDTABLE_PREPARING_VOTE_TOAST
+        return null
+    }
+
+    fun retrySeatBlockedReason(rt: RoundtableRecord): String? {
+        val statusUp = rt.status.trim().uppercase(Locale.ROOT)
+        if (statusUp == "CONVERGING") return ROUNDTABLE_CONVERGING_TOAST
+        if (isRoundtablePreparingVote(rt)) return ROUNDTABLE_PREPARING_VOTE_TOAST
+        return null
+    }
 
     fun validateRoundtableCreate(topic: String, selectors: List<String>, maxRounds: Int): String? {
         if (topic.trim().isEmpty()) return "请输入圆桌讨论议题"
