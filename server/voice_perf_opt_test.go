@@ -692,6 +692,7 @@ func TestVoiceA1ReasoningEffortSkipInjectAndZeroLeak(t *testing.T) {
 		"propose_dispatch_to_agent",
 		"save_to_input_draft",
 		"remember_user_preference",
+		"propose_voice_rule_change",
 		voiceToolNameNavigateAppUI,
 	}
 	if len(gatedTools1) != len(wantCoreNames) {

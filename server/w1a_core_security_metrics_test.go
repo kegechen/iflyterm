@@ -447,6 +447,10 @@ func TestW1A_BlockedDownloadFSCompleteAndWebGatewayFileSandbox(t *testing.T) {
 		"/api/agy/auto-retry/config",
 		"/api/voice/habits",
 		"/api/voice/profile",
+		"/api/voice/rules",
+		"/api/voice/rules/behavior",
+		"/api/voice/rules/confirm",
+		"/api/voice/rules/pr_12345678",
 		"/api/voice/agent-profiles",
 	} {
 		r := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7681"+route, nil)

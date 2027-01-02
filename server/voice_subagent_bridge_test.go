@@ -978,28 +978,31 @@ func TestVoiceHabitsPersistenceAndRuleSeparation(t *testing.T) {
 		t.Fatalf("system prompt missing persisted habits or rule separation: %s", sysPrompt)
 	}
 
-	// 6. HTTP GET/POST /api/voice/habits works cleanly.
+	// 6. HTTP GET/POST /api/voice/habits works cleanly for verified human writers.
 	mux := http.NewServeMux()
 	vc2.registerRoutes(mux, func(w http.ResponseWriter, r *http.Request) bool { return true })
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-
-	resp, err := http.Post(srv.URL+"/api/voice/habits", "application/json", strings.NewReader(`{"append":"回答时称呼我为老板"}`))
-	if err != nil || resp.StatusCode != http.StatusOK {
-		t.Fatalf("POST /api/voice/habits failed: err=%v resp=%v", err, resp)
+	mobileHumanCtx := RelayAuthContext{
+		Transport:      RelayTransportMobileRelay,
+		MobileDeviceID: "dev-habits-test",
+		MobileDeviceFP: "fp-habits-test",
 	}
-	_ = resp.Body.Close()
 
-	getResp, err := http.Get(srv.URL + "/api/voice/habits")
-	if err != nil || getResp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /api/voice/habits failed: err=%v resp=%v", err, getResp)
+	postRec := httptest.NewRecorder()
+	mux.ServeHTTP(postRec, withRelayCtx(httptest.NewRequest(http.MethodPost, "/api/voice/habits", strings.NewReader(`{"append":"回答时称呼我为老板"}`)), mobileHumanCtx))
+	if postRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/voice/habits failed: status=%d body=%s", postRec.Code, postRec.Body.String())
+	}
+
+	getRec := httptest.NewRecorder()
+	mux.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/api/voice/habits", nil))
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/voice/habits failed: status=%d", getRec.Code)
 	}
 	var doc struct {
 		OK      bool   `json:"ok"`
 		Content string `json:"content"`
 	}
-	_ = json.NewDecoder(getResp.Body).Decode(&doc)
-	_ = getResp.Body.Close()
+	_ = json.NewDecoder(getRec.Body).Decode(&doc)
 	if !doc.OK || !strings.Contains(doc.Content, "回答时称呼我为老板") {
 		t.Fatalf("GET /api/voice/habits missing appended habit: %+v", doc)
 	}
@@ -1011,13 +1014,10 @@ func TestVoiceHabitsPersistenceAndRuleSeparation(t *testing.T) {
 		`{"content":"   "}`,
 		fmt.Sprintf(`{"content":%q}`, strings.Repeat("习", voiceHabitsMaxPromptRunes+50)),
 	} {
-		rBad, err := http.Post(srv.URL+"/api/voice/habits", "application/json", strings.NewReader(badBody))
-		if err != nil {
-			t.Fatalf("bad body post failed: %v", err)
-		}
-		_ = rBad.Body.Close()
-		if rBad.StatusCode != http.StatusBadRequest {
-			t.Fatalf("expected 400 for body %q, got %d", truncateRunes(badBody, 40), rBad.StatusCode)
+		rBad := httptest.NewRecorder()
+		mux.ServeHTTP(rBad, withRelayCtx(httptest.NewRequest(http.MethodPost, "/api/voice/habits", strings.NewReader(badBody)), mobileHumanCtx))
+		if rBad.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for body %q, got %d", truncateRunes(badBody, 40), rBad.Code)
 		}
 	}
 	// Verify habits were NOT silently wiped by empty {} or blank append!

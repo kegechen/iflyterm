@@ -39,6 +39,7 @@ var (
 		"propose_dispatch_to_agent",
 		"save_to_input_draft",
 		"remember_user_preference",
+		"propose_voice_rule_change",
 		voiceToolNameNavigateAppUI,
 	}
 
@@ -206,22 +207,45 @@ func voiceCoreCompactToolDefs() map[string]map[string]any {
 			"type": "function",
 			"function": map[string]any{
 				"name":        "remember_user_preference",
-				"description": "持久化保存或移除用户长期个性化偏好与沟通规则。",
+				"description": "保存或移除用户事实性长期记忆（昵称、常用梗、背景偏好、生活备忘）；行为/播报规则须改用 propose_voice_rule_change。",
 				"parameters": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"category": map[string]any{
 							"type": "string",
-							"enum": []string{"nickname", "speech_rhythm", "broadcast_style", "slang", "preference", "custom_rule", "life_note"},
+							"enum": []string{"nickname", "slang", "preference", "life_note"},
 						},
 						"key":   map[string]any{"type": "string", "description": "slang 词条名"},
-						"value": map[string]any{"type": "string", "description": "偏好或记忆内容"},
+						"value": map[string]any{"type": "string", "description": "记忆内容"},
 						"action": map[string]any{
 							"type": "string",
 							"enum": []string{"upsert", "remove"},
 						},
 					},
 					"required": []string{"category", "value"},
+				},
+			},
+		},
+		"propose_voice_rule_change": {
+			"type": "function",
+			"function": map[string]any{
+				"name":        "propose_voice_rule_change",
+				"description": "提出个性化规则或播报门禁变更待用户确认（绝不静默写盘）。",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"op": map[string]any{
+							"type": "string",
+							"enum": []string{"add", "update", "delete", "toggle", "set_behavior"},
+						},
+						"rule_id":        map[string]any{"type": "string"},
+						"content":        map[string]any{"type": "string"},
+						"enabled":        map[string]any{"type": "boolean"},
+						"category":       map[string]any{"type": "string"},
+						"behavior_key":   map[string]any{"type": "string", "enum": []string{"proactive_push_idle_sec", "proactive_push_enabled"}},
+						"behavior_value": map[string]any{"type": "string"},
+					},
+					"required": []string{"op"},
 				},
 			},
 		},
@@ -344,6 +368,11 @@ func selectVoiceToolsForTurn(in voiceToolSelectInput) ([]map[string]any, string)
 		appendTool("lookup_iflyterm_help", false)
 	}
 
+	// Layer (b3) 0ms keyword-gated read-only rule list lookup (zero tokens on normal turns).
+	if hasVoiceRulesQueryCue(in.UserText) {
+		appendTool("get_voice_rules", false)
+	}
+
 	// Layer (c) Explicit gating for the 6 heavy read-only exploration tools.
 	heavyWant := matchHeavyReadOnlyVoiceTools(in)
 	for _, name := range voiceHeavyReadOnlyToolOrder {
@@ -446,6 +475,16 @@ func hasAnySubstring(s string, kws []string) bool {
 func hasExplicitUseToolCue(low string) bool {
 	return hasAnySubstring(low, []string{
 		"用工具查", "调工具查", "调用工具", "用工具看", "工具查一下", "工具帮我查",
+	})
+}
+
+func hasVoiceRulesQueryCue(raw string) bool {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	if low == "" {
+		return false
+	}
+	return hasAnySubstring(low, []string{
+		"规则", "习惯", "底线", "原则", "播报等待", "空闲门禁", "记住过", "个性化",
 	})
 }
 

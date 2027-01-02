@@ -147,6 +147,11 @@ test('§4.4 restricted route classification and 503 vs 401 vs local-mode zero-in
   assert.equal(isRemoteWebRestrictedRoute('/api/voice/config/save', 'POST'), true);
   assert.equal(isRemoteWebRestrictedRoute('/api/voice/habits', 'GET'), true);
   assert.equal(isRemoteWebRestrictedRoute('/api/voice/profile', 'GET'), true);
+  assert.equal(isRemoteWebRestrictedRoute('/api/voice/rules', 'GET'), true);
+  assert.equal(isRemoteWebRestrictedRoute('/api/voice/rules', 'POST'), true);
+  assert.equal(isRemoteWebRestrictedRoute('/api/voice/rules/behavior', 'PATCH'), true);
+  assert.equal(isRemoteWebRestrictedRoute('/api/voice/rules/confirm', 'POST'), true);
+  assert.equal(isRemoteWebRestrictedRoute('/api/voice/rules/pr_12345678', 'DELETE'), true);
   assert.equal(isRemoteWebRestrictedRoute('/api/voice/agent-profiles', 'GET'), true);
   assert.equal(isRemoteWebRestrictedRoute('/api/voice/import-agent', 'POST'), true);
   assert.equal(isRemoteWebRestrictedRoute('/api/voice/memory/export', 'GET'), true);

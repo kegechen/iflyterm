@@ -93,6 +93,7 @@ func TestVoiceWave2_ToolRegistryThreeLayersAndSchemaParity(t *testing.T) {
 		"propose_dispatch_to_agent",
 		"save_to_input_draft",
 		"remember_user_preference",
+		"propose_voice_rule_change",
 		voiceToolNameNavigateAppUI,
 	}
 	if gotOrder := extractToolNamesFromDefs(coreDefs); !reflect.DeepEqual(gotOrder, wantCoreOrder) {
@@ -132,7 +133,7 @@ func TestVoiceWave2_ToolRegistryThreeLayersAndSchemaParity(t *testing.T) {
 	fullJSON, _ := json.Marshal(voiceConciergeToolDefs())
 	// Rough conservative token estimate: ~3 bytes per mixed CN/EN JSON token.
 	estCoreTokens := len(coreJSON) / 3
-	if len(coreJSON) >= len(fullJSON)/3 || estCoreTokens > 1200 {
+	if len(coreJSON) >= len(fullJSON)/2 || estCoreTokens > 1350 {
 		t.Fatalf("compact Core JSON too large: core=%d bytes (~%d tok), full=%d bytes", len(coreJSON), estCoreTokens, len(fullJSON))
 	}
 
@@ -264,10 +265,10 @@ func TestVoiceWave2_ToolRegistryThreeLayersAndSchemaParity(t *testing.T) {
 		t.Fatalf("after unregister navigate_app_ui order = %v, want %v", got, wantCoreOrder)
 	}
 
-	// 1h. tool_mode="auto" returns full 14 tools; tool_mode="off" returns nil tools.
+	// 1h. tool_mode="auto" returns full 16 tools; tool_mode="off" returns nil tools.
 	autoDefs, autoMode := selectVoiceToolsForTurn(voiceToolSelectInput{ToolMode: "auto", UserText: "你好"})
-	if autoMode != "auto" || len(autoDefs) != 14 {
-		t.Fatalf("expected auto mode with 14 tools, got mode=%q len=%d", autoMode, len(autoDefs))
+	if autoMode != "auto" || len(autoDefs) != 16 {
+		t.Fatalf("expected auto mode with 16 tools, got mode=%q len=%d", autoMode, len(autoDefs))
 	}
 	offDefs, offMode := selectVoiceToolsForTurn(voiceToolSelectInput{ToolMode: "off", UserText: "帮我查 git log"})
 	if offMode != "off" || len(offDefs) != 0 {
@@ -1111,9 +1112,9 @@ func TestVoiceWave2_SessionToolModeOverrideMultiTurnChainAndSafetyGuards(t *test
 	if !containsString(extractToolNamesFromPayload(t, payloads[2]), "read_session_conversation") {
 		t.Fatalf("Turn 2 should carry over previous heavy tool read_session_conversation, got %v", extractToolNamesFromPayload(t, payloads[2]))
 	}
-	// Payload index 3 is Turn 3: chain auto-cleared to 5 Core tools.
-	if got := extractToolNamesFromPayload(t, payloads[3]); len(got) != 5 || containsString(got, "read_session_conversation") {
-		t.Fatalf("Turn 3 should auto-clear heavy tool chain back to 5 Core tools, got %v", got)
+	// Payload index 3 is Turn 3: chain auto-cleared to 6 Core tools.
+	if got := extractToolNamesFromPayload(t, payloads[3]); len(got) != 6 || containsString(got, "read_session_conversation") {
+		t.Fatalf("Turn 3 should auto-clear heavy tool chain back to 6 Core tools, got %v", got)
 	}
 	// Payload indices 4 & 5 are Turns 4 & 5: per-call off override omits tools.
 	if _, has := payloads[4]["tools"]; has {
@@ -1122,9 +1123,9 @@ func TestVoiceWave2_SessionToolModeOverrideMultiTurnChainAndSafetyGuards(t *test
 	if _, has := payloads[5]["tools"]; has {
 		t.Fatalf("Turn 5 should inherit session tool_mode=off override")
 	}
-	// Payload index 6 is Turn 6: default reset restores gated 5 Core tools.
-	if got := extractToolNamesFromPayload(t, payloads[6]); len(got) != 5 {
-		t.Fatalf("Turn 6 tool_mode=default should restore gated 5 Core tools, got %v", got)
+	// Payload index 6 is Turn 6: default reset restores gated 6 Core tools.
+	if got := extractToolNamesFromPayload(t, payloads[6]); len(got) != 6 {
+		t.Fatalf("Turn 6 tool_mode=default should restore gated 6 Core tools, got %v", got)
 	}
 
 	// 8b. Fail-closed git prefetch when returned wt_pid mismatches focusWTPID.

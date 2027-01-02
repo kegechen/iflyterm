@@ -954,8 +954,8 @@ func TestVoiceNav_SingleTurnLimitAndWave2RegistryParity(t *testing.T) {
 	if !containsString(extractToolNamesFromDefs(gatedDefs), voiceToolNameNavigateAppUI) {
 		t.Fatalf("gated mode must mount navigate_app_ui")
 	}
-	if !containsString(extractToolNamesFromDefs(autoDefs), voiceToolNameNavigateAppUI) || len(autoDefs) != 14 {
-		t.Fatalf("auto mode must mount all 14 tools including navigate_app_ui, got %d", len(autoDefs))
+	if !containsString(extractToolNamesFromDefs(autoDefs), voiceToolNameNavigateAppUI) || len(autoDefs) != 16 {
+		t.Fatalf("auto mode must mount all 16 tools including navigate_app_ui, got %d", len(autoDefs))
 	}
 	if len(offDefs) != 0 {
 		t.Fatalf("off mode must mount 0 tools, got %d", len(offDefs))

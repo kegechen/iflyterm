@@ -648,6 +648,8 @@ func TestVoicePhase2_MaxTokens850_28KBToolBudget_AndAdvisorSystemPrompt(t *testi
 		"approve_session_auth",
 		"propose_dispatch_to_agent",
 		"remember_user_preference",
+		"propose_voice_rule_change",
+		"get_voice_rules",
 		"lookup_iflyterm_help",
 		"navigate_app_ui",
 		"end_voice_call",
@@ -656,8 +658,8 @@ func TestVoicePhase2_MaxTokens850_28KBToolBudget_AndAdvisorSystemPrompt(t *testi
 			t.Fatalf("voiceConciergeToolDefs missing %q", want)
 		}
 	}
-	if len(defs) != 14 {
-		t.Fatalf("expected exactly 14 orthogonal tools in voiceConciergeToolDefs, got %d", len(defs))
+	if len(defs) != 16 {
+		t.Fatalf("expected exactly 16 orthogonal tools in voiceConciergeToolDefs, got %d", len(defs))
 	}
 	for _, legacy := range []string{"get_session_queue_status", "get_session_digest", "save_voice_habit"} {
 		if names[legacy] {

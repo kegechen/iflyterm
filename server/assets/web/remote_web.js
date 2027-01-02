@@ -40,6 +40,7 @@ const BLOCKED_PREFIXES = Object.freeze([
   '/api/voice/config',
   '/api/voice/habits',
   '/api/voice/profile',
+  '/api/voice/rules',
   '/api/voice/agent-profiles',
   '/api/voice/memory/export',
   '/api/voice/memory/import',

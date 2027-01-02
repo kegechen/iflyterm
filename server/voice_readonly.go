@@ -2296,21 +2296,23 @@ type voicePendingWatermarkAdvance struct {
 }
 
 type voiceTurnActionState struct {
-	proposesUsed     int
-	saveDraftsUsed   int
-	answersUsed      int
-	authsUsed        int
-	analysesUsed     int
-	uiActionsUsed    int
-	pendingUIAction  *voiceUIActionEvent
-	pendingWatermark *voicePendingWatermarkAdvance
+	proposesUsed      int
+	saveDraftsUsed    int
+	answersUsed       int
+	authsUsed         int
+	ruleChangesUsed   int
+	analysesUsed      int
+	uiActionsUsed     int
+	pendingUIAction   *voiceUIActionEvent
+	pendingRuleChange *voicePendingRuleChange
+	pendingWatermark  *voicePendingWatermarkAdvance
 }
 
 func (st *voiceTurnActionState) hasWriteActionUsed() bool {
 	if st == nil {
 		return false
 	}
-	return st.proposesUsed > 0 || st.saveDraftsUsed > 0 || st.answersUsed > 0 || st.authsUsed > 0
+	return st.proposesUsed > 0 || st.saveDraftsUsed > 0 || st.answersUsed > 0 || st.authsUsed > 0 || st.ruleChangesUsed > 0
 }
 
 var (

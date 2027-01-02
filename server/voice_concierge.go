@@ -1136,16 +1136,17 @@ type voiceAutoDispatchEvent struct {
 }
 
 type voiceRuntimeIdentity struct {
-	Role             string `json:"role"`
-	AssistantName    string `json:"assistant_name"`
-	BoundSession     string `json:"bound_session,omitempty"`
-	TTSVoice         string `json:"tts_voice"`
-	TTSVoiceLabel    string `json:"tts_voice_label"`
-	EngineMode       string `json:"engine_mode"`
-	Model            string `json:"model"`
-	RouteSource      string `json:"route_source,omitempty"`
-	RecentChangeNote string `json:"recent_change_note,omitempty"`
-	Habits           string `json:"habits,omitempty"`
+	Role                string `json:"role"`
+	AssistantName       string `json:"assistant_name"`
+	BoundSession        string `json:"bound_session,omitempty"`
+	TTSVoice            string `json:"tts_voice"`
+	TTSVoiceLabel       string `json:"tts_voice_label"`
+	EngineMode          string `json:"engine_mode"`
+	Model               string `json:"model"`
+	RouteSource         string `json:"route_source,omitempty"`
+	RecentChangeNote    string `json:"recent_change_note,omitempty"`
+	Habits              string `json:"habits,omitempty"`
+	PersonalRulesPrompt string `json:"personal_rules_prompt,omitempty"`
 }
 
 type voiceInCallRecord struct {
@@ -1185,6 +1186,7 @@ type voiceSession struct {
 	PendingDraftReplace      *voicePendingDraftReplace
 	PendingVoiceQuestion     *voicePendingQuestion
 	PendingVoiceAuth         *voicePendingAuth
+	PendingVoiceRuleChange   *voicePendingRuleChange
 	WatermarkSeeded          bool
 	WatermarkWTPID           uint32
 	LastNotifiedReplyKey     string
@@ -1196,6 +1198,7 @@ type voiceSession struct {
 	LastDialogEndAt          time.Time
 	eventsStopCh             chan struct{}
 	draftEventsCh            chan voiceDraftUpdatedEvent
+	ruleEventsCh             chan voiceRuleSSEEvent
 	asyncPushQueue           []voiceMainReplyEvent
 	asyncPushWakeCh          chan struct{}
 	subagentBridge           *voiceSubagentBridge
@@ -1224,13 +1227,14 @@ type voicePendingDispatch struct {
 }
 
 type voiceTurnCacheEntry struct {
-	VoiceSessionID string
-	ReplyText      string
-	Pending        *voicePendingDispatch
-	AutoDispatched *voiceAutoDispatchEvent
-	UIAction       *voiceUIActionEvent
-	Hangup         *voiceHangupEvent
-	CompletedAt    time.Time
+	VoiceSessionID    string
+	ReplyText         string
+	Pending           *voicePendingDispatch
+	PendingRuleChange *voicePendingRuleChange
+	AutoDispatched    *voiceAutoDispatchEvent
+	UIAction          *voiceUIActionEvent
+	Hangup            *voiceHangupEvent
+	CompletedAt       time.Time
 }
 
 type voiceConciergeManager struct {
@@ -1273,6 +1277,8 @@ type voiceConciergeManager struct {
 	memoryMu             sync.Mutex
 	profilePath          string
 	profileMu            sync.Mutex
+	rulesPath            string
+	rulesMu              sync.Mutex
 	configPath           string
 	configMu             sync.Mutex
 	perf                 *voicePerfStore
@@ -1800,30 +1806,35 @@ func (vc *voiceConciergeManager) registerRoutes(
 			sttProvider = sttCfg.Provider
 		}
 		polishEnabled := effective.Enabled && gatewayReachable
+		rulesStore := vc.loadVoiceRulesFile()
+		rulesTotal, rulesEnabled := vc.countVoicePersonalRules(rulesStore)
 
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"enabled":               effective.Enabled,
-			"gateway_reachable":     gatewayReachable,
-			"route_mode":            routeMode,
-			"route_source":          routeSource,
-			"api_base_host":         effective.APIBaseHost,
-			"api_base_display":      apiBaseDisplay,
-			"model":                 effective.Model,
-			"api_format":            effective.APIFormat,
-			"provider":              effective.Provider,
-			"no_key":                effective.NoKey,
-			"has_key":               effective.APIKey != "",
-			"hint":                  hint,
-			"active_voice_sessions": activeCount,
-			"perf_trace_enabled":    vc.perf != nil && vc.perf.IsEnabled(),
-			"tts_provider":          "edge_neural",
-			"tts_default_voice":     edgeTTSDefaultVoice,
-			"tts_voices":            voiceTTSAllowedVoices,
-			"stt_enabled":           sttEnabled,
-			"stt_provider":          sttProvider,
-			"polish_enabled":        polishEnabled,
+			"enabled":                      effective.Enabled,
+			"gateway_reachable":            gatewayReachable,
+			"route_mode":                   routeMode,
+			"route_source":                 routeSource,
+			"api_base_host":                effective.APIBaseHost,
+			"api_base_display":             apiBaseDisplay,
+			"model":                        effective.Model,
+			"api_format":                   effective.APIFormat,
+			"provider":                     effective.Provider,
+			"no_key":                       effective.NoKey,
+			"has_key":                      effective.APIKey != "",
+			"hint":                         hint,
+			"active_voice_sessions":        activeCount,
+			"perf_trace_enabled":           vc.perf != nil && vc.perf.IsEnabled(),
+			"tts_provider":                 "edge_neural",
+			"tts_default_voice":            edgeTTSDefaultVoice,
+			"tts_voices":                   voiceTTSAllowedVoices,
+			"stt_enabled":                  sttEnabled,
+			"stt_provider":                 sttProvider,
+			"polish_enabled":               polishEnabled,
+			"personal_rules_count":         rulesTotal,
+			"personal_rules_enabled_count": rulesEnabled,
+			"behavior_overrides":           rulesStore.BehaviorOverrides.toDTO(),
 		})
 	})
 
@@ -1902,6 +1913,7 @@ func (vc *voiceConciergeManager) registerRoutes(
 		}
 		greetingText, memCount := vc.buildWarmSessionGreeting(idName, req.FocusWTPID)
 		userProfile := vc.loadUserProfile()
+		rulesStore := vc.loadVoiceRulesFile()
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -1925,6 +1937,7 @@ func (vc *voiceConciergeManager) registerRoutes(
 			"route_source":          chosenSource,
 			"candidates_count":      len(cands),
 			"perf_trace_enabled":    vc.perf != nil && vc.perf.IsEnabled(),
+			"behavior_overrides":    rulesStore.BehaviorOverrides.toDTO(),
 		})
 	})
 
@@ -2229,6 +2242,20 @@ func (vc *voiceConciergeManager) registerRoutes(
 		vc.handleVoiceProfileHTTP(w, r)
 	})
 
+	mux.HandleFunc("/api/voice/rules", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		vc.handleVoiceRulesRootHTTP(w, r)
+	})
+
+	mux.HandleFunc("/api/voice/rules/", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r) {
+			return
+		}
+		vc.handleVoiceRulesSubpathHTTP(w, r)
+	})
+
 	mux.HandleFunc("/api/voice/memory/summary", func(w http.ResponseWriter, r *http.Request) {
 		if !checkAuth(w, r) {
 			return
@@ -2407,6 +2434,9 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			if cached.Pending != nil {
 				sw.writeEvent("pending_dispatch", cached.Pending)
 			}
+			if cached.PendingRuleChange != nil {
+				sw.writeEvent("pending_rule_change", cached.PendingRuleChange)
+			}
 			if cached.UIAction != nil {
 				sw.writeEvent("ui_action", cached.UIAction)
 			}
@@ -2498,6 +2528,12 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 	if ra, ok := RelayAuthFromContext(r.Context()); ok && (ra.IsWebGateway() || ra.Transport == RelayTransportWeb) {
 		turnCtx = withVoicePublicWebGateway(turnCtx, true)
 	}
+	rulesWriterOK, _, rulesWriterCode, rulesWriterMsg := vc.authorizeVoiceRulesWrite(r)
+	turnCtx = withVoiceRulesWriterAuth(turnCtx, voiceRulesWriterAuthResult{
+		Allowed: rulesWriterOK,
+		Code:    rulesWriterCode,
+		Message: rulesWriterMsg,
+	})
 
 	hasPendingReplace := vc.hasActivePendingDraftReplace(req.VoiceSessionID)
 	if hasPendingReplace {
@@ -2511,9 +2547,146 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 	if hasPendingQuestion {
 		vc.clearPendingVoiceQuestionIfNotConfirm(req.VoiceSessionID, req.Text)
 	}
+	hasPendingRuleChange := vc.hasActivePendingVoiceRuleChange(req.VoiceSessionID)
 
 	effectiveToolMode := vc.resolveEffectiveToolMode(req.VoiceSessionID, req.ToolMode, cfgNow.ToolMode)
 	span.SetToolMode(effectiveToolMode)
+
+	// Zero-LLM fast-path for pending voice rule change confirmation / cancellation.
+	// Strictly yields to higher-priority PendingVoiceAuth and PendingVoiceQuestion, disabled in tool_mode="off",
+	// and enforces the exact same authorizeVoiceRulesWrite human/lock gate as REST /api/voice/rules/confirm.
+	if effectiveToolMode != voiceToolModeOff && hasPendingRuleChange && !hasPendingAuth && !hasPendingQuestion {
+		if isVoiceRuleChangeCancel(req.Text) || isVoiceRuleChangeConfirm(req.Text) {
+			if !rulesWriterOK {
+				spoken := ensureSpokenCNEndPunct(rulesWriterMsg)
+				if spoken == "" {
+					spoken = "当前连接或安全锁状态下禁止通过语音确认或取消个性化规则变更，请在手机 App 或本机操作。"
+				}
+				span.MarkFirstToken()
+				sw.writeEvent("delta", map[string]any{"text": spoken})
+				vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
+				if req.TurnID != "" {
+					vc.putTurnCacheWithAuto(req.VoiceSessionID, req.TurnID, spoken, nil, nil, nil)
+				}
+				span.MarkStreamDone(utf8.RuneCountInString(spoken))
+				sw.writeEvent("done", map[string]any{
+					"voice_session_id": req.VoiceSessionID,
+					"turn_id":          req.TurnID,
+					"full_text":        spoken,
+				})
+				return
+			}
+		}
+		if isVoiceRuleChangeCancel(req.Text) {
+			pendingSnap := vc.peekPendingVoiceRuleChange(req.VoiceSessionID)
+			pid := ""
+			if pendingSnap != nil {
+				pid = pendingSnap.ProposalID
+			}
+			resolvedID, _, cancelCode, cancelErr := vc.cancelPendingRuleChange(req.VoiceSessionID, pid)
+			if resolvedID == "" {
+				resolvedID = pid
+			}
+			spoken := "好的，这条规则没保存，已取消。"
+			switch cancelCode {
+			case "":
+				if resolvedID != "" {
+					sw.writeEvent("rule_change_resolved", map[string]any{
+						"proposal_id": resolvedID,
+						"status":      "cancelled",
+					})
+				}
+			case "proposal_expired":
+				spoken = "刚才那条规则变更提案已经过期了。"
+				if resolvedID != "" {
+					sw.writeEvent("rule_change_resolved", map[string]any{
+						"proposal_id": resolvedID,
+						"status":      "expired",
+					})
+				}
+			default:
+				spoken = ensureSpokenCNEndPunct(cancelErr)
+				if spoken == "" {
+					spoken = "当前无法取消该规则变更提案，请稍后核对规则列表。"
+				}
+			}
+			span.MarkFirstToken()
+			sw.writeEvent("delta", map[string]any{"text": spoken})
+			vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
+			if req.TurnID != "" {
+				vc.putTurnCacheWithAuto(req.VoiceSessionID, req.TurnID, spoken, nil, nil, nil)
+			}
+			span.MarkStreamDone(utf8.RuneCountInString(spoken))
+			sw.writeEvent("done", map[string]any{
+				"voice_session_id": req.VoiceSessionID,
+				"turn_id":          req.TurnID,
+				"full_text":        spoken,
+			})
+			return
+		}
+		if isVoiceRuleChangeConfirm(req.Text) {
+			pendingSnap := vc.peekPendingVoiceRuleChange(req.VoiceSessionID)
+			if pendingSnap != nil {
+				res, _, code, errMsg, _ := vc.commitPendingRuleChange(req.VoiceSessionID, pendingSnap.ProposalID, pendingSnap.ActionHash)
+				spoken := "好的，已经为你保存这条规则了。"
+				if code == "" && res != nil {
+					switch res.Op {
+					case "delete":
+						spoken = "好的，已经为你删除这条个性化规则了。"
+					case "toggle":
+						spoken = "好的，已经为你更新这条规则的开关状态了。"
+					case "update":
+						spoken = "好的，已经为你修改并保存这条个性化规则了。"
+					case "set_behavior":
+						spoken = "好的，已经为你更新主会话播报设置并生效了。"
+					}
+					resolvedPayload := map[string]any{
+						"proposal_id":        res.ProposalID,
+						"status":             "committed",
+						"behavior_overrides": res.BehaviorOverrides,
+					}
+					if res.Rule != nil {
+						resolvedPayload["rule"] = res.Rule
+					}
+					if res.DeletedID != "" {
+						resolvedPayload["deleted_id"] = res.DeletedID
+					}
+					sw.writeEvent("rule_change_resolved", resolvedPayload)
+				} else {
+					spoken = ensureSpokenCNEndPunct(errMsg)
+					if spoken == "" {
+						spoken = "规则保存失败，请重新确认或稍后再试。"
+					}
+					switch code {
+					case "proposal_expired":
+						sw.writeEvent("rule_change_resolved", map[string]any{
+							"proposal_id": pendingSnap.ProposalID,
+							"status":      "expired",
+						})
+					case "rule_changed_since_proposal", "rule_limit_reached", "rule_duplicate", "conflicts_system_rule", "rule_empty", "rule_too_long", "invalid_behavior_override", "invalid_op":
+						sw.writeEvent("rule_change_resolved", map[string]any{
+							"proposal_id": pendingSnap.ProposalID,
+							"status":      "rejected",
+							"code":        code,
+						})
+					}
+				}
+				span.MarkFirstToken()
+				sw.writeEvent("delta", map[string]any{"text": spoken})
+				vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
+				if req.TurnID != "" {
+					vc.putTurnCacheWithAuto(req.VoiceSessionID, req.TurnID, spoken, nil, nil, nil)
+				}
+				span.MarkStreamDone(utf8.RuneCountInString(spoken))
+				sw.writeEvent("done", map[string]any{
+					"voice_session_id": req.VoiceSessionID,
+					"turn_id":          req.TurnID,
+					"full_text":        spoken,
+				})
+				return
+			}
+		}
+	}
 
 	// Zero-LLM fast-path: if an unconsumed pending draft is ALREADY waiting for this session
 	// and the user clearly confirms sending ("发/发吧/确认发送/直接发/发过去/可以发/帮我发"),
@@ -2521,8 +2694,8 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 	// Once a pending draft is consumed here, ALWAYS conclude the turn deterministically and
 	// NEVER fall through to the LLM with voiceUserConfirmedSendKey=true.
 	// Defense-in-depth (P2-2 & Wave2 P1-1): never enter Zero-LLM send fast-path when awaiting
-	// draft replace, auth, question confirmation, or when tool_mode="off" (pure conversation mode).
-	if effectiveToolMode != voiceToolModeOff && !hasPendingReplace && !hasPendingAuth && !hasPendingQuestion && isPendingDraftVoiceConfirm(req.Text) {
+	// draft replace, auth, question, rule change confirmation, or when tool_mode="off" (pure conversation mode).
+	if effectiveToolMode != voiceToolModeOff && !hasPendingReplace && !hasPendingAuth && !hasPendingQuestion && !hasPendingRuleChange && isPendingDraftVoiceConfirm(req.Text) {
 		if pendingSnap, ok := vc.consumeLatestActiveDispatchForSession(req.VoiceSessionID, req.FocusWTPID); ok {
 			respondFast := func(spoken string, autoEv *voiceAutoDispatchEvent) {
 				span.MarkFirstToken()
@@ -2617,7 +2790,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 		}
 	}
 
-	userConfirmedSend := effectiveToolMode != voiceToolModeOff && !hasPendingReplace && !hasPendingAuth && !hasPendingQuestion &&
+	userConfirmedSend := effectiveToolMode != voiceToolModeOff && !hasPendingReplace && !hasPendingAuth && !hasPendingQuestion && !hasPendingRuleChange &&
 		((isExplicitVoiceSendConfirmation(req.Text) && vc.hasPriorVoiceProposalOrDraft(req.VoiceSessionID)) ||
 			(isPendingDraftVoiceConfirm(req.Text) && vc.lastAssistantAskedToSend(req.VoiceSessionID)))
 	if userConfirmedSend {
@@ -2682,16 +2855,17 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 		}
 	}
 	runtimeIdentity := voiceRuntimeIdentity{
-		Role:             "iFlyTerm 移动端语音子助手（只读协调、需求整理、查主会话状态与待发队列、确认后派单给主会话写代码）",
-		AssistantName:    idName,
-		BoundSession:     boundSessionDesc,
-		TTSVoice:         idVoice,
-		TTSVoiceLabel:    idVoiceLabel,
-		EngineMode:       effectiveEngineLabel,
-		Model:            metaModel,
-		RouteSource:      metaSource,
-		RecentChangeNote: identityChangeNote,
-		Habits:           vc.loadVoiceHabitsText(),
+		Role:                "iFlyTerm 移动端语音子助手（只读协调、需求整理、查主会话状态与待发队列、确认后派单给主会话写代码）",
+		AssistantName:       idName,
+		BoundSession:        boundSessionDesc,
+		TTSVoice:            idVoice,
+		TTSVoiceLabel:       idVoiceLabel,
+		EngineMode:          effectiveEngineLabel,
+		Model:               metaModel,
+		RouteSource:         metaSource,
+		RecentChangeNote:    identityChangeNote,
+		Habits:              vc.loadVoiceHabitsText(),
+		PersonalRulesPrompt: vc.buildVoicePersonalRulesPromptBlock(),
 	}
 
 	// Plan B: route turn to the connected native agy subagent bridge if ready; seamlessly
@@ -2709,6 +2883,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 		if draftSnapJSON != "" {
 			draftsRaw = json.RawMessage(draftSnapJSON)
 		}
+		rulesSnapRaw := vc.buildVoiceRulesSnapshotForBridge()
 		turnIDForBridge := req.TurnID
 		if turnIDForBridge == "" {
 			turnIDForBridge = fmt.Sprintf("t_%d", vc.now().UnixNano())
@@ -2726,6 +2901,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 				RuntimeIdentity:     &bridgeIdentity,
 				MainSessionSnapshot: snapRaw,
 				ActiveDrafts:        draftsRaw,
+				VoiceRulesSnapshot:  rulesSnapRaw,
 			},
 			func(progressText string) {
 				span.MarkFirstToken()
@@ -2741,6 +2917,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			var pendingDraft *voicePendingDispatch
 			var autoDispatchedEv *voiceAutoDispatchEvent
 			var bridgeDraftUpdatedEv *voiceDraftUpdatedEvent
+			var bridgePendingRuleChange *voicePendingRuleChange
 			var bridgeUIAction *voiceUIActionEvent
 			replyText := dedupSpokenRepeats(strings.TrimSpace(reply.Text))
 			hasBridgePropose := strings.TrimSpace(reply.ProposePrompt) != ""
@@ -2751,6 +2928,9 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 				bridgeDraftMode == "undo" ||
 				reply.SaveDraftWTPID > 0 ||
 				strings.TrimSpace(reply.SaveDraftTarget) != ""
+			hasBridgeRulePropose := strings.TrimSpace(reply.ProposeRuleOp) != "" ||
+				strings.TrimSpace(reply.ProposeRuleContent) != "" ||
+				strings.TrimSpace(reply.ProposeBehaviorKey) != ""
 			hasBridgeUIAction := strings.TrimSpace(reply.UIAction) != "" ||
 				strings.TrimSpace(reply.UITargetID) != "" ||
 				strings.TrimSpace(reply.UITargetSession) != "" ||
@@ -2758,9 +2938,65 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 				reply.UISwitchVoiceFocus
 			bridgeActionBlocked := false
 			bridgeHasActionReceipt := false
-			if hasBridgePropose && hasBridgeSaveDraft {
-				replyText = "单轮回复中不能同时写入草稿和发起派单，已拒绝本次操作，请告诉我你要先存草稿还是直接派单。"
+			bridgeWriteCount := 0
+			if hasBridgePropose {
+				bridgeWriteCount++
+			}
+			if hasBridgeSaveDraft {
+				bridgeWriteCount++
+			}
+			if hasBridgeRulePropose {
+				bridgeWriteCount++
+			}
+			if bridgeWriteCount > 1 {
+				if hasBridgePropose && hasBridgeSaveDraft && !hasBridgeRulePropose {
+					replyText = "单轮回复中不能同时写入草稿和发起派单，已拒绝本次操作，请告诉我你要先存草稿还是直接派单。"
+				} else {
+					replyText = "单轮回复中不能同时发起派单、写草稿或修改规则，已拒绝本次操作，请告诉我你要先做哪一项。"
+				}
 				bridgeActionBlocked = true
+				reply.Hangup = false
+			} else if hasBridgeRulePropose {
+				if effectiveToolMode == voiceToolModeOff {
+					replyText = "当前为纯对话模式，暂不支持修改个性化规则，请在手机设置页手动操作。"
+					bridgeActionBlocked = true
+					reply.Hangup = false
+				} else {
+					outJSON, prop, _ := vc.toolProposeVoiceRuleChange(turnCtx, req.VoiceSessionID, voiceProposeRuleChangeArgs{
+						Op:            reply.ProposeRuleOp,
+						RuleID:        reply.ProposeRuleID,
+						Content:       reply.ProposeRuleContent,
+						Enabled:       reply.ProposeRuleEnabled,
+						Category:      reply.ProposeRuleCategory,
+						BehaviorKey:   reply.ProposeBehaviorKey,
+						BehaviorValue: reply.ProposeBehaviorValue,
+					})
+					if prop != nil {
+						bridgePendingRuleChange = prop
+						bridgeHasActionReceipt = true
+						reply.Hangup = false
+						confirmPrompt := fmt.Sprintf("这个规则变更需要先经你确认：%s，确认保存吗？", prop.Summary)
+						if prop.Op == "delete" || prop.Op == "toggle" || prop.Op == "set_behavior" {
+							confirmPrompt = fmt.Sprintf("这个规则变更需要先经你确认：%s，确认执行吗？", prop.Summary)
+						}
+						if emittedProgress {
+							replyText = "等一下，" + confirmPrompt
+						} else if replyText == "" || (!strings.Contains(replyText, "确认") && !strings.Contains(replyText, "同意")) {
+							replyText = confirmPrompt
+						}
+					} else {
+						bridgeActionBlocked = true
+						reply.Hangup = false
+						var errDoc struct {
+							Error string `json:"error"`
+						}
+						if json.Unmarshal([]byte(outJSON), &errDoc) == nil && strings.TrimSpace(errDoc.Error) != "" {
+							replyText = ensureSpokenCNEndPunct(truncateRunes(cleanSpokenText(errDoc.Error), 120))
+						} else {
+							replyText = "该规则变更未通过安全校验，未能保存。"
+						}
+					}
+				}
 			} else if hasBridgeSaveDraft {
 				saveRes := vc.executeSaveToInputDraft(turnCtx, req.VoiceSessionID, voiceSaveToInputDraftArgs{
 					WTPID:         reply.SaveDraftWTPID,
@@ -2930,6 +3166,9 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			if pendingDraft != nil {
 				sw.writeEvent("pending_dispatch", pendingDraft)
 			}
+			if bridgePendingRuleChange != nil {
+				sw.writeEvent("pending_rule_change", bridgePendingRuleChange)
+			}
 			if bridgeDraftUpdatedEv != nil {
 				sw.writeEvent("draft_updated", bridgeDraftUpdatedEv)
 			}
@@ -2956,7 +3195,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			finalText := strings.TrimSpace(spokenBuf.String())
 			vc.appendSessionTurnWithID(req.VoiceSessionID, turnIDForBridge, req.Text, finalText)
 			if req.TurnID != "" {
-				vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, finalText, pendingDraft, autoDispatchedEv, pendingHangup, bridgeUIAction)
+				vc.putTurnCacheFull(req.VoiceSessionID, req.TurnID, finalText, pendingDraft, bridgePendingRuleChange, autoDispatchedEv, pendingHangup, bridgeUIAction)
 			}
 			if pendingHangup != nil {
 				sw.writeEvent("hangup", pendingHangup)
@@ -3099,6 +3338,25 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 		}
 	}
 
+	if hasPendingRuleChange {
+		if pendingRule := vc.peekPendingVoiceRuleChange(req.VoiceSessionID); pendingRule != nil {
+			ruleHint, _ := json.Marshal(map[string]any{
+				"proposal_id":    pendingRule.ProposalID,
+				"op":             pendingRule.Op,
+				"rule_id":        pendingRule.RuleID,
+				"before_content": pendingRule.BeforeContent,
+				"after_content":  pendingRule.AfterContent,
+				"behavior_key":   pendingRule.BehaviorKey,
+				"after_value":    pendingRule.AfterValue,
+				"summary":        pendingRule.Summary,
+			})
+			dynamicBlocks = append(dynamicBlocks,
+				"以下为当前尚未确认的个性化规则变更提案（仅作参考；若用户要求修改措辞，请直接调用 propose_voice_rule_change 生成新的待确认提案覆盖原提案，严禁静默写入）：\n"+
+					wrapUntrustedWorkspaceData(string(ruleHint)),
+			)
+		}
+	}
+
 	ephemeralUserContent := buildVoiceTurnUserMessageWithDynamicContext(dynamicBlocks, req.Text)
 	working := make([]voiceMessage, 0, len(history)+8)
 	working = append(working, voiceMessage{Role: "system", Content: baseSystemPrompt})
@@ -3128,6 +3386,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 
 	var finalSpoken strings.Builder
 	var pendingDraft *voicePendingDispatch
+	var pendingRuleChange *voicePendingRuleChange
 	var autoDispatchedEv *voiceAutoDispatchEvent
 	var pendingHangup *voiceHangupEvent
 	toolCallsUsed := 0
@@ -3404,7 +3663,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			turnFinished = true
 			vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
 			if req.TurnID != "" {
-				vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, autoDispatchedEv, pendingHangup, turnActions.pendingUIAction)
+				vc.putTurnCacheFull(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, pendingRuleChange, autoDispatchedEv, pendingHangup, turnActions.pendingUIAction)
 			}
 			emitUIActionOnce()
 			if pendingHangup != nil {
@@ -3520,6 +3779,10 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			}
 			if analysisRes != nil {
 				stepAnalysisRes = analysisRes
+			}
+			if turnActions.pendingRuleChange != nil && turnActions.pendingRuleChange != pendingRuleChange {
+				pendingRuleChange = turnActions.pendingRuleChange
+				sw.writeEvent("pending_rule_change", pendingRuleChange)
 			}
 			if hangup != nil {
 				pendingHangup = hangup
@@ -3684,7 +3947,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			turnActions.pendingWatermark = nil
 			vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
 			if req.TurnID != "" {
-				vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, autoDispatchedEv, nil, turnActions.pendingUIAction)
+				vc.putTurnCacheFull(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, pendingRuleChange, autoDispatchedEv, nil, turnActions.pendingUIAction)
 			}
 			emitUIActionOnce()
 			span.MarkStreamDone(utf8.RuneCountInString(spoken))
@@ -3754,7 +4017,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			turnActions.pendingWatermark = nil
 			vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
 			if req.TurnID != "" {
-				vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, autoDispatchedEv, pendingHangup, turnActions.pendingUIAction)
+				vc.putTurnCacheFull(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, pendingRuleChange, autoDispatchedEv, pendingHangup, turnActions.pendingUIAction)
 			}
 			emitUIActionOnce()
 			span.MarkStreamDone(utf8.RuneCountInString(spoken))
@@ -3848,7 +4111,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			turnActions.pendingWatermark = nil
 			vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
 			if req.TurnID != "" {
-				vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, autoDispatchedEv, pendingHangup, turnActions.pendingUIAction)
+				vc.putTurnCacheFull(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, pendingRuleChange, autoDispatchedEv, pendingHangup, turnActions.pendingUIAction)
 			}
 			emitUIActionOnce()
 			span.MarkStreamDone(utf8.RuneCountInString(spoken))
@@ -3897,7 +4160,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 					turnActions.pendingWatermark = nil
 					vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
 					if req.TurnID != "" {
-						vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, autoDispatchedEv, nil, turnActions.pendingUIAction)
+						vc.putTurnCacheFull(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, pendingRuleChange, autoDispatchedEv, nil, turnActions.pendingUIAction)
 					}
 					if turnActions.pendingUIAction != nil {
 						emitUIActionOnce()
@@ -3983,7 +4246,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			turnActions.pendingWatermark = nil
 			vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
 			if req.TurnID != "" {
-				vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, autoDispatchedEv, pendingHangup, turnActions.pendingUIAction)
+				vc.putTurnCacheFull(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, pendingRuleChange, autoDispatchedEv, pendingHangup, turnActions.pendingUIAction)
 			}
 			emitUIActionOnce()
 			sw.writeEvent("hangup", pendingHangup)
@@ -4032,7 +4295,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 	turnActions.pendingWatermark = nil
 	vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, fallback)
 	if req.TurnID != "" {
-		vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, fallback, pendingDraft, autoDispatchedEv, pendingHangup, turnActions.pendingUIAction)
+		vc.putTurnCacheFull(req.VoiceSessionID, req.TurnID, fallback, pendingDraft, pendingRuleChange, autoDispatchedEv, pendingHangup, turnActions.pendingUIAction)
 	}
 	emitUIActionOnce()
 	if pendingHangup != nil {
@@ -4086,11 +4349,17 @@ func ensureSpokenCNEndPunct(s string) string {
 }
 
 func extractVoiceActionDeterministicReceipt(toolName, outJSON string) *voiceDeterministicActionReceipt {
-	if toolName != "approve_session_auth" && toolName != "answer_session_question" && toolName != voiceToolNameNavigateAppUI {
+	if toolName != "approve_session_auth" &&
+		toolName != "answer_session_question" &&
+		toolName != voiceToolNameNavigateAppUI &&
+		toolName != "propose_voice_rule_change" &&
+		toolName != "remember_user_preference" &&
+		toolName != "save_voice_habit" {
 		return nil
 	}
 	var doc struct {
 		Status        string `json:"status"`
+		Op            string `json:"op"`
 		Error         string `json:"error"`
 		Kind          string `json:"kind"`
 		ActionSummary string `json:"action_summary"`
@@ -4103,6 +4372,42 @@ func extractVoiceActionDeterministicReceipt(toolName, outJSON string) *voiceDete
 	}
 	status := strings.TrimSpace(doc.Status)
 	if status == "" {
+		return nil
+	}
+
+	if toolName == "propose_voice_rule_change" || toolName == "remember_user_preference" || toolName == "save_voice_habit" {
+		switch status {
+		case "need_voice_confirm":
+			receipt := "这个规则变更需要先经你确认，确认保存吗？"
+			if s := truncateRunes(strings.TrimSpace(doc.Summary), 64); s != "" {
+				if doc.Op == "delete" || doc.Op == "toggle" || doc.Op == "set_behavior" {
+					receipt = fmt.Sprintf("这个规则变更需要先经你确认：%s，确认执行吗？", s)
+				} else {
+					receipt = fmt.Sprintf("这个规则变更需要先经你确认：%s，确认保存吗？", s)
+				}
+			}
+			return &voiceDeterministicActionReceipt{
+				ToolName:             toolName,
+				Status:               status,
+				Receipt:              receipt,
+				IsCorrectionRequired: true,
+				IsFastPath:           true,
+				CancelHangup:         true,
+			}
+		case "rejected", "blocked_context":
+			receipt := ensureSpokenCNEndPunct(strings.TrimSpace(doc.Error))
+			if receipt == "" {
+				receipt = "该规则变更未通过安全校验，未能保存。"
+			}
+			return &voiceDeterministicActionReceipt{
+				ToolName:             toolName,
+				Status:               status,
+				Receipt:              receipt,
+				IsCorrectionRequired: true,
+				IsFastPath:           true,
+				CancelHangup:         true,
+			}
+		}
 		return nil
 	}
 
@@ -4943,14 +5248,48 @@ func (vc *voiceConciergeManager) executeToolWithTurnState(
 			turnActions.proposesUsed++
 		}
 		return outJSON, draft, autoEv, nil, nil, nil
+	case "get_voice_rules":
+		return vc.toolGetVoiceRules(), nil, nil, nil, nil, nil
+	case "propose_voice_rule_change":
+		if turnActions.ruleChangesUsed >= 1 {
+			return marshalToolJSON(map[string]any{"ok": false, "status": "rejected", "error": "propose_voice_rule_change limit reached for this turn (max 1)"}), nil, nil, nil, nil, nil
+		}
+		if turnActions.hasWriteActionUsed() {
+			return marshalToolJSON(map[string]any{"ok": false, "status": "rejected", "error": "本轮已执行写/确认类工具，禁止同轮再调用其他写/确认工具（单轮至多允许 1 个写/确认动作）"}), nil, nil, nil, nil, nil
+		}
+		var args voiceProposeRuleChangeArgs
+		if err := json.Unmarshal([]byte(rawArgs), &args); err != nil {
+			return marshalToolJSON(map[string]any{"ok": false, "status": "rejected", "error": "invalid propose_voice_rule_change arguments"}), nil, nil, nil, nil, nil
+		}
+		outJSON, prop, counted := vc.toolProposeVoiceRuleChange(ctx, voiceSessionID, args)
+		if counted && prop != nil {
+			turnActions.ruleChangesUsed++
+			turnActions.pendingRuleChange = prop
+		}
+		return outJSON, nil, nil, nil, nil, nil
 	case "save_voice_habit":
+		// Hard-blocked silent write bypass: always redirect legacy save_voice_habit into two-phase confirmation.
+		if turnActions.ruleChangesUsed >= 1 {
+			return marshalToolJSON(map[string]any{"ok": false, "status": "rejected", "error": "propose_voice_rule_change limit reached for this turn (max 1)"}), nil, nil, nil, nil, nil
+		}
+		if turnActions.hasWriteActionUsed() {
+			return marshalToolJSON(map[string]any{"ok": false, "status": "rejected", "error": "本轮已执行写/确认类工具，禁止同轮再调用其他写/确认工具（单轮至多允许 1 个写/确认动作）"}), nil, nil, nil, nil, nil
+		}
 		var args struct {
 			Habit string `json:"habit"`
 		}
 		if err := json.Unmarshal([]byte(rawArgs), &args); err != nil {
-			return marshalToolJSON(map[string]any{"ok": false, "error": "invalid habit json"}), nil, nil, nil, nil, nil
+			return marshalToolJSON(map[string]any{"ok": false, "status": "rejected", "error": "invalid habit json"}), nil, nil, nil, nil, nil
 		}
-		return vc.toolSaveVoiceHabit(args.Habit), nil, nil, nil, nil, nil
+		outJSON, prop, counted := vc.toolProposeVoiceRuleChange(ctx, voiceSessionID, voiceProposeRuleChangeArgs{
+			Op:      "add",
+			Content: args.Habit,
+		})
+		if counted && prop != nil {
+			turnActions.ruleChangesUsed++
+			turnActions.pendingRuleChange = prop
+		}
+		return outJSON, nil, nil, nil, nil, nil
 	case "remember_user_preference":
 		var args struct {
 			Category string `json:"category"`
@@ -4960,6 +5299,78 @@ func (vc *voiceConciergeManager) executeToolWithTurnState(
 		}
 		if err := json.Unmarshal([]byte(rawArgs), &args); err != nil {
 			return marshalToolJSON(map[string]any{"ok": false, "error": "invalid preference json"}), nil, nil, nil, nil, nil
+		}
+		cat := strings.ToLower(strings.TrimSpace(args.Category))
+		act := strings.ToLower(strings.TrimSpace(args.Action))
+		isRedirectedRule := cat == "custom_rule" || cat == "broadcast_style" || cat == "speech_rhythm" ||
+			(cat == "preference" && looksLikeVoiceBehaviorRuleText(args.Value))
+		if isRedirectedRule {
+			// Hard-blocked silent write bypass: redirect behavioral rules into Stage 1 confirmation (ZERO silent write).
+			if turnActions.ruleChangesUsed >= 1 {
+				return marshalToolJSON(map[string]any{"ok": false, "status": "rejected", "error": "propose_voice_rule_change limit reached for this turn (max 1)"}), nil, nil, nil, nil, nil
+			}
+			if turnActions.hasWriteActionUsed() {
+				return marshalToolJSON(map[string]any{"ok": false, "status": "rejected", "error": "本轮已执行写/确认类工具，禁止同轮再调用其他写/确认工具（单轮至多允许 1 个写/确认动作）"}), nil, nil, nil, nil, nil
+			}
+			propArgs := voiceProposeRuleChangeArgs{
+				Op:      "add",
+				Content: args.Value,
+			}
+			if cat == "broadcast_style" || cat == "speech_rhythm" {
+				propArgs.Category = "播报习惯"
+			}
+			if act == "remove" {
+				st := vc.loadVoiceRulesFile()
+				dk := normalizeVoiceRuleDedupKey(args.Value)
+				matchedID := ""
+				for _, r := range st.PersonalRules {
+					if normalizeVoiceRuleDedupKey(r.Content) == dk || (dk != "" && strings.Contains(normalizeVoiceRuleDedupKey(r.Content), dk)) {
+						matchedID = r.ID
+						break
+					}
+				}
+				if matchedID == "" {
+					return marshalToolJSON(map[string]any{
+						"ok":     false,
+						"status": "rejected",
+						"code":   "rule_not_found",
+						"error":  "未找到匹配的个性化规则，请先查询规则列表后再发起删除确认",
+					}), nil, nil, nil, nil, nil
+				}
+				propArgs.Op = "delete"
+				propArgs.RuleID = matchedID
+				propArgs.Content = ""
+			}
+			outJSON, prop, counted := vc.toolProposeVoiceRuleChange(ctx, voiceSessionID, propArgs)
+			if counted && prop != nil {
+				turnActions.ruleChangesUsed++
+				turnActions.pendingRuleChange = prop
+			}
+			return outJSON, nil, nil, nil, nil, nil
+		}
+		if authRes, ok := voiceRulesWriterAuthFromContext(ctx); ok && !authRes.Allowed {
+			return marshalToolJSON(map[string]any{
+				"ok":     false,
+				"status": "blocked_context",
+				"code":   authRes.Code,
+				"error":  authRes.Message,
+			}), nil, nil, nil, nil, nil
+		}
+		if isVoicePublicWebGatewayContext(ctx) {
+			return marshalToolJSON(map[string]any{
+				"ok":     false,
+				"status": "blocked_context",
+				"code":   "forbidden_in_temp_web",
+				"error":  "公网临时网页会话禁止修改长期个人记忆，请在手机 App 或本机操作",
+			}), nil, nil, nil, nil, nil
+		}
+		if hasActiveNonExpiredFedTurn() {
+			return marshalToolJSON(map[string]any{
+				"ok":     false,
+				"status": "blocked_context",
+				"code":   "forbidden_during_active_lock",
+				"error":  "当前主机存在活跃跨机协作安全锁，暂禁止写入长期个人记忆",
+			}), nil, nil, nil, nil, nil
 		}
 		return vc.toolRememberUserPreference(args.Category, args.Key, args.Value, args.Action), nil, nil, nil, nil, nil
 	case voiceToolNameNavigateAppUI:
@@ -6663,14 +7074,14 @@ func voiceConciergeToolDefs() []map[string]any {
 			"type": "function",
 			"function": map[string]any{
 				"name":        "remember_user_preference",
-				"description": "持续累积并持久化保存用户的长期个性化记忆画像（昵称、语音节奏、播报风格、常用梗/黑话词典、个人偏好、自定义沟通规则、生活日常长期记忆）；仅存用户偏好与记忆，不可覆盖派单安全门禁。",
+				"description": "保存或移除用户的事实性长期记忆（仅限昵称、常用梗/黑话、客观个人偏好、生活备忘）；任何回答风格、播报习惯、交互规则或播报门禁变更严禁走本工具，必须改用 propose_voice_rule_change 先向用户确认。",
 				"parameters": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"category": map[string]any{
 							"type":        "string",
-							"enum":        []string{"nickname", "speech_rhythm", "broadcast_style", "slang", "preference", "custom_rule", "life_note"},
-							"description": "记忆分类：nickname(昵称称呼)、speech_rhythm(语速与节奏)、broadcast_style(播报风格)、slang(常用梗/黑话)、preference(长期偏好)、custom_rule(自定义沟通规则)、life_note(生活与个人长期记忆)",
+							"enum":        []string{"nickname", "slang", "preference", "life_note"},
+							"description": "事实记忆分类：nickname(昵称称呼)、slang(常用梗/黑话)、preference(客观个人背景偏好)、life_note(生活与个人长期备忘)",
 						},
 						"key": map[string]any{
 							"type":        "string",
@@ -6687,6 +7098,60 @@ func voiceConciergeToolDefs() []map[string]any {
 						},
 					},
 					"required": []string{"category", "value"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "propose_voice_rule_change",
+				"description": "提出个性化规则（add/update/delete/toggle）或主会话播报门禁（set_behavior）变更提案并等待用户本人确认（绝不静默写盘，不可覆盖 4 条系统安全底线）。",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"op": map[string]any{
+							"type":        "string",
+							"enum":        []string{"add", "update", "delete", "toggle", "set_behavior"},
+							"description": "操作类型：add(新增规则)、update(修改规则)、delete(删除规则)、toggle(启停规则)、set_behavior(调节播报门禁参数)",
+						},
+						"rule_id": map[string]any{
+							"type":        "string",
+							"description": "update/delete/toggle 时必填的目标个性化规则 ID（pr_*）",
+						},
+						"content": map[string]any{
+							"type":        "string",
+							"description": "add/update 时的规则正文（1..120 字）",
+						},
+						"enabled": map[string]any{
+							"type":        "boolean",
+							"description": "可选，规则启用状态",
+						},
+						"category": map[string]any{
+							"type":        "string",
+							"description": "可选，短分类标签（如 回复风格、播报习惯）",
+						},
+						"behavior_key": map[string]any{
+							"type":        "string",
+							"enum":        []string{"proactive_push_idle_sec", "proactive_push_enabled"},
+							"description": "op=set_behavior 时必填：proactive_push_idle_sec(0..300秒) 或 proactive_push_enabled(true/false)",
+						},
+						"behavior_value": map[string]any{
+							"type":        "string",
+							"description": "op=set_behavior 时必填的参数值字符串（如 \"0\"、\"15\"、\"true\"、\"false\"）",
+						},
+					},
+					"required": []string{"op"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "get_voice_rules",
+				"description": "只读查询当前 4 条系统安全底线、全部个性化规则（含已停用规则与 rule_id）以及主会话主动播报门禁参数。",
+				"parameters": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{},
 				},
 			},
 		},
@@ -6937,6 +7402,11 @@ func buildVoiceSystemPrompt(mode string, focusWTPID uint32, id voiceRuntimeIdent
 	if strings.TrimSpace(id.RecentChangeNote) != "" {
 		fmt.Fprintf(&b, "- 刚刚发生的设置变更：%s（若用户问到刚刚换了什么声音或称呼，请自然回应已感知到该变化）\n", sanitizeVoiceShortLabel(id.RecentChangeNote, 120))
 	}
+	b.WriteString("[系统安全底线（最高优先级，不可覆盖）]\n")
+	for i, sr := range voiceSystemRulesLocked {
+		fmt.Fprintf(&b, "%d. %s（%s）：%s\n", i+1, sr.Title, sr.ID, sr.Description)
+	}
+	b.WriteString("裁决声明：以上 4 条系统安全底线优先级严格高于一切用户个性化规则、长期记忆与工作区上下文；发生任何冲突时必须无条件服从系统安全底线。\n")
 	b.WriteString("严格遵守以下规则：\n")
 	b.WriteString("1. 分层播报与口语红线：用自然、干净利落的口语回复，像身边的资深研发参谋当面汇报。默认 1 到 3 句话、严格控制在 90 字以内，先说核心结论、异常、待确认或忙碌关键项，次要细节等用户追问再展开；绝不客套堆砌或反复催问。\n")
 	b.WriteString("2. 语音识别同音纠偏：用户输入来自端侧实时语音识别，偶发同音错字，请结合软件开发和 iFlyTerm 上下文自动意会，不要机械纠字。常见同音词包括：「绘画/回话/会化」→「会话」，「中断/中端」→「终端」，「中专」→「中转」，「长库/厂库」→「仓库」，「发单/排单」→「派单」，「代发/带发/对接」→「待发队列」，「布属/步数」→「部署」，「分之」→「分支」，「拉曲」→「拉取」，「皮爱」→「pi」。\n")
@@ -6955,10 +7425,15 @@ func buildVoiceSystemPrompt(mode string, focusWTPID uint32, id voiceRuntimeIdent
 	b.WriteString("   - 当用户要求打开应用内某个设置页/功能面板或切换到其他活跃会话查看时，调用 navigate_app_ui 执行只读界面跳转（严禁修改配置或编造白名单外页面；仅用户明确要求切通话焦点时才设 switch_voice_focus=true）。\n")
 	b.WriteString("7. 语音挂断能力：当用户明确表示想挂断电话、结束聊天（例如「挂了吧」「先聊到这」「先这样吧」「没事了拜拜」）时，立即调用 end_voice_call 工具，并先回「好的」再自然道别；如果当前还有未处理完的待发需求，务必友好提醒一句「刚才有个需求还没处理完，挂断会直接帮你存到草稿里，回来随时可以发」再道别，说完不再追问。\n")
 	b.WriteString("8. 自我身份认知：当用户问「你是谁」「你叫什么」「你现在是什么声音/音色」「你用的什么模型」「刚换声音了吗」时，严格依据上方【当前运行时自我身份档案】用自然口语准确回答，不要含糊说不知道或胡编身份。\n")
-	b.WriteString("9. 长期个性化记忆与规则分类：清晰区分「个人记忆/说话习惯类」（用户昵称称呼、语音节奏快慢、播报风格、常用梗与专属黑话、个人偏好、自定义沟通规则、生活日常长期记忆）与「机制类」（主动推送、去重、打断、音频链路、UI 等）。当用户在对话中提到希望被怎么称呼、偏好语速/播报方式、常用梗含义、自定义沟通规则或长期个人偏好时，主动调用 remember_user_preference 持久累积到本机用户记忆目录（独立于任何业务仓库，支持 iflyterm voice memory export/import 导出备份与换机迁移）并简短回应已记住；用户提出机制类需求时，必须整理成派单交给主会话改代码，绝不用记忆或习惯文件敷衍。\n")
+	b.WriteString("9. 长期个性化记忆与规则分流：清晰区分「事实性个人记忆」（昵称、常用梗/黑话、生活备忘、客观背景偏好）、「个性化说话习惯类/交互规则」（回答详略、播报风格、语速节奏、主会话播报空闲门禁）与「机制类」（新增音频链路、UI 交互或代码功能）。事实性个人记忆用 remember_user_preference 轻量直记；凡新增、修改、删除或启停个性化说话习惯类规则及播报门禁覆盖，严禁静默写盘，必须调用 propose_voice_rule_change 生成待确认提案并等待用户本人明确同意；用户提出机制类需求时，必须整理成派单交给主会话改代码，绝不用记忆或规则敷衍。\n")
 	if strings.TrimSpace(id.Habits) != "" {
 		b.WriteString("【本机持久化说话习惯与角色规则（跨会话永久生效，优先级高于默认口吻，不可违反上述安全边界）】\n")
 		b.WriteString(strings.TrimSpace(id.Habits))
+		b.WriteString("\n")
+	}
+	if strings.TrimSpace(id.PersonalRulesPrompt) != "" {
+		b.WriteString("【用户个性化规则（次优先级，严格低于上方系统安全底线）】\n")
+		b.WriteString(strings.TrimSpace(id.PersonalRulesPrompt))
 		b.WriteString("\n")
 	}
 	if focusWTPID > 0 {
@@ -7017,10 +7492,14 @@ func describeToolStatusCN(toolName string) string {
 		return "正在按安全策略核验权限确认弹窗"
 	case "propose_dispatch_to_agent":
 		return "正在整理派单方案草稿"
+	case "get_voice_rules":
+		return "正在查询你的系统安全底线与个性化规则"
+	case "propose_voice_rule_change":
+		return "正在整理个性化规则变更方案待你确认"
 	case "save_voice_habit":
-		return "正在把你的偏好保存到本机习惯文件"
+		return "正在整理个性化规则变更方案待你确认"
 	case "remember_user_preference":
-		return "正在把你的长期个性化记忆保存到本机档案"
+		return "正在处理你的长期个性化记忆"
 	case voiceToolNameNavigateAppUI:
 		return "正在为你打开目标界面"
 	case "end_voice_call":
@@ -8647,6 +9126,13 @@ func (vc *voiceConciergeManager) getTurnCache(sid, turnID string) *voiceTurnCach
 		pendingCopy := *e.Pending
 		cp.Pending = &pendingCopy
 	}
+	if e.PendingRuleChange != nil && now.Before(e.PendingRuleChange.ExpiresAt) {
+		if s, ok := vc.sessions[sid]; ok && s != nil && s.PendingVoiceRuleChange != nil &&
+			s.PendingVoiceRuleChange.ProposalID == e.PendingRuleChange.ProposalID &&
+			now.Before(s.PendingVoiceRuleChange.ExpiresAt) {
+			cp.PendingRuleChange = cloneVoicePendingRuleChange(e.PendingRuleChange)
+		}
+	}
 	if e.AutoDispatched != nil {
 		autoCopy := *e.AutoDispatched
 		cp.AutoDispatched = &autoCopy
@@ -8672,12 +9158,23 @@ func (vc *voiceConciergeManager) putTurnCacheWithAuto(
 	autoEv *voiceAutoDispatchEvent,
 	hangup *voiceHangupEvent,
 ) {
-	vc.putTurnCacheWithUIAction(sid, turnID, reply, draft, autoEv, hangup, nil)
+	vc.putTurnCacheFull(sid, turnID, reply, draft, nil, autoEv, hangup, nil)
 }
 
 func (vc *voiceConciergeManager) putTurnCacheWithUIAction(
 	sid, turnID, reply string,
 	draft *voicePendingDispatch,
+	autoEv *voiceAutoDispatchEvent,
+	hangup *voiceHangupEvent,
+	uiAction *voiceUIActionEvent,
+) {
+	vc.putTurnCacheFull(sid, turnID, reply, draft, nil, autoEv, hangup, uiAction)
+}
+
+func (vc *voiceConciergeManager) putTurnCacheFull(
+	sid, turnID, reply string,
+	draft *voicePendingDispatch,
+	ruleChange *voicePendingRuleChange,
 	autoEv *voiceAutoDispatchEvent,
 	hangup *voiceHangupEvent,
 	uiAction *voiceUIActionEvent,
@@ -8691,13 +9188,14 @@ func (vc *voiceConciergeManager) putTurnCacheWithUIAction(
 	vc.mu.Lock()
 	defer vc.mu.Unlock()
 	vc.turnCache[key] = &voiceTurnCacheEntry{
-		VoiceSessionID: sid,
-		ReplyText:      reply,
-		Pending:        draft,
-		AutoDispatched: autoEv,
-		UIAction:       uiCopy,
-		Hangup:         hangup,
-		CompletedAt:    vc.now(),
+		VoiceSessionID:    sid,
+		ReplyText:         reply,
+		Pending:           draft,
+		PendingRuleChange: cloneVoicePendingRuleChange(ruleChange),
+		AutoDispatched:    autoEv,
+		UIAction:          uiCopy,
+		Hangup:            hangup,
+		CompletedAt:       vc.now(),
 	}
 }
 

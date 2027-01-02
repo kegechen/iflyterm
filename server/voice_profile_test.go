@@ -47,7 +47,7 @@ func TestVoiceLongTermProfileCumulativeLearningAndGreeting(t *testing.T) {
 		flusher, _ := w.(http.Flusher)
 		switch cur {
 		case 1:
-			// Call 1 step 0: LLM invokes remember_user_preference (nickname + slang + speech_rhythm)
+			// Call 1 step 0: LLM invokes remember_user_preference (factual memory: nickname + life_note + slang)
 			tcs := []map[string]any{
 				{
 					"index": 0,
@@ -60,11 +60,11 @@ func TestVoiceLongTermProfileCumulativeLearningAndGreeting(t *testing.T) {
 				},
 				{
 					"index": 1,
-					"id":    "call-rhythm",
+					"id":    "call-life",
 					"type":  "function",
 					"function": map[string]any{
 						"name":      "remember_user_preference",
-						"arguments": `{"category":"speech_rhythm","value":"语速偏快，先给结论再展开"}`,
+						"arguments": `{"category":"life_note","value":"周末早上喜欢喝美式咖啡"}`,
 					},
 				},
 				{
@@ -143,10 +143,10 @@ func TestVoiceLongTermProfileCumulativeLearningAndGreeting(t *testing.T) {
 	}
 
 	chat1 := httptest.NewRecorder()
-	mux.ServeHTTP(chat1, httptest.NewRequest(http.MethodPost, "/api/voice/chat", strings.NewReader(`{
+	mux.ServeHTTP(chat1, withRelayCtx(httptest.NewRequest(http.MethodPost, "/api/voice/chat", strings.NewReader(`{
 		"voice_session_id":"vs-prof-1","turn_id":"t1","focus_wt_pid":1001,
 		"text":"以后叫我老陈，语速偏快先给结论，我说上大招就是跑全量回归测试"
-	}`)))
+	}`)), RelayAuthContext{Transport: RelayTransportMobileRelay, MobileDeviceID: "dev-prof-1", MobileDeviceFP: "fp-prof-1"}))
 	if chat1.Code != http.StatusOK {
 		t.Fatalf("chat1 failed: %d %s", chat1.Code, chat1.Body.String())
 	}
@@ -162,8 +162,8 @@ func TestVoiceLongTermProfileCumulativeLearningAndGreeting(t *testing.T) {
 	if prof.UserNickname != "老陈" {
 		t.Fatalf("expected nickname 老陈, got %q", prof.UserNickname)
 	}
-	if !strings.Contains(prof.SpeechRhythm, "语速偏快") {
-		t.Fatalf("expected speech_rhythm saved, got %q", prof.SpeechRhythm)
+	if len(prof.LifeNotes) != 1 || !strings.Contains(prof.LifeNotes[0].Text, "美式咖啡") {
+		t.Fatalf("expected life_note saved, got %+v", prof.LifeNotes)
 	}
 	if len(prof.SlangDict) != 1 || prof.SlangDict[0].Term != "上大招" {
 		t.Fatalf("expected slang 上大招 saved, got %+v", prof.SlangDict)
@@ -396,11 +396,17 @@ func TestVoiceMemoryExportImportTamperAndMigration(t *testing.T) {
 	if err := json.Unmarshal(exportedBytes, &exported); err != nil {
 		t.Fatalf("unmarshal exported bundle: %v", err)
 	}
-	if exported.Format != voiceMemoryBackupFormat || exported.SchemaVer != 1 || len(exported.SHA256) != 64 {
+	if exported.Format != voiceMemoryBackupFormat || exported.SchemaVer != 2 || len(exported.SHA256) != 64 {
 		t.Fatalf("unexpected bundle header: %+v", exported)
 	}
 	if len(exported.Payload.RecentMemories) != 1 || exported.Payload.RecentMemories[0].WTPID != 0 || exported.Payload.RecentMemories[0].PendingDraft != "" {
 		t.Fatalf("expected exported memories to strip machine-local WTPID & PendingDraft, got %+v", exported.Payload.RecentMemories)
+	}
+
+	mobileHumanCtx := RelayAuthContext{
+		Transport:      RelayTransportMobileRelay,
+		MobileDeviceID: "dev-profile-test",
+		MobileDeviceFP: "fp-profile-test",
 	}
 
 	// Destination PC setup (already has a local habit & slang to verify merge mode preserves local data!)
@@ -409,6 +415,7 @@ func TestVoiceMemoryExportImportTamperAndMigration(t *testing.T) {
 	dstVC.profilePath = filepath.Join(dstDir, voiceProfileFileName)
 	dstVC.habitsPath = filepath.Join(dstDir, voiceHabitsFileName)
 	dstVC.memoryPath = filepath.Join(dstDir, voiceMemoryFileName)
+	dstVC.rulesPath = filepath.Join(dstDir, voiceRulesFileName)
 	if _, _, err := dstVC.updateUserProfileField("slang", "老词条", "新电脑上本来就有的词条", "upsert"); err != nil {
 		t.Fatalf("dst local slang: %v", err)
 	}
@@ -421,7 +428,7 @@ func TestVoiceMemoryExportImportTamperAndMigration(t *testing.T) {
 	// 1. Tampered SHA-256 must fail closed (HTTP 400)
 	tampered := bytes.Replace(exportedBytes, []byte("老陈"), []byte("黑客"), 1)
 	tamperRec := httptest.NewRecorder()
-	dstMux.ServeHTTP(tamperRec, httptest.NewRequest(http.MethodPost, "/api/voice/memory/import?mode=merge", bytes.NewReader(tampered)))
+	dstMux.ServeHTTP(tamperRec, withRelayCtx(httptest.NewRequest(http.MethodPost, "/api/voice/memory/import?mode=merge", bytes.NewReader(tampered)), mobileHumanCtx))
 	if tamperRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on tampered SHA-256, got %d: %s", tamperRec.Code, tamperRec.Body.String())
 	}
@@ -434,7 +441,7 @@ func TestVoiceMemoryExportImportTamperAndMigration(t *testing.T) {
 	poisoned.SHA256, _ = computeVoiceBackupSHA256(poisoned.Format, poisoned.SchemaVer, poisoned.Payload)
 	poisonBytes, _ := json.Marshal(poisoned)
 	poisonRec := httptest.NewRecorder()
-	dstMux.ServeHTTP(poisonRec, httptest.NewRequest(http.MethodPost, "/api/voice/memory/import?mode=merge", bytes.NewReader(poisonBytes)))
+	dstMux.ServeHTTP(poisonRec, withRelayCtx(httptest.NewRequest(http.MethodPost, "/api/voice/memory/import?mode=merge", bytes.NewReader(poisonBytes)), mobileHumanCtx))
 	if poisonRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on poisoned rule bundle, got %d: %s", poisonRec.Code, poisonRec.Body.String())
 	}
@@ -443,23 +450,23 @@ func TestVoiceMemoryExportImportTamperAndMigration(t *testing.T) {
 	}
 
 	// 2b. Unknown JSON field / tampered schema_version / trailing JSON token fail closed (P1-2)
-	unknownFieldJSON := bytes.Replace(exportedBytes, []byte(`"schema_version": 1,`), []byte(`"schema_version": 1, "evil_extra": true,`), 1)
+	unknownFieldJSON := bytes.Replace(exportedBytes, []byte(`"schema_version": 2,`), []byte(`"schema_version": 2, "evil_extra": true,`), 1)
 	unknownRec := httptest.NewRecorder()
-	dstMux.ServeHTTP(unknownRec, httptest.NewRequest(http.MethodPost, "/api/voice/memory/import?mode=merge", bytes.NewReader(unknownFieldJSON)))
+	dstMux.ServeHTTP(unknownRec, withRelayCtx(httptest.NewRequest(http.MethodPost, "/api/voice/memory/import?mode=merge", bytes.NewReader(unknownFieldJSON)), mobileHumanCtx))
 	if unknownRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on unknown JSON field, got %d: %s", unknownRec.Code, unknownRec.Body.String())
 	}
 	trailingJSON := append(append([]byte{}, exportedBytes...), []byte(" {}")...)
 	trailingRec := httptest.NewRecorder()
-	dstMux.ServeHTTP(trailingRec, httptest.NewRequest(http.MethodPost, "/api/voice/memory/import?mode=merge", bytes.NewReader(trailingJSON)))
+	dstMux.ServeHTTP(trailingRec, withRelayCtx(httptest.NewRequest(http.MethodPost, "/api/voice/memory/import?mode=merge", bytes.NewReader(trailingJSON)), mobileHumanCtx))
 	if trailingRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on trailing JSON token, got %d: %s", trailingRec.Code, trailingRec.Body.String())
 	}
 	tamperedSchema := exported
-	tamperedSchema.SchemaVer = 2
+	tamperedSchema.SchemaVer = 3
 	tamperedSchemaBytes, _ := json.Marshal(tamperedSchema)
 	schemaRec := httptest.NewRecorder()
-	dstMux.ServeHTTP(schemaRec, httptest.NewRequest(http.MethodPost, "/api/voice/memory/import?mode=merge", bytes.NewReader(tamperedSchemaBytes)))
+	dstMux.ServeHTTP(schemaRec, withRelayCtx(httptest.NewRequest(http.MethodPost, "/api/voice/memory/import?mode=merge", bytes.NewReader(tamperedSchemaBytes)), mobileHumanCtx))
 	if schemaRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on tampered schema_version, got %d: %s", schemaRec.Code, schemaRec.Body.String())
 	}
@@ -479,7 +486,7 @@ func TestVoiceMemoryExportImportTamperAndMigration(t *testing.T) {
 	ioMux := http.NewServeMux()
 	ioVC.registerRoutes(ioMux, func(w http.ResponseWriter, r *http.Request) bool { return true })
 	ioRec := httptest.NewRecorder()
-	ioMux.ServeHTTP(ioRec, httptest.NewRequest(http.MethodPut, "/api/voice/profile", strings.NewReader(`{"user_nickname":"测试"}`)))
+	ioMux.ServeHTTP(ioRec, withRelayCtx(httptest.NewRequest(http.MethodPut, "/api/voice/profile", strings.NewReader(`{"user_nickname":"测试"}`)), mobileHumanCtx))
 	if ioRec.Code != http.StatusInternalServerError {
 		t.Fatalf("expected 500 on storage IO failure, got %d: %s", ioRec.Code, ioRec.Body.String())
 	}
@@ -489,7 +496,7 @@ func TestVoiceMemoryExportImportTamperAndMigration(t *testing.T) {
 
 	// 3. Clean merge import into destination PC
 	mergeRec := httptest.NewRecorder()
-	dstMux.ServeHTTP(mergeRec, httptest.NewRequest(http.MethodPost, "/api/voice/memory/import?mode=merge", bytes.NewReader(exportedBytes)))
+	dstMux.ServeHTTP(mergeRec, withRelayCtx(httptest.NewRequest(http.MethodPost, "/api/voice/memory/import?mode=merge", bytes.NewReader(exportedBytes)), mobileHumanCtx))
 	if mergeRec.Code != http.StatusOK {
 		t.Fatalf("clean merge import failed: %d %s", mergeRec.Code, mergeRec.Body.String())
 	}
@@ -510,7 +517,7 @@ func TestVoiceMemoryExportImportTamperAndMigration(t *testing.T) {
 
 	// 4. Replace mode replaces local slang with backup only
 	replaceRec := httptest.NewRecorder()
-	dstMux.ServeHTTP(replaceRec, httptest.NewRequest(http.MethodPost, "/api/voice/memory/import?mode=replace", bytes.NewReader(exportedBytes)))
+	dstMux.ServeHTTP(replaceRec, withRelayCtx(httptest.NewRequest(http.MethodPost, "/api/voice/memory/import?mode=replace", bytes.NewReader(exportedBytes)), mobileHumanCtx))
 	if replaceRec.Code != http.StatusOK {
 		t.Fatalf("replace import failed: %d %s", replaceRec.Code, replaceRec.Body.String())
 	}

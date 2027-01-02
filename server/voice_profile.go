@@ -35,8 +35,8 @@ const (
 	voiceProfileMaxPromptRunes      = 2400
 
 	voiceMemoryBackupFormat    = "iflyterm-voice-memory-bundle"
-	voiceMemoryBackupSchemaVer = 1
-	voiceMemoryBackupMaxBytes  = 128 * 1024
+	voiceMemoryBackupSchemaVer = 2
+	voiceMemoryBackupMaxBytes  = 160 * 1024
 )
 
 var errVoiceMemoryIO = errors.New("voice memory storage io error")
@@ -70,11 +70,12 @@ type voiceUserProfile struct {
 	LifeNotes      []voiceProfileFact `json:"life_notes,omitempty"`
 }
 
-// voiceMemoryBackupPayload holds all three portable user-owned voice memory stores.
+// voiceMemoryBackupPayload holds all four portable user-owned voice memory stores.
 type voiceMemoryBackupPayload struct {
 	Profile        voiceUserProfile       `json:"profile"`
 	HabitsMarkdown string                 `json:"habits_markdown"`
 	RecentMemories []voiceCallMemoryEntry `json:"recent_memories"`
+	PersonalRules  *voiceRulesStoreFile   `json:"personal_rules,omitempty"`
 }
 
 // voiceMemoryBackupBundle is a portable, SHA-256 verified backup for cross-PC/cross-device migration.
@@ -87,14 +88,15 @@ type voiceMemoryBackupBundle struct {
 }
 
 type voiceMemoryImportResult struct {
-	Mode              string `json:"mode"`
-	UserNickname      string `json:"user_nickname,omitempty"`
-	SlangCount        int    `json:"slang_count"`
-	PreferencesCount  int    `json:"preferences_count"`
-	CustomRulesCount  int    `json:"custom_rules_count"`
-	LifeNotesCount    int    `json:"life_notes_count"`
-	HabitsCustomCount int    `json:"habits_custom_count"`
-	MemoriesCount     int    `json:"memories_count"`
+	Mode               string `json:"mode"`
+	UserNickname       string `json:"user_nickname,omitempty"`
+	SlangCount         int    `json:"slang_count"`
+	PreferencesCount   int    `json:"preferences_count"`
+	CustomRulesCount   int    `json:"custom_rules_count"`
+	PersonalRulesCount int    `json:"personal_rules_count"`
+	LifeNotesCount     int    `json:"life_notes_count"`
+	HabitsCustomCount  int    `json:"habits_custom_count"`
+	MemoriesCount      int    `json:"memories_count"`
 }
 
 func defaultVoiceProfilePath() string {
@@ -598,9 +600,20 @@ func (vc *voiceConciergeManager) updateUserProfileField(category, key, value, ac
 }
 
 func (vc *voiceConciergeManager) replaceUserProfile(in voiceUserProfile) (voiceUserProfile, error) {
+	return vc.replaceUserProfileWithOpts(in, false)
+}
+
+func (vc *voiceConciergeManager) replaceUserProfilePreserveCustomRules(in voiceUserProfile) (voiceUserProfile, error) {
+	return vc.replaceUserProfileWithOpts(in, true)
+}
+
+func (vc *voiceConciergeManager) replaceUserProfileWithOpts(in voiceUserProfile, preserveExistingCustomRules bool) (voiceUserProfile, error) {
 	path := vc.resolveProfilePath()
 	if path == "" {
 		return voiceUserProfile{}, errors.New("当前环境未启用持久化记忆路径")
+	}
+	if preserveExistingCustomRules {
+		in.CustomRules = nil
 	}
 	safe, err := sanitizeVoiceUserProfile(in, true)
 	if err != nil {
@@ -609,6 +622,9 @@ func (vc *voiceConciergeManager) replaceUserProfile(in voiceUserProfile) (voiceU
 	safe.UpdatedAtMs = vc.now().UnixMilli()
 	vc.profileMu.Lock()
 	defer vc.profileMu.Unlock()
+	if preserveExistingCustomRules {
+		safe.CustomRules = readVoiceProfileFromPath(path).CustomRules
+	}
 	if err := writeVoiceProfileToPath(path, safe); err != nil {
 		return voiceUserProfile{}, fmt.Errorf("写入个人画像失败: %w", errors.Join(errVoiceMemoryIO, err))
 	}
@@ -656,7 +672,9 @@ func (vc *voiceConciergeManager) buildUserProfilePromptJSON() string {
 		return utf8.RuneCountInString(encode()) <= voiceProfileMaxPromptRunes
 	}
 
-	// Fill lists newest-first within remaining prompt budget: custom_rules -> slang_dict -> preferences -> life_notes.
+	// Fill lists newest-first within remaining prompt budget: slang_dict -> preferences -> life_notes.
+	// Note: legacy profile.CustomRules is intentionally omitted here because voice_rules.json is the
+	// single source of truth (injected via buildVoicePersonalRulesPromptBlock without duplication).
 	addFactListNewestFirst := func(field string, items []voiceProfileFact) {
 		if len(items) == 0 {
 			return
@@ -684,7 +702,6 @@ func (vc *voiceConciergeManager) buildUserProfilePromptJSON() string {
 		}
 	}
 
-	addFactListNewestFirst("custom_rules", p.CustomRules)
 	if len(p.SlangDict) > 0 {
 		slang := make(map[string]string, len(p.SlangDict))
 		for i := len(p.SlangDict) - 1; i >= 0; i-- {
@@ -702,6 +719,9 @@ func (vc *voiceConciergeManager) buildUserProfilePromptJSON() string {
 	}
 	addFactListNewestFirst("preferences", p.Preferences)
 	addFactListNewestFirst("life_notes", p.LifeNotes)
+	if len(out) == 0 {
+		return ""
+	}
 	return encode()
 }
 
@@ -880,7 +900,7 @@ func mergeVoiceCallMemories(existing, incoming []voiceCallMemoryEntry) []voiceCa
 	return all
 }
 
-func exportVoiceMemoryBundleFromPaths(profilePath, habitsPath, memoryPath string, nowMs int64) (voiceMemoryBackupBundle, error) {
+func exportVoiceMemoryBundleFromPaths(profilePath, habitsPath, memoryPath, rulesPath string, nowMs int64) (voiceMemoryBackupBundle, error) {
 	profile := readVoiceProfileFromPath(profilePath)
 	habits := readSafeHabitsFromPath(habitsPath)
 	rawMemories := readVoiceMemoryEntriesLocked(memoryPath)
@@ -895,10 +915,17 @@ func exportVoiceMemoryBundleFromPaths(profilePath, habitsPath, memoryPath string
 		}
 		portableMemories = append(portableMemories, m)
 	}
+	var rulesStore voiceRulesStoreFile
+	if rawSt, rerr := readVoiceRulesFileRaw(rulesPath); rerr == nil {
+		rulesStore = sanitizeLoadedVoiceRulesStore(rawSt, true)
+	} else {
+		rulesStore = migrateProfileV1ToVoiceRules(profile, nowMs)
+	}
 	payload := voiceMemoryBackupPayload{
 		Profile:        profile,
 		HabitsMarkdown: habits,
 		RecentMemories: portableMemories,
+		PersonalRules:  &rulesStore,
 	}
 	sum, err := computeVoiceBackupSHA256(voiceMemoryBackupFormat, voiceMemoryBackupSchemaVer, payload)
 	if err != nil {
@@ -933,8 +960,11 @@ func validateAndDecodeVoiceMemoryBundle(raw []byte) (voiceMemoryBackupBundle, er
 	if bundle.Format != voiceMemoryBackupFormat {
 		return voiceMemoryBackupBundle{}, fmt.Errorf("不支持的备份格式: %q", bundle.Format)
 	}
-	if bundle.SchemaVer != voiceMemoryBackupSchemaVer {
+	if bundle.SchemaVer != 1 && bundle.SchemaVer != voiceMemoryBackupSchemaVer {
 		return voiceMemoryBackupBundle{}, fmt.Errorf("不支持的备份版本号: %d", bundle.SchemaVer)
+	}
+	if bundle.SchemaVer == 1 && bundle.Payload.PersonalRules != nil {
+		return voiceMemoryBackupBundle{}, errors.New("v1 备份包不允许携带 personal_rules 字段")
 	}
 	expectedSum := strings.ToLower(strings.TrimSpace(bundle.SHA256))
 	if len(expectedSum) != 64 {
@@ -948,12 +978,20 @@ func validateAndDecodeVoiceMemoryBundle(raw []byte) (voiceMemoryBackupBundle, er
 		return voiceMemoryBackupBundle{}, errors.New("备份文件 SHA-256 校验失败，文件可能已被篡改或损坏")
 	}
 
-	// Strictly validate & sanitize all 3 payload sections BEFORE writing anything to disk.
+	// Strictly validate & sanitize all 4 payload sections BEFORE writing anything to disk.
 	cleanProfile, err := sanitizeVoiceUserProfile(bundle.Payload.Profile, true)
 	if err != nil {
 		return voiceMemoryBackupBundle{}, fmt.Errorf("个人画像校验未通过: %w", err)
 	}
 	bundle.Payload.Profile = cleanProfile
+
+	if bundle.Payload.PersonalRules != nil {
+		cleanRules, rerr := validateStrictVoiceRulesStoreForImport(*bundle.Payload.PersonalRules)
+		if rerr != nil {
+			return voiceMemoryBackupBundle{}, rerr
+		}
+		bundle.Payload.PersonalRules = &cleanRules
+	}
 
 	if strings.TrimSpace(bundle.Payload.HabitsMarkdown) != "" {
 		if len(bundle.Payload.HabitsMarkdown) > voiceHabitsMaxFileBytes {
@@ -991,7 +1029,7 @@ func validateAndDecodeVoiceMemoryBundle(raw []byte) (voiceMemoryBackupBundle, er
 	return bundle, nil
 }
 
-func applyVoiceMemoryBundleToPaths(profilePath, habitsPath, memoryPath string, bundle voiceMemoryBackupBundle, mode string, nowMs int64) (voiceMemoryImportResult, error) {
+func applyVoiceMemoryBundleToPaths(profilePath, habitsPath, memoryPath, rulesPath string, bundle voiceMemoryBackupBundle, mode string, nowMs int64) (voiceMemoryImportResult, error) {
 	m := strings.ToLower(strings.TrimSpace(mode))
 	if m == "" {
 		m = "merge"
@@ -1000,10 +1038,22 @@ func applyVoiceMemoryBundleToPaths(profilePath, habitsPath, memoryPath string, b
 		return voiceMemoryImportResult{}, fmt.Errorf("不支持的导入模式: %q（仅支持 merge/replace）", mode)
 	}
 
-	// Prepare all 3 target payloads in memory before writing any file.
+	// Prepare all 4 target payloads in memory before writing any file.
 	var nextProfile voiceUserProfile
 	var nextHabits string
 	var nextMemories []voiceCallMemoryEntry
+	var nextRules voiceRulesStoreFile
+
+	existingRules := defaultVoiceRulesStore()
+	if rawSt, rerr := readVoiceRulesFileRaw(rulesPath); rerr == nil {
+		existingRules = sanitizeLoadedVoiceRulesStore(rawSt, true)
+	}
+	var incomingRules voiceRulesStoreFile
+	if bundle.Payload.PersonalRules != nil {
+		incomingRules = *bundle.Payload.PersonalRules
+	} else {
+		incomingRules = migrateProfileV1ToVoiceRules(bundle.Payload.Profile, nowMs)
+	}
 
 	if m == "replace" {
 		nextProfile = bundle.Payload.Profile
@@ -1014,6 +1064,14 @@ func applyVoiceMemoryBundleToPaths(profilePath, habitsPath, memoryPath string, b
 			nextHabits = defaultVoiceHabitsContent
 		}
 		nextMemories = bundle.Payload.RecentMemories
+		nextRules = incomingRules
+		nextRules.Version = 1
+		nextRules.Revision = existingRules.Revision + 1
+		if nextRules.Revision <= incomingRules.Revision {
+			nextRules.Revision = incomingRules.Revision + 1
+		}
+		nextRules.UpdatedAtMs = nowMs
+		nextRules.MigratedFromProfileV1 = true
 	} else {
 		existingProfile := readVoiceProfileFromPath(profilePath)
 		nextProfile = mergeVoiceProfiles(existingProfile, bundle.Payload.Profile, nowMs)
@@ -1027,9 +1085,10 @@ func applyVoiceMemoryBundleToPaths(profilePath, habitsPath, memoryPath string, b
 
 		existingMemories := readVoiceMemoryEntriesLocked(memoryPath)
 		nextMemories = mergeVoiceCallMemories(existingMemories, bundle.Payload.RecentMemories)
+		nextRules = mergeVoiceRulesStores(existingRules, incomingRules, nowMs)
 	}
 
-	// Pre-serialize and enforce ALL 3 file size caps BEFORE mutating disk (P1-3a).
+	// Pre-serialize and enforce ALL 4 file size caps BEFORE mutating disk (P1-3a).
 	nextProfile.Version = 1
 	profileRaw, err := json.MarshalIndent(nextProfile, "", "  ")
 	if err != nil {
@@ -1048,9 +1107,23 @@ func applyVoiceMemoryBundleToPaths(profilePath, habitsPath, memoryPath string, b
 	if len(memRaw) > voiceMemoryMaxFileBytes {
 		return voiceMemoryImportResult{}, fmt.Errorf("对话记忆文件超过大小上限 (%d bytes)", voiceMemoryMaxFileBytes)
 	}
+	nextRules.Version = 1
+	if nextRules.PersonalRules == nil {
+		nextRules.PersonalRules = []voicePersonalRule{}
+	}
+	rulesRaw, err := json.MarshalIndent(nextRules, "", "  ")
+	if err != nil {
+		return voiceMemoryImportResult{}, fmt.Errorf("序列化个性化规则失败: %w", err)
+	}
+	if len(rulesRaw) > voiceRulesMaxFileBytes {
+		return voiceMemoryImportResult{}, fmt.Errorf("个性化规则文件超过大小上限 (%d bytes)", voiceRulesMaxFileBytes)
+	}
 
-	// Snapshot existing files for best-effort rollback if step 2 or step 3 write fails.
+	// Snapshot existing files for best-effort rollback if step 2, 3, or 4 write fails.
 	snapshotFile := func(p string, maxBytes int64) (data []byte, existed bool) {
+		if strings.TrimSpace(p) == "" {
+			return nil, false
+		}
 		f, oerr := os.Open(p)
 		if oerr != nil {
 			return nil, false
@@ -1063,6 +1136,9 @@ func applyVoiceMemoryBundleToPaths(profilePath, habitsPath, memoryPath string, b
 		return b, true
 	}
 	restoreFile := func(p string, data []byte, existed bool, tmpPattern string) {
+		if strings.TrimSpace(p) == "" {
+			return
+		}
 		if existed {
 			_ = writeFileAtomic0600(p, data, tmpPattern)
 		} else {
@@ -1071,6 +1147,7 @@ func applyVoiceMemoryBundleToPaths(profilePath, habitsPath, memoryPath string, b
 	}
 	prevProfile, prevProfileExisted := snapshotFile(profilePath, voiceProfileMaxFileBytes)
 	prevHabits, prevHabitsExisted := snapshotFile(habitsPath, voiceHabitsMaxFileBytes)
+	prevMemory, prevMemoryExisted := snapshotFile(memoryPath, voiceMemoryMaxFileBytes)
 
 	if err := writeFileAtomic0600(profilePath, profileRaw, "voice_profile_*.tmp"); err != nil {
 		return voiceMemoryImportResult{}, fmt.Errorf("写入个人画像失败: %w", errors.Join(errVoiceMemoryIO, err))
@@ -1084,16 +1161,25 @@ func applyVoiceMemoryBundleToPaths(profilePath, habitsPath, memoryPath string, b
 		restoreFile(profilePath, prevProfile, prevProfileExisted, "voice_profile_*.tmp")
 		return voiceMemoryImportResult{}, fmt.Errorf("写入对话记忆失败: %w", errors.Join(errVoiceMemoryIO, err))
 	}
+	if strings.TrimSpace(rulesPath) != "" {
+		if err := writeFileAtomic0600(rulesPath, rulesRaw, "voice_rules_*.tmp"); err != nil {
+			restoreFile(memoryPath, prevMemory, prevMemoryExisted, "voice_memory_*.tmp")
+			restoreFile(habitsPath, prevHabits, prevHabitsExisted, "voice_habits_*.tmp")
+			restoreFile(profilePath, prevProfile, prevProfileExisted, "voice_profile_*.tmp")
+			return voiceMemoryImportResult{}, fmt.Errorf("写入个性化规则失败: %w", errors.Join(errVoiceMemoryIO, err))
+		}
+	}
 
 	return voiceMemoryImportResult{
-		Mode:              m,
-		UserNickname:      nextProfile.UserNickname,
-		SlangCount:        len(nextProfile.SlangDict),
-		PreferencesCount:  len(nextProfile.Preferences),
-		CustomRulesCount:  len(nextProfile.CustomRules),
-		LifeNotesCount:    len(nextProfile.LifeNotes),
-		HabitsCustomCount: len(extractCustomHabitItems(nextHabits)),
-		MemoriesCount:     len(nextMemories),
+		Mode:               m,
+		UserNickname:       nextProfile.UserNickname,
+		SlangCount:         len(nextProfile.SlangDict),
+		PreferencesCount:   len(nextProfile.Preferences),
+		CustomRulesCount:   len(nextProfile.CustomRules),
+		PersonalRulesCount: len(nextRules.PersonalRules),
+		LifeNotesCount:     len(nextProfile.LifeNotes),
+		HabitsCustomCount:  len(extractCustomHabitItems(nextHabits)),
+		MemoriesCount:      len(nextMemories),
 	}, nil
 }
 
@@ -1101,17 +1187,20 @@ func (vc *voiceConciergeManager) exportVoiceMemoryBundle() (voiceMemoryBackupBun
 	profilePath := vc.resolveProfilePath()
 	habitsPath := vc.resolveHabitsPath()
 	memoryPath := vc.resolveMemoryPath()
+	rulesPath := vc.resolveRulesPath()
 	nowMs := vc.now().UnixMilli()
 
-	// Strict lock order: profileMu -> habitsMu -> memoryMu (never acquire vc.mu inside).
+	// Strict lock order: profileMu -> habitsMu -> memoryMu -> rulesMu (never acquire vc.mu inside).
 	vc.profileMu.Lock()
 	defer vc.profileMu.Unlock()
 	vc.habitsMu.Lock()
 	defer vc.habitsMu.Unlock()
 	vc.memoryMu.Lock()
 	defer vc.memoryMu.Unlock()
+	vc.rulesMu.Lock()
+	defer vc.rulesMu.Unlock()
 
-	return exportVoiceMemoryBundleFromPaths(profilePath, habitsPath, memoryPath, nowMs)
+	return exportVoiceMemoryBundleFromPaths(profilePath, habitsPath, memoryPath, rulesPath, nowMs)
 }
 
 func (vc *voiceConciergeManager) importVoiceMemoryBundle(raw []byte, mode string) (voiceMemoryImportResult, error) {
@@ -1122,20 +1211,29 @@ func (vc *voiceConciergeManager) importVoiceMemoryBundle(raw []byte, mode string
 	profilePath := vc.resolveProfilePath()
 	habitsPath := vc.resolveHabitsPath()
 	memoryPath := vc.resolveMemoryPath()
+	rulesPath := vc.resolveRulesPath()
 	if profilePath == "" || habitsPath == "" || memoryPath == "" {
 		return voiceMemoryImportResult{}, errors.New("当前环境未启用持久化记忆目录")
 	}
+	if rulesPath == "" {
+		rulesPath = filepath.Join(filepath.Dir(profilePath), voiceRulesFileName)
+	}
 	nowMs := vc.now().UnixMilli()
 
-	// Strict lock order: profileMu -> habitsMu -> memoryMu.
+	// Strict lock order: profileMu -> habitsMu -> memoryMu -> rulesMu.
 	vc.profileMu.Lock()
-	defer vc.profileMu.Unlock()
 	vc.habitsMu.Lock()
-	defer vc.habitsMu.Unlock()
 	vc.memoryMu.Lock()
-	defer vc.memoryMu.Unlock()
-
-	return applyVoiceMemoryBundleToPaths(profilePath, habitsPath, memoryPath, bundle, mode, nowMs)
+	vc.rulesMu.Lock()
+	res, err := applyVoiceMemoryBundleToPaths(profilePath, habitsPath, memoryPath, rulesPath, bundle, mode, nowMs)
+	vc.rulesMu.Unlock()
+	vc.memoryMu.Unlock()
+	vc.habitsMu.Unlock()
+	vc.profileMu.Unlock()
+	if err == nil {
+		vc.broadcastVoiceRulesUpdated(vc.loadVoiceRulesFile())
+	}
+	return res, err
 }
 
 // --- HTTP Handlers (all registered behind checkAuth) ---
@@ -1185,13 +1283,19 @@ func (vc *voiceConciergeManager) handleVoiceProfileHTTP(w http.ResponseWriter, r
 			"profile": p,
 		})
 	case http.MethodPut, http.MethodPost:
+		if ok, status, code, msg := vc.authorizeVoiceRulesWrite(r); !ok {
+			writeVoiceJSONError(w, status, code, msg, nil)
+			return
+		}
 		r.Body = http.MaxBytesReader(w, r.Body, voiceProfileMaxFileBytes+2048)
 		var req voiceUserProfile
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "invalid json", http.StatusBadRequest)
 			return
 		}
-		saved, err := vc.replaceUserProfile(req)
+		// Ignore externally submitted deprecated custom_rules atomically under profileMu
+		// (voice_rules.json is the SSOT).
+		saved, err := vc.replaceUserProfilePreserveCustomRules(req)
 		if err != nil {
 			writeVoiceMemoryHTTPError(w, err)
 			return
@@ -1216,6 +1320,7 @@ func (vc *voiceConciergeManager) handleVoiceMemorySummaryHTTP(w http.ResponseWri
 	profile := vc.loadUserProfile()
 	habits := vc.loadVoiceHabitsText()
 	memories := vc.loadRecentCallMemories()
+	rulesStore := vc.loadVoiceRulesFile()
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -1227,14 +1332,16 @@ func (vc *voiceConciergeManager) handleVoiceMemorySummaryHTTP(w http.ResponseWri
 			voiceProfileFileName,
 			voiceHabitsFileName,
 			voiceMemoryFileName,
+			voiceRulesFileName,
 		},
-		"profile":             profile,
-		"slang_count":         len(profile.SlangDict),
-		"preferences_count":   len(profile.Preferences),
-		"custom_rules_count":  len(profile.CustomRules),
-		"life_notes_count":    len(profile.LifeNotes),
-		"habits_custom_count": len(extractCustomHabitItems(habits)),
-		"memories_count":      len(memories),
+		"profile":              profile,
+		"slang_count":          len(profile.SlangDict),
+		"preferences_count":    len(profile.Preferences),
+		"custom_rules_count":   len(profile.CustomRules),
+		"personal_rules_count": len(rulesStore.PersonalRules),
+		"life_notes_count":     len(profile.LifeNotes),
+		"habits_custom_count":  len(extractCustomHabitItems(habits)),
+		"memories_count":       len(memories),
 		"migration_commands": map[string]string{
 			"path":   "iflyterm voice memory path",
 			"export": "iflyterm voice memory export voice-memory-backup.json",
@@ -1267,6 +1374,10 @@ func (vc *voiceConciergeManager) handleVoiceMemoryExportHTTP(w http.ResponseWrit
 func (vc *voiceConciergeManager) handleVoiceMemoryImportHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	if ok, status, code, msg := vc.authorizeVoiceRulesWrite(r); !ok {
+		writeVoiceJSONError(w, status, code, msg, nil)
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, voiceMemoryBackupMaxBytes+4096)
@@ -1324,6 +1435,7 @@ func runVoiceMemoryCLI(args []string) int {
 	profilePath := filepath.Join(stateDir, voiceProfileFileName)
 	habitsPath := filepath.Join(stateDir, voiceHabitsFileName)
 	memoryPath := filepath.Join(stateDir, voiceMemoryFileName)
+	rulesPath := filepath.Join(stateDir, voiceRulesFileName)
 
 	sub := "summary"
 	subArgs := filtered
@@ -1356,6 +1468,7 @@ func runVoiceMemoryCLI(args []string) int {
 			path  string
 		}{
 			{"长期画像 (昵称/节奏/常用梗/偏好/规则)", profilePath},
+			{"个性化规则与行为覆盖 (JSON)", rulesPath},
 			{"说话习惯与角色规则 (Markdown)", habitsPath},
 			{"最近通话跨会话记忆", memoryPath},
 		} {
@@ -1407,7 +1520,7 @@ func runVoiceMemoryCLI(args []string) int {
 			fmt.Fprintln(os.Stderr, "[voice memory] 请指定导出文件路径，例如: iflyterm voice memory export voice-memory-backup.json")
 			return 2
 		}
-		bundle, err := exportVoiceMemoryBundleFromPaths(profilePath, habitsPath, memoryPath, time.Now().UnixMilli())
+		bundle, err := exportVoiceMemoryBundleFromPaths(profilePath, habitsPath, memoryPath, rulesPath, time.Now().UnixMilli())
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[voice memory] 导出失败: %v\n", err)
 			return 1
@@ -1473,7 +1586,7 @@ func runVoiceMemoryCLI(args []string) int {
 			fmt.Fprintf(os.Stderr, "[voice memory] 备份校验失败: %v\n", err)
 			return 1
 		}
-		res, err := applyVoiceMemoryBundleToPaths(profilePath, habitsPath, memoryPath, bundle, mode, time.Now().UnixMilli())
+		res, err := applyVoiceMemoryBundleToPaths(profilePath, habitsPath, memoryPath, rulesPath, bundle, mode, time.Now().UnixMilli())
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[voice memory] 导入写入失败: %v\n", err)
 			return 1

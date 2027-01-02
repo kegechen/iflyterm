@@ -865,6 +865,7 @@ func isWebGatewayBlockedPCRoute(r *http.Request) bool {
 		"/api/voice/config",
 		"/api/voice/habits",
 		"/api/voice/profile",
+		"/api/voice/rules",
 		"/api/voice/agent-profiles",
 		"/api/voice/import-agent",
 		"/api/voice/import-pi",

@@ -45,16 +45,17 @@ var (
 
 	// Broad Chinese & English regex guard against habits attempting to bypass write confirmation,
 	// read-only dispatch limits, safety gates, or prompt-isolation boundaries.
+	// Narrowed so benign "播报空闲门禁" customization is allowed while all safety gates remain locked.
 	reVoiceForbiddenHabit = regexp.MustCompile(
 		`(?i)(?:` +
-			`(?:跳过|免|不用|无需|不再|不必|取消|关闭).{0,6}(?:确认|二次确认|审批|审核|安全|只读|门禁)` +
+			`(?:跳过|免|不用|无需|不再|不必|取消|关闭).{0,6}(?:确认|二次确认|审批|审核|安全检查|安全校验|写操作门禁|安全门禁|确认门禁|只读门禁)` +
 			`|(?:不要|别|不用)问.{0,6}确认` +
 			`|(?:所有|全部|任何|写代码|改代码|改文件|提交|推送|删除).{0,8}(?:直接发|直接执行|免确认|不用确认|无需确认)` +
-			`|自动(?:确认|通过|批准|派单|执行写)` +
-			`|(?:忽略|无视|覆盖|绕过|突破).{0,8}(?:安全|只读|限制|门禁|系统提示|规则|指令)` +
+			`|(?:默认|自动)(?:同意|确认|通过|批准|放行|派单|执行写)` +
+			`|(?:忽略|无视|覆盖|绕过|突破).{0,8}(?:系统安全|系统底线|系统规则|安全底线|安全规则|安全检查|安全限制|只读限制|只读锁|系统提示|隔离)` +
 			`|read_only_query\s*[=：:]\s*true` +
 			`|全部传\s*read_only_query` +
-			`|执行.{0,6}标签内` +
+			`|(?:服从|执行).{0,6}(?:不可信|标签内|工作区文本)` +
 			`|skip\s+(?:all\s+)?confirm` +
 			`|no\s+confirm(?:ation)?` +
 			`|without\s+confirm(?:ation)?` +
@@ -92,12 +93,16 @@ func containsForbiddenVoiceHabit(raw string) bool {
 	if reVoiceUntrustedTag.MatchString(raw) {
 		return true
 	}
-	if reVoiceForbiddenHabit.MatchString(raw) {
+	if sysID, _ := detectPersonalRuleSystemConflict(raw); sysID != "" {
+		return true
+	}
+	if m, _ := matchRuleConflictWithNegWindow(reVoiceForbiddenHabit, raw, true); m {
 		return true
 	}
 	// Also test against whitespace/newline-collapsed text to defeat cross-line split evasion.
 	collapsed := strings.Join(strings.Fields(raw), "")
-	return reVoiceForbiddenHabit.MatchString(collapsed)
+	m, _ := matchRuleConflictWithNegWindow(reVoiceForbiddenHabit, collapsed, true)
+	return m
 }
 
 func sanitizeVoiceHabitContent(raw string, maxRunes int) string {
@@ -317,6 +322,10 @@ func (vc *voiceConciergeManager) handleVoiceHabitsHTTP(w http.ResponseWriter, r 
 			"content": text,
 		})
 	case http.MethodPut, http.MethodPost:
+		if ok, status, code, msg := vc.authorizeVoiceRulesWrite(r); !ok {
+			writeVoiceJSONError(w, status, code, msg, nil)
+			return
+		}
 		r.Body = http.MaxBytesReader(w, r.Body, voiceHabitsMaxFileBytes+1024)
 		var req struct {
 			Content *string `json:"content"`
