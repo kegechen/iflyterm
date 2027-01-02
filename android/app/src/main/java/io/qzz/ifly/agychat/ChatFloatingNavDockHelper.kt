@@ -50,10 +50,119 @@ import kotlin.math.roundToInt
  *   horizontal swipe gesture (`|dx| > 28dp && |dx| > |dy| * 1.5` toward opposite side + haptic +
  *   dashed landing ring), long-press on bottom/anchor button, or TalkBack custom action.
  * - Persists side preference to `prefs` (`chat_nav_dock_side`, default `"right"`).
- * - 1800ms idle fade to 0.30 alpha; 140ms restore to 1.0 on scroll/interaction.
+ * - 1800ms idle fade to 0.45 alpha (disabled nav buttons stay at 0.42 so they remain legible);
+ *   140ms restore to 1.0 on scroll/interaction.
  * - Inward-sliding user jump counter pill (`我 3 / 12`, auto-fades after 1600ms, never overflows edge).
  * - Full [LifecycleOwner] cleanup to avoid Handler/Animator/Listener leaks.
  */
+internal data class ChatNavViewportState(
+    val currentIdx: Int,
+    val prevIdx: Int,
+    val nextIdx: Int,
+    val canPrev: Boolean,
+    val canNext: Boolean
+) {
+    fun targetAdapterPos(userIndices: List<Int>, direction: Int): Int {
+        val idx = if (direction < 0) prevIdx else nextIdx
+        return if (idx in userIndices.indices) userIndices[idx] else -1
+    }
+
+    fun targetOrdinal(userIndices: List<Int>, direction: Int): Int {
+        val idx = if (direction < 0) prevIdx else nextIdx
+        return if (idx in userIndices.indices) idx + 1 else 0
+    }
+}
+
+/**
+ * Pure-JVM viewport top-reference resolver for user-message prev/next navigation.
+ * Aligns 1:1 with `LinearLayoutManager.scrollToPositionWithOffset(pos, jumpTopOffsetPx)`
+ * where the jumped-to item's top lands at `refTopPx = recyclerView.paddingTop + jumpTopOffsetPx`.
+ */
+internal object ChatNavViewportResolver {
+    const val VIEWPORT_EPS_DP = 8f
+
+    fun resolve(
+        userIndices: List<Int>,
+        firstVis: Int,
+        lastVis: Int,
+        visibleUserTops: Map<Int, Int>,
+        refTopPx: Int,
+        epsPx: Int,
+        canScrollUp: Boolean,
+        canScrollDown: Boolean
+    ): ChatNavViewportState {
+        if (userIndices.isEmpty() || firstVis < 0 || lastVis < firstVis) {
+            return ChatNavViewportState(
+                currentIdx = -1,
+                prevIdx = -1,
+                nextIdx = -1,
+                canPrev = false,
+                canNext = false
+            )
+        }
+
+        val safeEps = max(0, epsPx)
+        var currentIdx = -1
+        var currentDist = Int.MAX_VALUE
+        var prevIdx = -1
+        var nextIdx = -1
+
+        for (i in userIndices.indices) {
+            val uPos = userIndices[i]
+            when {
+                uPos < firstVis -> {
+                    prevIdx = i
+                }
+                uPos > lastVis -> {
+                    if (nextIdx == -1) nextIdx = i
+                }
+                else -> {
+                    val top = visibleUserTops[uPos]
+                    if (top == null) {
+                        if (uPos == firstVis) {
+                            if (currentIdx == -1) {
+                                currentIdx = i
+                                currentDist = Int.MAX_VALUE
+                            }
+                        } else if (nextIdx == -1) {
+                            nextIdx = i
+                        }
+                    } else {
+                        val dist = abs(top - refTopPx)
+                        when {
+                            top < refTopPx - safeEps -> {
+                                prevIdx = i
+                            }
+                            dist <= safeEps -> {
+                                if (currentIdx == -1 || dist < currentDist) {
+                                    currentIdx = i
+                                    currentDist = dist
+                                }
+                            }
+                            else -> {
+                                if (nextIdx == -1) nextIdx = i
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (currentIdx >= 0) {
+            prevIdx = if (currentIdx > 0) currentIdx - 1 else -1
+            nextIdx = if (currentIdx < userIndices.lastIndex) currentIdx + 1 else -1
+        }
+
+        return ChatNavViewportState(
+            currentIdx = currentIdx,
+            prevIdx = prevIdx,
+            nextIdx = nextIdx,
+            canPrev = prevIdx >= 0 && canScrollUp,
+            canNext = nextIdx >= 0 && canScrollDown
+        )
+    }
+}
+
 class ChatFloatingNavDockHelper(
     private val context: Context,
     private val hostFrame: FrameLayout,
@@ -66,7 +175,8 @@ class ChatFloatingNavDockHelper(
 
     companion object {
         private const val IDLE_FADE_MS = 1800L
-        private const val IDLE_ALPHA = 0.30f
+        private const val IDLE_ALPHA = 0.45f
+        private const val DISABLED_BUTTON_ALPHA = 0.42f
         private const val RESTORE_ANIM_MS = 140L
         private const val FADE_ANIM_MS = 220L
         private const val BADGE_HOLD_MS = 1600L
@@ -76,9 +186,10 @@ class ChatFloatingNavDockHelper(
         private const val DOCK_BOTTOM_MARGIN_DP = 14f
         private const val DOCK_SIDE_MARGIN_DP = 12f
         private const val JUMP_TOP_OFFSET_DP = ChatUserNavLogic.JUMP_TOP_OFFSET_DP
-        private const val ANCHOR_REF_BOTTOM_DP = ChatUserNavLogic.ANCHOR_REF_BOTTOM_DP
+        private const val VIEWPORT_EPS_DP = ChatNavViewportResolver.VIEWPORT_EPS_DP
         private const val BADGE_MARGIN_WITH_BOTTOM_DP = 95f
         private const val BADGE_MARGIN_WITHOUT_BOTTOM_DP = 41f
+        private const val MAX_ZERO_SIZE_RELAYOUT_ATTEMPTS = 3
     }
 
     private val dp = context.resources.displayMetrics.density
@@ -106,6 +217,77 @@ class ChatFloatingNavDockHelper(
     private var activePulseAnim: ValueAnimator? = null
     private var activePulseCleanup: (() -> Unit)? = null
     private var pendingFlipPreDraw: ViewTreeObserver.OnPreDrawListener? = null
+    private var windowFocusVto: ViewTreeObserver? = null
+    private var pendingRefreshPosted = false
+    private var pendingWakeOnRefresh = false
+    private var pendingRelayoutPosted = false
+    private var pendingViewportStateSync = false
+    private var zeroSizeRelayoutAttempts = 0
+    private var pendingJumpPostRunnable: Runnable? = null
+
+    private val deferredRefreshRunnable = Runnable {
+        pendingRefreshPosted = false
+        if (disposed) {
+            pendingWakeOnRefresh = false
+            return@Runnable
+        }
+        if (isLayoutInProgress()) {
+            scheduleDeferredRefresh(wakeOnRun = pendingWakeOnRefresh)
+            return@Runnable
+        }
+        val shouldWake = pendingWakeOnRefresh
+        pendingWakeOnRefresh = false
+        refreshVisibilityAndBounds()
+        if (shouldWake && dockHasVisibleControls) {
+            wakeDock()
+        }
+    }
+
+    private val deferredRelayoutRunnable = Runnable {
+        pendingRelayoutPosted = false
+        if (disposed) return@Runnable
+        if (!hasZeroSizedVisibleControl()) {
+            if (dockRow.width > 0 && dockRow.height > 0 &&
+                dockColumn.width > 0 && dockColumn.height > 0
+            ) {
+                zeroSizeRelayoutAttempts = 0
+            }
+            return@Runnable
+        }
+        if (hostFrame.width <= 0 || hostFrame.height <= 0) return@Runnable
+        if (isLayoutInProgress()) {
+            scheduleDeferredRefresh()
+            return@Runnable
+        }
+        if (zeroSizeRelayoutAttempts >= MAX_ZERO_SIZE_RELAYOUT_ATTEMPTS) return@Runnable
+        zeroSizeRelayoutAttempts++
+        if (userNavCapsule.visibility == View.VISIBLE &&
+            (userNavCapsule.width == 0 || userNavCapsule.height == 0)
+        ) {
+            userNavCapsule.requestLayout()
+        }
+        if (bottomTouchWrap.visibility == View.VISIBLE &&
+            (bottomTouchWrap.width == 0 || bottomTouchWrap.height == 0)
+        ) {
+            bottomTouchWrap.requestLayout()
+        }
+        dockColumn.requestLayout()
+        dockRow.requestLayout()
+    }
+
+    private val recyclerLayoutChangeListener = View.OnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
+        if (disposed) return@OnLayoutChangeListener
+        if (l != oldL || t != oldT || r != oldR || b != oldB ||
+            hasZeroSizedVisibleControl() || pendingViewportStateSync
+        ) {
+            scheduleDeferredRefresh()
+        }
+    }
+
+    private val windowFocusChangeListener = ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
+        if (disposed || !hasFocus) return@OnWindowFocusChangeListener
+        scheduleDeferredRefresh(wakeOnRun = true)
+    }
 
     private val bottomTouchLayoutListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
         if (disposed) return@OnLayoutChangeListener
@@ -345,6 +527,12 @@ class ChatFloatingNavDockHelper(
         )
 
         recyclerView.addOnScrollListener(scrollListener)
+        recyclerView.addOnLayoutChangeListener(recyclerLayoutChangeListener)
+        val hostVto = hostFrame.viewTreeObserver
+        if (hostVto.isAlive) {
+            hostVto.addOnWindowFocusChangeListener(windowFocusChangeListener)
+            windowFocusVto = hostVto
+        }
         if (lifecycleOwner != null) {
             lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
         } else {
@@ -365,19 +553,25 @@ class ChatFloatingNavDockHelper(
         if (disposed) return
         realUserIndices = positions
         refreshVisibilityAndBounds()
-        recyclerView.post {
-            if (!disposed) refreshVisibilityAndBounds()
-        }
+        scheduleDeferredRefresh()
     }
 
     fun refreshVisibilityAndBounds() {
         if (disposed) return
+        if (isLayoutInProgress()) {
+            scheduleDeferredRefresh()
+            return
+        }
+
         val canScrollUp = recyclerView.canScrollVertically(-1)
         val canScrollDown = recyclerView.canScrollVertically(1)
         val scrollable = canScrollUp || canScrollDown
 
         val showUserNav = realUserIndices.size >= 2 && scrollable
-        userNavCapsule.visibility = if (showUserNav) View.VISIBLE else View.GONE
+        val nextUserNavVis = if (showUserNav) View.VISIBLE else View.GONE
+        if (userNavCapsule.visibility != nextUserNavVis) {
+            userNavCapsule.visibility = nextUserNavVis
+        }
         val nextBottomVis = if (canScrollDown) View.VISIBLE else View.GONE
         if (bottomTouchWrap.visibility != nextBottomVis) {
             bottomTouchWrap.visibility = nextBottomVis
@@ -390,16 +584,30 @@ class ChatFloatingNavDockHelper(
         }
         dockHasVisibleControls = anyVisibleNow
 
+        if (hasZeroSizedVisibleControl()) {
+            if (hostFrame.width > 0 && hostFrame.height > 0) {
+                scheduleZeroSizeRelayout()
+            }
+        } else if ((dockRow.width > 0 && dockRow.height > 0 &&
+                dockColumn.width > 0 && dockColumn.height > 0) || !anyVisibleNow
+        ) {
+            zeroSizeRelayoutAttempts = 0
+        }
+
         if (showUserNav) {
-            val anchorPos = computeAnchorAdapterPosition()
-            val (effectiveCanPrev, effectiveCanNext) = ChatUserNavLogic.computeEffectiveBoundaryState(
-                userIndices = realUserIndices,
-                anchorPos = anchorPos,
-                canScrollUp = canScrollUp,
-                canScrollDown = canScrollDown
-            )
-            setNavButtonEnabled(btnUserPrev, effectiveCanPrev)
-            setNavButtonEnabled(btnUserNext, effectiveCanNext)
+            val lm = recyclerView.layoutManager as? LinearLayoutManager
+            val state = lm?.let { resolveViewportState(it, canScrollUp, canScrollDown) }
+            if (state != null) {
+                pendingViewportStateSync = false
+                setNavButtonEnabled(btnUserPrev, state.canPrev)
+                setNavButtonEnabled(btnUserNext, state.canNext)
+            } else {
+                // When firstVis == RecyclerView.NO_POSITION (state == null), skip overwriting
+                // button enabled state and wait for OnLayoutChangeListener once layout settles.
+                pendingViewportStateSync = true
+            }
+        } else {
+            pendingViewportStateSync = false
         }
     }
 
@@ -546,6 +754,15 @@ class ChatFloatingNavDockHelper(
         clearPendingFlipPreDraw()
         mainHandler.removeCallbacks(idleFadeRunnable)
         mainHandler.removeCallbacks(hideBadgeRunnable)
+        hostFrame.removeCallbacks(deferredRefreshRunnable)
+        dockRow.removeCallbacks(deferredRelayoutRunnable)
+        pendingJumpPostRunnable?.let { recyclerView.removeCallbacks(it) }
+        pendingJumpPostRunnable = null
+        pendingRefreshPosted = false
+        pendingWakeOnRefresh = false
+        pendingRelayoutPosted = false
+        pendingViewportStateSync = false
+        zeroSizeRelayoutAttempts = 0
         dockRow.animate().cancel()
         dockColumn.animate().cancel()
         jumpBadgeTv.animate().cancel()
@@ -554,6 +771,16 @@ class ChatFloatingNavDockHelper(
         activePulseAnim = null
         activePulseCleanup = null
         bottomTouchWrap.removeOnLayoutChangeListener(bottomTouchLayoutListener)
+        recyclerView.removeOnLayoutChangeListener(recyclerLayoutChangeListener)
+        val currentHostVto = hostFrame.viewTreeObserver
+        if (currentHostVto.isAlive) {
+            currentHostVto.removeOnWindowFocusChangeListener(windowFocusChangeListener)
+        }
+        val savedVto = windowFocusVto
+        windowFocusVto = null
+        if (savedVto != null && savedVto !== currentHostVto && savedVto.isAlive) {
+            savedVto.removeOnWindowFocusChangeListener(windowFocusChangeListener)
+        }
         hostFrame.removeOnAttachStateChangeListener(hostAttachListener)
         recyclerView.removeOnScrollListener(scrollListener)
         lifecycleOwner?.lifecycle?.removeObserver(lifecycleObserver)
@@ -561,39 +788,112 @@ class ChatFloatingNavDockHelper(
         hostFrame.removeView(dropHintRing)
     }
 
+    private fun isLayoutInProgress(): Boolean =
+        recyclerView.isInLayout || recyclerView.isComputingLayout ||
+            hostFrame.isInLayout || dockRow.isInLayout
+
+    private fun hasZeroSizedVisibleControl(): Boolean {
+        val userVisible = userNavCapsule.visibility == View.VISIBLE
+        val bottomVisible = bottomTouchWrap.visibility == View.VISIBLE
+        if (!userVisible && !bottomVisible) return false
+        val userZero = userVisible && (userNavCapsule.width == 0 || userNavCapsule.height == 0)
+        val bottomZero = bottomVisible && (bottomTouchWrap.width == 0 || bottomTouchWrap.height == 0)
+        val containerZero = dockRow.width == 0 || dockRow.height == 0 ||
+            dockColumn.width == 0 || dockColumn.height == 0
+        return userZero || bottomZero || containerZero
+    }
+
+    private fun scheduleDeferredRefresh(wakeOnRun: Boolean = false) {
+        if (disposed) return
+        if (wakeOnRun) pendingWakeOnRefresh = true
+        if (pendingRefreshPosted) return
+        pendingRefreshPosted = true
+        hostFrame.post(deferredRefreshRunnable)
+    }
+
+    private fun scheduleZeroSizeRelayout() {
+        if (disposed || pendingRelayoutPosted) return
+        if (zeroSizeRelayoutAttempts >= MAX_ZERO_SIZE_RELAYOUT_ATTEMPTS) return
+        pendingRelayoutPosted = true
+        dockRow.post(deferredRelayoutRunnable)
+    }
+
+    private fun resolveViewportState(
+        lm: LinearLayoutManager,
+        canScrollUp: Boolean,
+        canScrollDown: Boolean
+    ): ChatNavViewportState? {
+        val firstVis = lm.findFirstVisibleItemPosition()
+        val lastVis = lm.findLastVisibleItemPosition()
+        if (firstVis == RecyclerView.NO_POSITION || lastVis == RecyclerView.NO_POSITION || lastVis < firstVis) {
+            return null
+        }
+        val visibleUserTops = HashMap<Int, Int>()
+        for (uPos in realUserIndices) {
+            if (uPos in firstVis..lastVis) {
+                val child = lm.findViewByPosition(uPos)
+                if (child != null) {
+                    visibleUserTops[uPos] = child.top
+                }
+            }
+        }
+        val refTopPx = recyclerView.paddingTop + (JUMP_TOP_OFFSET_DP * dp).roundToInt()
+        val epsPx = (VIEWPORT_EPS_DP * dp).roundToInt()
+        return ChatNavViewportResolver.resolve(
+            userIndices = realUserIndices,
+            firstVis = firstVis,
+            lastVis = lastVis,
+            visibleUserTops = visibleUserTops,
+            refTopPx = refTopPx,
+            epsPx = epsPx,
+            canScrollUp = canScrollUp,
+            canScrollDown = canScrollDown
+        )
+    }
+
     private fun performUserJump(direction: Int) {
+        if (disposed) return
         val canScrollUp = recyclerView.canScrollVertically(-1)
         val canScrollDown = recyclerView.canScrollVertically(1)
         if ((direction < 0 && !canScrollUp) || (direction > 0 && !canScrollDown)) {
             refreshVisibilityAndBounds()
             return
         }
-        val anchorPos = computeAnchorAdapterPosition()
-        val jump = ChatUserNavLogic.resolveJumpTarget(realUserIndices, anchorPos, direction)
-        if (!jump.found) {
-            if (direction < 0 && realUserIndices.isNotEmpty()) {
-                showJumpBadge("已到当前最早 (1/${realUserIndices.size})")
+        val lm = recyclerView.layoutManager as? LinearLayoutManager
+        if (lm == null) {
+            refreshVisibilityAndBounds()
+            return
+        }
+        val state = resolveViewportState(lm, canScrollUp, canScrollDown)
+        if (state == null) {
+            scheduleDeferredRefresh()
+            return
+        }
+
+        val targetPos = state.targetAdapterPos(realUserIndices, direction)
+        val ordinal = state.targetOrdinal(realUserIndices, direction)
+        val total = realUserIndices.size
+        if (targetPos < 0 || ordinal <= 0) {
+            if (direction < 0 && total > 0) {
+                showJumpBadge("已到当前最早 (1/$total)")
             }
             refreshVisibilityAndBounds()
             return
         }
 
-        val lm = recyclerView.layoutManager as? LinearLayoutManager
         val topOffsetPx = (JUMP_TOP_OFFSET_DP * dp).roundToInt()
-        if (lm != null) {
-            lm.scrollToPositionWithOffset(jump.targetAdapterPos, topOffsetPx)
-        } else {
-            recyclerView.smoothScrollToPosition(jump.targetAdapterPos)
-        }
+        lm.scrollToPositionWithOffset(targetPos, topOffsetPx)
 
-        showJumpBadge(ChatUserNavLogic.formatJumpBadge(jump.ordinal, jump.total))
-        setNavButtonEnabled(btnUserPrev, jump.canJumpPrev)
-        setNavButtonEnabled(btnUserNext, jump.canJumpNext)
-        onUserJumpRequested?.invoke(jump.targetAdapterPos, jump.ordinal, jump.total)
+        showJumpBadge(ChatUserNavLogic.formatJumpBadge(ordinal, total))
+        setNavButtonEnabled(btnUserPrev, ordinal > 1)
+        setNavButtonEnabled(btnUserNext, ordinal < total)
+        onUserJumpRequested?.invoke(targetPos, ordinal, total)
 
-        recyclerView.post {
-            if (disposed) return@post
-            recyclerView.findViewHolderForAdapterPosition(jump.targetAdapterPos)?.itemView?.let { itemV ->
+        pendingJumpPostRunnable?.let { recyclerView.removeCallbacks(it) }
+        val postRunnable = Runnable {
+            pendingJumpPostRunnable = null
+            if (disposed) return@Runnable
+            recyclerView.findViewHolderForAdapterPosition(targetPos)?.itemView?.let { itemV ->
                 val bubbleTarget = itemV.findViewById<View>(R.id.boxUserBubble)
                     ?.takeIf { it.visibility == View.VISIBLE }
                     ?: itemV
@@ -601,20 +901,8 @@ class ChatFloatingNavDockHelper(
             }
             refreshVisibilityAndBounds()
         }
-    }
-
-    private fun computeAnchorAdapterPosition(): Int {
-        val lm = recyclerView.layoutManager as? LinearLayoutManager ?: return 0
-        val firstVis = lm.findFirstVisibleItemPosition()
-        if (firstVis == RecyclerView.NO_POSITION) return 0
-        val refBottomPx = (ANCHOR_REF_BOTTOM_DP * dp).roundToInt()
-        val lastVis = lm.findLastVisibleItemPosition()
-        val visibleItems = ArrayList<VisibleItemBottom>((lastVis - firstVis + 1).coerceAtLeast(1))
-        for (pos in firstVis..lastVis) {
-            val child = lm.findViewByPosition(pos) ?: continue
-            visibleItems.add(VisibleItemBottom(pos, child.bottom))
-        }
-        return ChatUserNavLogic.resolveAnchorAdapterPosition(visibleItems, firstVis, refBottomPx)
+        pendingJumpPostRunnable = postRunnable
+        recyclerView.post(postRunnable)
     }
 
     private fun showJumpBadge(label: String) {
@@ -656,7 +944,7 @@ class ChatFloatingNavDockHelper(
 
     private fun setNavButtonEnabled(btn: ImageButton, enabled: Boolean) {
         btn.isEnabled = enabled
-        btn.alpha = if (enabled) 1f else 0.30f
+        btn.alpha = if (enabled) 1f else DISABLED_BUTTON_ALPHA
     }
 
     private fun currentGravity(): Int =
