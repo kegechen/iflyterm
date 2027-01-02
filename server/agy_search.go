@@ -383,12 +383,13 @@ func buildToolSearchText(t AgyChatTool) string {
 }
 
 type itemSearchMatch struct {
-	tier     int // 3=content, 2=tool, 1=thinking
-	seq      int
-	role     string
-	field    string
-	rawText  string
-	count    int
+	tier    int // 3=content, 2=tool, 1=thinking
+	index   int
+	seq     int
+	role    string
+	field   string
+	rawText string
+	count   int
 }
 
 func stripBase64ForSearch(raw string) string {
@@ -415,10 +416,11 @@ func matchTranscriptItems(items []AgyChatItem, tokens []string) (itemSearchMatch
 		rawText := ""
 
 		if (it.Role == "user" || it.Role == "assistant") && it.Content != "" {
-			if containsAllTokensLower(strings.ToLower(stripBase64ForSearch(it.Content)), tokens) {
+			cleaned := cleanRoundtableSearchText(items, i, it.Content)
+			if containsAllTokensLower(strings.ToLower(stripBase64ForSearch(cleaned)), tokens) {
 				tier = 3
 				field = "content"
-				rawText = it.Content
+				rawText = cleaned
 			}
 		}
 		if tier == 0 && len(it.Tools) > 0 {
@@ -434,11 +436,12 @@ func matchTranscriptItems(items []AgyChatItem, tokens []string) (itemSearchMatch
 			}
 		}
 		if tier == 0 && it.Thinking != "" {
-			if containsAllTokensLower(strings.ToLower(stripBase64ForSearch(it.Thinking)), tokens) {
+			cleanedThinking := cleanRoundtableSearchText(items, i, it.Thinking)
+			if containsAllTokensLower(strings.ToLower(stripBase64ForSearch(cleanedThinking)), tokens) {
 				tier = 1
 				field = "thinking"
 				role = "thinking"
-				rawText = it.Thinking
+				rawText = cleanedThinking
 			}
 		}
 		if tier == 0 {
@@ -448,6 +451,7 @@ func matchTranscriptItems(items []AgyChatItem, tokens []string) (itemSearchMatch
 		if tier > best.tier {
 			best = itemSearchMatch{
 				tier:    tier,
+				index:   i,
 				seq:     it.Seq,
 				role:    role,
 				field:   field,

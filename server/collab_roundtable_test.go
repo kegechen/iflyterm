@@ -26,6 +26,7 @@ func newTestRoundtableHarness(t *testing.T) (*roundtableManager, *agyManager, *h
 	}
 	mgr.SetUINonces(newFedUINonceManager())
 	rtMgr := newRoundtableManager(dir, mgr, nil)
+	rtMgr.defaultSpeakPacingMs = 0 // Legacy v1/v2 synchronous tests; v3 tests explicitly exercise SpeakPacingMs > 0.
 	t.Cleanup(func() { rtMgr.Close() })
 	rtMgr.nowFn = func() time.Time {
 		clockMu.Lock()
@@ -71,8 +72,8 @@ func TestRoundtableGuardrailsValidation(t *testing.T) {
 		return rec
 	}
 
-	// 1. max_rounds > 3 -> 400 invalid_max_rounds
-	rec := postCreate(`{"topic":"评审","selectors":["@架构师","@小二"],"max_rounds":4}`)
+	// 1. max_rounds > 4 -> 400 invalid_max_rounds (v3 supports 1~4 rounds; default 3)
+	rec := postCreate(`{"topic":"评审","selectors":["@架构师","@小二"],"max_rounds":5}`)
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "invalid_max_rounds") {
 		t.Fatalf("expected 400 invalid_max_rounds, got %d %s", rec.Code, rec.Body.String())
 	}
@@ -1433,6 +1434,7 @@ func TestRoundtableP0RealPeerMailboxEnqueueDrainAndCallback(t *testing.T) {
 	clockNow := time.Now()
 	var clockMu sync.Mutex
 	rtMgr := newRoundtableManager(dir, mgr, getTitle)
+	rtMgr.defaultSpeakPacingMs = 0
 	t.Cleanup(func() { rtMgr.Close() })
 	rtMgr.isAliveFn = func(pid uint32) bool { return pid == pidBusy || pid == pidIdle }
 	rtMgr.nowFn = func() time.Time {
@@ -1572,10 +1574,11 @@ func TestRoundtableV2DefaultAutoAdvanceCrossDebateAndAutoConverge(t *testing.T) 
 	evCh, unsub := mgr.subscribeEvents()
 	defer unsub()
 
-	// POST /api/collab/roundtables WITHOUT auto_advance / auto_converge -> both MUST default to true!
+	// POST /api/collab/roundtables with explicit max_rounds=2 (v2 compat) and WITHOUT auto_advance/auto_converge -> both default to true!
 	req := httptest.NewRequest(http.MethodPost, "/api/collab/roundtables", strings.NewReader(`{
 		"topic": "圆桌 2.0 全自动多轮辩论与收敛",
-		"selectors": ["@架构师", "@小二"]
+		"selectors": ["@架构师", "@小二"],
+		"max_rounds": 2
 	}`))
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
@@ -1591,7 +1594,7 @@ func TestRoundtableV2DefaultAutoAdvanceCrossDebateAndAutoConverge(t *testing.T) 
 	}
 	rt := createResp.Roundtable
 	if !rt.AutoAdvance || !rt.AutoConverge || rt.RoundPhase != roundtablePhaseInitialOpinions || rt.MaxRounds != 2 || rt.EventSeq < 1 {
-		t.Fatalf("unexpected v2 defaults: auto_adv=%v auto_conv=%v phase=%q max_rounds=%d seq=%d",
+		t.Fatalf("unexpected v2 compat defaults: auto_adv=%v auto_conv=%v phase=%q max_rounds=%d seq=%d",
 			rt.AutoAdvance, rt.AutoConverge, rt.RoundPhase, rt.MaxRounds, rt.EventSeq)
 	}
 
@@ -1611,8 +1614,8 @@ func TestRoundtableV2DefaultAutoAdvanceCrossDebateAndAutoConverge(t *testing.T) 
 	p1 := r2Prompts["s1"]
 	p2 := r2Prompts["s2"]
 	promptMu.Unlock()
-	if !strings.Contains(p1, "【认同】") || !strings.Contains(p1, "【反驳/保留意见】") || !strings.Contains(p1, "【补充与最终建议】") {
-		t.Fatalf("R2 prompt missing 3-section cross-debate instructions: %q", p1)
+	if !strings.Contains(p1, "【逐一表态】") || !strings.Contains(p1, "【我的最终想法】") {
+		t.Fatalf("R2 prompt missing werewolf cross-debate instructions: %q", p1)
 	}
 	if !strings.Contains(p1, "DB 唯一索引") || !strings.Contains(p2, "Redis 防重层") {
 		t.Fatalf("R2 prompt should include other seat's R1 opinion: p1=%q p2=%q", p1, p2)
@@ -2402,18 +2405,18 @@ func TestRoundtableP1_2RetryLimitLifetimeCeilingAndNonChainedCancel(t *testing.T
 	waitSeatFailed(rtLife.RoundtableID)
 	absCeilingMs := rtLife.CreatedAtMs + roundtableMaxAbsoluteLifetime.Milliseconds()
 
-	// Advance +28m (2m left before 30m ceiling). RetrySeat MUST clamp RoundDeadlineMs to absCeilingMs (NOT +180s)!
-	advance(28 * time.Minute)
-	snap28, _, _, rSt28, rCode28, _ := rtMgr.RetrySeat(context.Background(), rtLife.RoundtableID, "s1")
-	if rSt28 != http.StatusOK || rCode28 != "" {
-		t.Fatalf("RetrySeat at T+28m should succeed, got %d %s", rSt28, rCode28)
+	// Advance +43m (2m left before 45m ceiling). RetrySeat MUST clamp RoundDeadlineMs to absCeilingMs (NOT +180s)!
+	advance(43 * time.Minute)
+	snap43, _, _, rSt43, rCode43, _ := rtMgr.RetrySeat(context.Background(), rtLife.RoundtableID, "s1")
+	if rSt43 != http.StatusOK || rCode43 != "" {
+		t.Fatalf("RetrySeat at T+43m should succeed, got %d %s", rSt43, rCode43)
 	}
-	if snap28.RoundDeadlineMs != absCeilingMs {
-		t.Fatalf("expected RoundDeadlineMs clamped to CreatedAtMs+30m (%d), got %d", absCeilingMs, snap28.RoundDeadlineMs)
+	if snap43.RoundDeadlineMs != absCeilingMs {
+		t.Fatalf("expected RoundDeadlineMs clamped to CreatedAtMs+45m (%d), got %d", absCeilingMs, snap43.RoundDeadlineMs)
 	}
 	waitSeatFailed(rtLife.RoundtableID)
 
-	// Advance another +2m -> now at T+30m (reached absolute lifetime ceiling).
+	// Advance another +2m -> now at T+45m (reached absolute lifetime ceiling).
 	// Both RetrySeat and Interject(trigger_round=true) MUST reject with 409 roundtable_lifetime_exceeded!
 	advance(2 * time.Minute)
 	_, _, _, rSt30, rCode30, _ := rtMgr.RetrySeat(context.Background(), rtLife.RoundtableID, "s1")
@@ -2448,6 +2451,7 @@ func TestRoundtableP1_3BackgroundTimerSettlementBroadcastAndCleanup(t *testing.T
 	}
 	mgr.SetUINonces(newFedUINonceManager())
 	rtMgr := newRoundtableManager(dir, mgr, nil)
+	rtMgr.defaultSpeakPacingMs = 0
 	t.Cleanup(func() { rtMgr.Close() })
 	// Use real wall-clock time.Now so time.AfterFunc fires naturally!
 	rtMgr.nowFn = time.Now

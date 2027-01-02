@@ -73,17 +73,18 @@ type AgyPendingQuestion struct {
 
 // AgyChatItem is a normalized chat message rendered in the mobile/web Chat UI.
 type AgyChatItem struct {
-	Seq         int                 `json:"seq"`
-	ID          string              `json:"id"`
-	Role        string              `json:"role"` // "user" | "assistant" | "tool" | "system"
-	Content     string              `json:"content,omitempty"`
-	Thinking    string              `json:"thinking,omitempty"`
-	Status      string              `json:"status"` // "done" | "running" | "error"
-	CreatedAt   string              `json:"created_at,omitempty"`
-	Model       string              `json:"model,omitempty"`
-	Tools       []AgyChatTool       `json:"tools,omitempty"`
-	Questions   []AgyQuestion       `json:"questions,omitempty"`
-	Attachments []AgyChatAttachment `json:"-"`
+	Seq            int                 `json:"seq"`
+	ID             string              `json:"id"`
+	Role           string              `json:"role"` // "user" | "assistant" | "tool" | "system"
+	Content        string              `json:"content,omitempty"`
+	Thinking       string              `json:"thinking,omitempty"`
+	Status         string              `json:"status"` // "done" | "running" | "error"
+	CreatedAt      string              `json:"created_at,omitempty"`
+	Model          string              `json:"model,omitempty"`
+	Tools          []AgyChatTool       `json:"tools,omitempty"`
+	Questions      []AgyQuestion       `json:"questions,omitempty"`
+	Attachments    []AgyChatAttachment `json:"-"`
+	RoundtableMeta *RoundtableChatMeta `json:"roundtable_meta,omitempty"`
 }
 
 // AgyTabSummary describes a live wt-mirror tab and its detected AI CLI child process.
@@ -122,37 +123,53 @@ type AgyTabSummary struct {
 	ActiveTasks    []AgyTaskSummary    `json:"active_tasks,omitempty"`
 	DraftText      string                `json:"draft_text,omitempty"`
 	DraftUpdatedAt int64                 `json:"draft_updated_at,omitempty"`
-	FedExposure    *FedExposureSummary   `json:"fed_exposure,omitempty"`
-	ActiveFedTurn  *FedActiveTurnSummary `json:"active_fed_turn,omitempty"`
+	FedExposure           *FedExposureSummary   `json:"fed_exposure,omitempty"`
+	ActiveFedTurn         *FedActiveTurnSummary `json:"active_fed_turn,omitempty"`
+	InRoundtable          bool                  `json:"in_roundtable,omitempty"`
+	ActiveRoundtableID    string                `json:"active_roundtable_id,omitempty"`
+	ActiveRoundtableCount int                   `json:"active_roundtable_count,omitempty"`
+	RoundtableTopic       string                `json:"roundtable_topic,omitempty"`
+	RoundtableRound       int                   `json:"roundtable_round,omitempty"`
+	RoundtableMaxRounds   int                   `json:"roundtable_max_rounds,omitempty"`
+	RoundtablePhase       string                `json:"roundtable_phase,omitempty"`
+	RoundtableSeatState   string                `json:"roundtable_seat_state,omitempty"`
 	ResumeMetaView
 }
 
 // AgyConversationSummary describes a conversation found across Agy / Claude / Codex / pi.
 type AgyConversationSummary struct {
-	ConversationID string              `json:"conversation_id"`
-	Provider       string              `json:"provider,omitempty"` // "agy" | "claude" | "codex" | "pi"
-	Title          string              `json:"title"`
-	Cwd            string              `json:"cwd,omitempty"`
-	Preview        string              `json:"preview,omitempty"`
-	UpdatedAt      string              `json:"updated_at"`
-	LastActiveAt   int64               `json:"last_active_at,omitempty"`
-	Pinned         bool                `json:"pinned,omitempty"`
-	PinnedAt       int64               `json:"pinned_at,omitempty"`
-	Alias          string              `json:"alias,omitempty"`
-	Role           *SessionRoleSummary `json:"role,omitempty"`
-	MessageCount   int                 `json:"message_count"`
-	BoundPID       uint32              `json:"bound_pid,omitempty"`
-	RunState        string              `json:"run_state"` // "needs_review" | "error" | "running" | "waiting" | "idle"
-	StateReason     string              `json:"state_reason,omitempty"`
-	StateSeq        int                 `json:"state_seq,omitempty"`
-	ReviewKind      string              `json:"review_kind,omitempty"`
-	ReviewTargetSeq int                 `json:"review_target_seq,omitempty"`
-	ActiveTimers    []AgyTimerSummary   `json:"active_timers,omitempty"`
-	ActiveTasks    []AgyTaskSummary    `json:"active_tasks,omitempty"`
-	DraftText      string                `json:"draft_text,omitempty"`
-	DraftUpdatedAt int64                 `json:"draft_updated_at,omitempty"`
-	FedExposure    *FedExposureSummary   `json:"fed_exposure,omitempty"`
-	ActiveFedTurn  *FedActiveTurnSummary `json:"active_fed_turn,omitempty"`
+	ConversationID        string                `json:"conversation_id"`
+	Provider              string                `json:"provider,omitempty"` // "agy" | "claude" | "codex" | "pi"
+	Title                 string                `json:"title"`
+	Cwd                   string                `json:"cwd,omitempty"`
+	Preview               string                `json:"preview,omitempty"`
+	UpdatedAt             string                `json:"updated_at"`
+	LastActiveAt          int64                 `json:"last_active_at,omitempty"`
+	Pinned                bool                  `json:"pinned,omitempty"`
+	PinnedAt              int64                 `json:"pinned_at,omitempty"`
+	Alias                 string                `json:"alias,omitempty"`
+	Role                  *SessionRoleSummary   `json:"role,omitempty"`
+	MessageCount          int                   `json:"message_count"`
+	BoundPID              uint32                `json:"bound_pid,omitempty"`
+	RunState              string                `json:"run_state"` // "needs_review" | "error" | "running" | "waiting" | "idle"
+	StateReason           string                `json:"state_reason,omitempty"`
+	StateSeq              int                   `json:"state_seq,omitempty"`
+	ReviewKind            string                `json:"review_kind,omitempty"`
+	ReviewTargetSeq       int                   `json:"review_target_seq,omitempty"`
+	ActiveTimers          []AgyTimerSummary     `json:"active_timers,omitempty"`
+	ActiveTasks           []AgyTaskSummary      `json:"active_tasks,omitempty"`
+	DraftText             string                `json:"draft_text,omitempty"`
+	DraftUpdatedAt        int64                 `json:"draft_updated_at,omitempty"`
+	FedExposure           *FedExposureSummary   `json:"fed_exposure,omitempty"`
+	ActiveFedTurn         *FedActiveTurnSummary `json:"active_fed_turn,omitempty"`
+	InRoundtable          bool                  `json:"in_roundtable,omitempty"`
+	ActiveRoundtableID    string                `json:"active_roundtable_id,omitempty"`
+	ActiveRoundtableCount int                   `json:"active_roundtable_count,omitempty"`
+	RoundtableTopic       string                `json:"roundtable_topic,omitempty"`
+	RoundtableRound       int                   `json:"roundtable_round,omitempty"`
+	RoundtableMaxRounds   int                   `json:"roundtable_max_rounds,omitempty"`
+	RoundtablePhase       string                `json:"roundtable_phase,omitempty"`
+	RoundtableSeatState   string                `json:"roundtable_seat_state,omitempty"`
 	ResumeMetaView
 }
 
@@ -5140,8 +5157,12 @@ func sliceChatItems(all []AgyChatItem, beforeSeq int, limit int) ([]AgyChatItem,
 
 func deriveTitleAndPreview(convID string, items []AgyChatItem) (string, string) {
 	title := convID[:minInt(8, len(convID))]
-	for _, it := range items {
+	for i, it := range items {
 		if it.Role == "user" && it.Content != "" {
+			if rtTitle, ok := deriveRoundtableTitleForItem(items, i); ok {
+				title = rtTitle
+				break
+			}
 			clean, _ := stripLeadingVoiceDirective(it.Content)
 			clean = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(strings.ReplaceAll(clean, "\n", " ")), "🎙️"))
 			if clean != "" {
@@ -5154,6 +5175,10 @@ func deriveTitleAndPreview(convID string, items []AgyChatItem) (string, string) 
 	for i := len(items) - 1; i >= 0; i-- {
 		it := items[i]
 		if (it.Role == "assistant" || it.Role == "user") && it.Content != "" {
+			if rtPreview, ok := deriveRoundtablePreviewForItem(items, i); ok {
+				preview = rtPreview
+				break
+			}
 			prefix := ""
 			body := it.Content
 			if it.Role == "user" {
@@ -9414,12 +9439,14 @@ func registerAgyChatRoutes(
 				}
 			}
 			decorateTabsWithFedState(tabs, mgr.getFedMgr())
+			decorateTabsWithRoundtableState(tabs, mgr.roundtables)
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			effUpdateCh, _, updateChLocked, updateChCfg := resolveEffectiveUpdateChannel("")
 			tabsResp := map[string]any{
 				"tabs":                  tabs,
 				"conversations":         []AgyConversationSummary{},
+				"active_roundtables":    mgr.roundtables.ListActiveOverviews(),
 				"tabs_state_hydrated":   true,
 				"local_desktop":         isDirectLoopbackDesktopRequest(r),
 				"astudio_available":     mgr.astudio != nil && mgr.astudio.IsAvailable(),
@@ -9493,6 +9520,8 @@ func registerAgyChatRoutes(
 		}
 		sortAgyTabs(tabs)
 		decorateTabsWithFedState(tabs, mgr.getFedMgr())
+		decorateTabsWithRoundtableState(tabs, mgr.roundtables)
+		decorateConvsWithRoundtableState(convs, mgr.roundtables)
 		sortAgyConversations(convs)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
@@ -9500,6 +9529,7 @@ func registerAgyChatRoutes(
 		resp := map[string]any{
 			"tabs":                  tabs,
 			"conversations":         convs,
+			"active_roundtables":    mgr.roundtables.ListActiveOverviews(),
 			"host_os":               runtime.GOOS,
 			"host_name":             sanitizedHostName(),
 			"server_version":        currentVersion(),
@@ -9642,6 +9672,7 @@ func registerAgyChatRoutes(
 			if mgr.sessionMeta != nil {
 				applyResumeMetaToMap(resp, mgr.sessionMeta.BuildResumeMetaView("", boundPID, "", ""))
 			}
+			applyRoundtableStateToMap(resp, mgr.roundtables.LookupSessionRoundtableState("", boundPID))
 			_ = json.NewEncoder(w).Encode(resp)
 			return
 		}
@@ -9706,6 +9737,7 @@ func registerAgyChatRoutes(
 				if mgr.sessionMeta != nil {
 					applyResumeMetaToMap(resp, mgr.sessionMeta.BuildResumeMetaView(convID, boundPID, lookupSessionCwd(convID), cwdSourceTranscript))
 				}
+				applyRoundtableStateToMap(resp, mgr.roundtables.LookupSessionRoundtableState(convID, boundPID))
 				_ = json.NewEncoder(w).Encode(resp)
 				return
 			}
@@ -9737,6 +9769,7 @@ func registerAgyChatRoutes(
 		} else {
 			pageItems, hasMore = sliceChatItemsWithIncludeSeq(parsed.items, beforeSeq, includeSeq, limit)
 		}
+		pageItems = projectRoundtableChatItems(parsed.items, pageItems, mgr.roundtables)
 		respType := "snapshot"
 		if beforeSeq > 0 {
 			respType = "page"
@@ -9815,6 +9848,7 @@ func registerAgyChatRoutes(
 		if mgr.sessionMeta != nil {
 			applyResumeMetaToMap(resp, mgr.sessionMeta.BuildResumeMetaView(convID, boundPID, lookupSessionCwd(convID), cwdSourceTranscript))
 		}
+		applyRoundtableStateToMap(resp, mgr.roundtables.LookupSessionRoundtableState(convID, boundPID))
 		_ = json.NewEncoder(w).Encode(resp)
 	})
 
@@ -11237,6 +11271,7 @@ func registerAgyChatRoutes(
 		var lastTeamSig string
 		var lastResumeMetaSig string
 		var lastFedSig string
+		var lastRTSig string
 		var sentInitial bool
 		var lastTotalCount int
 
@@ -11275,13 +11310,14 @@ func registerAgyChatRoutes(
 			return p.PromptID + ":" + p.EchoState
 		}
 
-		sendEmptySnapshot := func(cid, prov string, bpid uint32, curDraft ServerSessionDraft, pendingAuth *PendingAuthPrompt, curAlias string, curRole *SessionRoleSummary, curTeam *SessionTeamInfo, curResumeMeta ResumeMetaView, sv sessionStateView) bool {
+		sendEmptySnapshot := func(cid, prov string, bpid uint32, curDraft ServerSessionDraft, pendingAuth *PendingAuthPrompt, curAlias string, curRole *SessionRoleSummary, curTeam *SessionTeamInfo, curResumeMeta ResumeMetaView, curRTState TabRoundtableState, sv sessionStateView) bool {
 			qRev := queues.Revision()
 			dRev := mgr.dismissed.Revision()
 			authSig := authPromptSig(pendingAuth)
 			rSig := roleSummarySig(curRole)
 			tSig := teamInfoSig(curTeam)
 			rmSig := resumeMetaViewSig(curResumeMeta)
+			rtSig := tabRoundtableStateSig(curRTState)
 			lastSig = ""
 			lastSentConvID = cid
 			lastSentEmpty = true
@@ -11300,6 +11336,7 @@ func registerAgyChatRoutes(
 			lastAlias = curAlias
 			lastTeamSig = tSig
 			lastResumeMetaSig = rmSig
+			lastRTSig = rtSig
 			lastTotalCount = 0
 			sentInitial = true
 			mainRunState := sv.MainState
@@ -11358,6 +11395,7 @@ func registerAgyChatRoutes(
 				}
 			}
 			applyResumeMetaToMap(frame, curResumeMeta)
+			applyRoundtableStateToMap(frame, curRTState)
 			return writeWSJSON(frame) == nil
 		}
 
@@ -11392,12 +11430,14 @@ func registerAgyChatRoutes(
 			authSig := authPromptSig(pendingAuth)
 			retryEx := mgr.isRetryExhaustedNonBlocking(bpid)
 			curFedExp, curFedTurn, fedSig := computeFedStateForWS(cid, bpid)
-			draftChanged := curDraft.UpdatedAt != lastDraftAt || len(curDraft.Text) != lastDraftLen || authSig != lastAuthPromptSig || dRev != lastDismissRev || roleSig != lastRoleSig || curAlias != lastAlias || tSig != lastTeamSig || rmSig != lastResumeMetaSig || fedSig != lastFedSig
+			curRTState := mgr.roundtables.LookupSessionRoundtableState(cid, bpid)
+			rtSig := tabRoundtableStateSig(curRTState)
+			draftChanged := curDraft.UpdatedAt != lastDraftAt || len(curDraft.Text) != lastDraftLen || authSig != lastAuthPromptSig || dRev != lastDismissRev || roleSig != lastRoleSig || curAlias != lastAlias || tSig != lastTeamSig || rmSig != lastResumeMetaSig || fedSig != lastFedSig || rtSig != lastRTSig
 			if !isValidConvID(cid) {
 				liveTitle := mgr.liveTitle(bpid, getCachedTitle)
 				sv := mgr.resolveUnifiedSessionStateNonBlocking("", bpid, stateIdle, "", 0, hookRun, hookReason, liveTitle, 0, 0, 0)
 				if force || !sentInitial || !lastSentEmpty || lastSentConvID != "" || bpid != lastSentBound || qRev != lastQueueRev || draftChanged || sv.State != lastSentRun || sv.Reason != lastSentReason || sv.ReviewKind != lastSentReviewKind || sv.ReviewTargetSeq != lastSentReviewTargetSeq {
-					return sendEmptySnapshot("", "", bpid, curDraft, pendingAuth, curAlias, curRole, nil, curResumeMeta, sv)
+					return sendEmptySnapshot("", "", bpid, curDraft, pendingAuth, curAlias, curRole, nil, curResumeMeta, curRTState, sv)
 				}
 				return true
 			}
@@ -11418,6 +11458,8 @@ func registerAgyChatRoutes(
 				}
 				if avpid > 0 {
 					bpid = avpid
+					curRTState = mgr.roundtables.LookupSessionRoundtableState(cid, bpid)
+					rtSig = tabRoundtableStateSig(curRTState)
 				}
 				aReviewKind := reviewKindFromTranscript(parsed.runState, parsed.stateReason)
 				aReviewTargetSeq := 0
@@ -11425,7 +11467,7 @@ func registerAgyChatRoutes(
 					aReviewTargetSeq = parsed.reviewTargetSeq
 				}
 				aRev := mgr.astudio.SessionRevision(rawID)
-				sig := fmt.Sprintf("astudio:%s:%d:%d:%s:%d:%d:%d:%d:%s:%s:%s:%s:%d", cid, aRev, bpid, customTitle, qRev, dRev, curDraft.UpdatedAt, len(curDraft.Text), roleSig, curAlias, tSig, aReviewKind, aReviewTargetSeq)
+				sig := fmt.Sprintf("astudio:%s:%d:%d:%s:%d:%d:%d:%d:%s:%s:%s:%s:%d:%s", cid, aRev, bpid, customTitle, qRev, dRev, curDraft.UpdatedAt, len(curDraft.Text), roleSig, curAlias, tSig, aReviewKind, aReviewTargetSeq, rtSig)
 				astudioPlanCutoff := effectivePlanStepsIdleStaleCutoff()
 				astudioPlanExpired := lastSentHasPlanSteps &&
 					lastSentMainRun != stateRunning &&
@@ -11433,7 +11475,7 @@ func registerAgyChatRoutes(
 					!lastSentPlanStepsUpdatedAt.IsZero() &&
 					astudioPlanCutoff > 0 &&
 					time.Since(lastSentPlanStepsUpdatedAt) >= astudioPlanCutoff
-				if !force && !convSwitched && !astudioPlanExpired && sig == lastSig && bpid == lastSentBound && aReviewKind == lastSentReviewKind && aReviewTargetSeq == lastSentReviewTargetSeq {
+				if !force && !convSwitched && !astudioPlanExpired && sig == lastSig && bpid == lastSentBound && aReviewKind == lastSentReviewKind && aReviewTargetSeq == lastSentReviewTargetSeq && rtSig == lastRTSig {
 					return true
 				}
 				chatTitle := customTitle
@@ -11457,6 +11499,7 @@ func registerAgyChatRoutes(
 					outItems, hasMore = sliceChatItems(parsed.items, 0, deltaCount)
 					msgType = "tail"
 				}
+				outItems = projectRoundtableChatItems(parsed.items, outItems, mgr.roundtables)
 				activePlanSteps := planStepsForClientWithMeta(parsed.planSteps, parsed.runState, parsed.planStepsUpdatedAt, apq != nil)
 				lastSig = sig
 				lastSentConvID = cid
@@ -11481,6 +11524,7 @@ func registerAgyChatRoutes(
 				lastRoleSig = roleSig
 				lastAlias = curAlias
 				lastTeamSig = tSig
+				lastRTSig = rtSig
 				lastTotalCount = len(parsed.items)
 				sentInitial = true
 				frame := map[string]any{
@@ -11523,6 +11567,7 @@ func registerAgyChatRoutes(
 				if aReviewTargetSeq > 0 {
 					frame["review_target_seq"] = aReviewTargetSeq
 				}
+				applyRoundtableStateToMap(frame, curRTState)
 				return writeWSJSON(frame) == nil
 			}
 			prov, tp := resolveSessionPath(cid)
@@ -11530,7 +11575,7 @@ func registerAgyChatRoutes(
 				liveTitle := mgr.liveTitle(bpid, getCachedTitle)
 				sv := mgr.resolveUnifiedSessionStateNonBlocking(cid, bpid, stateIdle, "", 0, hookRun, hookReason, liveTitle, 0, 0, 0)
 				if bpid != 0 && (force || !sentInitial || !lastSentEmpty || lastSentConvID != cid || bpid != lastSentBound || qRev != lastQueueRev || draftChanged || sv.State != lastSentRun || sv.Reason != lastSentReason || sv.ReviewKind != lastSentReviewKind || sv.ReviewTargetSeq != lastSentReviewTargetSeq) {
-					return sendEmptySnapshot(cid, prov, bpid, curDraft, pendingAuth, curAlias, curRole, curTeam, curResumeMeta, sv)
+					return sendEmptySnapshot(cid, prov, bpid, curDraft, pendingAuth, curAlias, curRole, curTeam, curResumeMeta, curRTState, sv)
 				}
 				return true
 			}
@@ -11539,7 +11584,7 @@ func registerAgyChatRoutes(
 				liveTitle := mgr.liveTitle(bpid, getCachedTitle)
 				sv := mgr.resolveUnifiedSessionStateNonBlocking(cid, bpid, stateIdle, "", 0, hookRun, hookReason, liveTitle, 0, 0, 0)
 				if bpid != 0 && os.IsNotExist(err) && (force || !sentInitial || !lastSentEmpty || lastSentConvID != cid || bpid != lastSentBound || qRev != lastQueueRev || draftChanged || sv.State != lastSentRun || sv.Reason != lastSentReason || sv.ReviewKind != lastSentReviewKind || sv.ReviewTargetSeq != lastSentReviewTargetSeq) {
-					return sendEmptySnapshot(cid, prov, bpid, curDraft, pendingAuth, curAlias, curRole, curTeam, curResumeMeta, sv)
+					return sendEmptySnapshot(cid, prov, bpid, curDraft, pendingAuth, curAlias, curRole, curTeam, curResumeMeta, curRTState, sv)
 				}
 				return true
 			}
@@ -11570,7 +11615,7 @@ func registerAgyChatRoutes(
 			}
 			timerSig := activeTimersSig(activeTimers)
 			taskSig := activeTasksSig(activeTasks)
-			sig := fmt.Sprintf("%s:%d:%d:%d:%s:%s:%d:%d:%d:%d:%d:%d:%d:%s:%s:%t:%s:%s:%s:%s:%s:%s:%s:%s", cid, fi.Size(), fi.ModTime().UnixNano(), fullSigSize, titleHint, customTitle, qRev, dRev, curDraft.UpdatedAt, len(curDraft.Text), runningTasks, runningSubagents, waitingTimers, timerSig, taskSig, retryEx, authSig, hookRun, hookReason, roleSig, curAlias, tSig, rmSig, fedSig)
+			sig := fmt.Sprintf("%s:%d:%d:%d:%s:%s:%d:%d:%d:%d:%d:%d:%d:%s:%s:%t:%s:%s:%s:%s:%s:%s:%s:%s:%s", cid, fi.Size(), fi.ModTime().UnixNano(), fullSigSize, titleHint, customTitle, qRev, dRev, curDraft.UpdatedAt, len(curDraft.Text), runningTasks, runningSubagents, waitingTimers, timerSig, taskSig, retryEx, authSig, hookRun, hookReason, roleSig, curAlias, tSig, rmSig, fedSig, rtSig)
 			planCutoff := effectivePlanStepsIdleStaleCutoff()
 			planStepsMayHaveExpired := lastSentHasPlanSteps &&
 				lastSentMainRun != stateRunning &&
@@ -11617,6 +11662,7 @@ func registerAgyChatRoutes(
 				outItems, hasMore = sliceChatItems(parsed.items, 0, deltaCount)
 				msgType = "tail"
 			}
+			outItems = projectRoundtableChatItems(parsed.items, outItems, mgr.roundtables)
 
 			curQueue := queues.List(cid, bpid)
 			curQueueStatus := queues.BuildStatus(cid, bpid, runState, sv.Reason, parsed.items)
@@ -11635,7 +11681,7 @@ func registerAgyChatRoutes(
 			_, _ = h.Write(rawDraft)
 			_, _ = h.Write(rawPlanSteps)
 			sum := h.Sum(nil)
-			curHash := fmt.Sprintf("%s|%d|%s|%s|%s|%s|%d|%d|%d|%s|%d|%d|%d|%s|%s|%s|%s|%s|%s|%s|%s|%x", cid, bpid, runState, mainRunState, sv.Reason, sv.ReviewKind, sv.ReviewTargetSeq, sv.Seq, len(parsed.items), chatTitle, runningTasks, runningSubagents, waitingTimers, timerSig, taskSig, authSig, roleSig, curAlias, tSig, rmSig, fedSig, sum)
+			curHash := fmt.Sprintf("%s|%d|%s|%s|%s|%s|%d|%d|%d|%s|%d|%d|%d|%s|%s|%s|%s|%s|%s|%s|%s|%s|%x", cid, bpid, runState, mainRunState, sv.Reason, sv.ReviewKind, sv.ReviewTargetSeq, sv.Seq, len(parsed.items), chatTitle, runningTasks, runningSubagents, waitingTimers, timerSig, taskSig, authSig, roleSig, curAlias, tSig, rmSig, fedSig, rtSig, sum)
 			if !force && !convSwitched && sentInitial && curHash == lastTailHash && runState == lastSentRun && sv.Reason == lastSentReason && sv.ReviewKind == lastSentReviewKind && sv.ReviewTargetSeq == lastSentReviewTargetSeq && bpid == lastSentBound {
 				lastSig = sig
 				lastSentMainRun = mainRunState
@@ -11656,6 +11702,7 @@ func registerAgyChatRoutes(
 				lastTeamSig = tSig
 				lastResumeMetaSig = rmSig
 				lastFedSig = fedSig
+				lastRTSig = rtSig
 				return true
 			}
 			lastSig = sig
@@ -11685,6 +11732,7 @@ func registerAgyChatRoutes(
 			lastTeamSig = tSig
 			lastResumeMetaSig = rmSig
 			lastFedSig = fedSig
+			lastRTSig = rtSig
 			lastTotalCount = len(parsed.items)
 			sentInitial = true
 
@@ -11734,6 +11782,7 @@ func registerAgyChatRoutes(
 				frame["review_target_seq"] = sv.ReviewTargetSeq
 			}
 			applyResumeMetaToMap(frame, curResumeMeta)
+			applyRoundtableStateToMap(frame, curRTState)
 			return writeWSJSON(frame) == nil
 		}
 
