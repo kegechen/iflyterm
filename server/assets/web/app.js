@@ -149,10 +149,14 @@ import {
   NAV_DOCK_IDLE_FADE_MS,
   NAV_JUMP_BADGE_HOLD_MS,
   NAV_JUMP_TOP_OFFSET_PX,
+  NAV_ANCHOR_REF_OFFSET_PX,
   parseAgentProtocolMessage,
   isRoundtableProtocolItem,
   loadNavDockSide,
   saveNavDockSide,
+  evaluateChatScrollVisibility,
+  shouldShowFloatingUserNavPill,
+  pickOlderUserOffsetTarget,
   computeUserMessageNavState,
   formatUserJumpBadge,
   shouldHandleNavShortcut
@@ -1090,6 +1094,9 @@ function exitPureTerminalMode({ keepWorkbench = false } = {}) {
 }
 
 function stashActiveChatSnapshot() {
+  if (store.activeRoundtable && store.activeRoundtable.roundtable_id) {
+    return;
+  }
   const a = store.active;
   if (
     !a ||
@@ -1103,9 +1110,12 @@ function stashActiveChatSnapshot() {
   ) {
     return;
   }
-  const scrollState = chatMessages
-    ? { atBottom: followBottom || isNearBottom(), scrollTop: chatMessages.scrollTop }
-    : { atBottom: true, scrollTop: 0 };
+  if (!isChatMessagesVisible()) {
+    // Container is hidden (e.g. mobile list view with display:none -> clientHeight === 0).
+    // Never overwrite previously captured real scrollState with polluted { atBottom: true, scrollTop: 0 }.
+    return;
+  }
+  const scrollState = { atBottom: followBottom || isNearBottom(), scrollTop: chatMessages.scrollTop };
   saveChatSnapshotCache(store, a, scrollState);
 }
 
@@ -1680,13 +1690,34 @@ function openTerminalUrl(pid) {
 }
 
 // Scroll & FAB helpers
+function isChatMessagesVisible() {
+  return Boolean(chatMessages && chatMessages.clientHeight > 0);
+}
+
+function hasActiveChatOrRoundtable() {
+  return Boolean(
+    (store.active && (store.active.conversationId || store.active.boundPid > 0))
+    || (store.activeRoundtable && store.activeRoundtable.roundtable_id)
+  );
+}
+
+function getChatScrollVisibility() {
+  return evaluateChatScrollVisibility({
+    clientHeight: chatMessages ? chatMessages.clientHeight : 0,
+    scrollHeight: chatMessages ? chatMessages.scrollHeight : 0,
+    scrollTop: chatMessages ? chatMessages.scrollTop : 0,
+    followBottom
+  });
+}
+
 function isNearBottom() {
-  return (chatMessages.scrollHeight - chatMessages.clientHeight - chatMessages.scrollTop) <= 64;
+  return getChatScrollVisibility().nearBottom;
 }
 
 function scrollToBottom() {
-  chatMessages.scrollTop = chatMessages.scrollHeight;
   followBottom = true;
+  if (!isChatMessagesVisible()) return;
+  chatMessages.scrollTop = chatMessages.scrollHeight;
   updateScrollFab(false);
 }
 
@@ -1702,6 +1733,20 @@ function scheduleNavDockIdleFade() {
 }
 
 function updateScrollFab(visible, { skipUserNavSync = false } = {}) {
+  if (!isChatMessagesVisible()) return;
+  if (!hasActiveChatOrRoundtable() || (chatMessages && chatMessages.dataset.mode === 'empty')) {
+    if (fabIdleTimer) { clearTimeout(fabIdleTimer); fabIdleTimer = null; }
+    if (btnScrollBottom) {
+      btnScrollBottom.classList.remove('visible');
+      btnScrollBottom.classList.add('hidden');
+    }
+    if (chatNavUserPill) chatNavUserPill.classList.add('hidden');
+    if (chatNavDock) {
+      chatNavDock.classList.add('hidden');
+      chatNavDock.classList.remove('idle-dim');
+    }
+    return;
+  }
   if (fabIdleTimer) { clearTimeout(fabIdleTimer); fabIdleTimer = null; }
   const showBottom = Boolean(visible);
   if (btnScrollBottom) {
@@ -1732,10 +1777,52 @@ let navPulseTimer = null;
 let navPulseTargetEl = null;
 let navJumpTargetTop = 0;
 let navJumpPendingUntil = 0;
+let navJumpPendingTimer = null;
+let navJumpLoadingOlder = false;
+let navJumpLoadOlderSeq = 0;
+let chatScrollFabSyncRaf = 0;
+let chatScrollFabSyncTimer = null;
 
-function resetFloatingNavTransientState() {
+function clearNavJumpPending({ resync = false } = {}) {
   navJumpPendingUntil = 0;
   navJumpTargetTop = 0;
+  if (navJumpPendingTimer) {
+    clearTimeout(navJumpPendingTimer);
+    navJumpPendingTimer = null;
+  }
+  if (resync && isChatMessagesVisible()) {
+    updateScrollFab(isInAroundSeqHistory() || !isNearBottom());
+  }
+}
+
+function scheduleChatScrollFabSync({ debounceMs = 0 } = {}) {
+  if (!hasActiveChatOrRoundtable() || !isChatMessagesVisible()) return;
+  const flush = () => {
+    chatScrollFabSyncRaf = 0;
+    if (!hasActiveChatOrRoundtable() || !isChatMessagesVisible()) return;
+    updateScrollFab(isInAroundSeqHistory() || !isNearBottom());
+  };
+  if (debounceMs > 0) {
+    if (chatScrollFabSyncTimer) clearTimeout(chatScrollFabSyncTimer);
+    chatScrollFabSyncTimer = setTimeout(() => {
+      chatScrollFabSyncTimer = null;
+      if (!chatScrollFabSyncRaf) {
+        chatScrollFabSyncRaf = requestAnimationFrame(flush);
+      }
+    }, debounceMs);
+    return;
+  }
+  if (!chatScrollFabSyncRaf) {
+    chatScrollFabSyncRaf = requestAnimationFrame(flush);
+  }
+}
+
+function resetFloatingNavTransientState() {
+  clearNavJumpPending();
+  navJumpLoadOlderSeq++;
+  navJumpLoadingOlder = false;
+  if (chatScrollFabSyncTimer) { clearTimeout(chatScrollFabSyncTimer); chatScrollFabSyncTimer = null; }
+  if (chatScrollFabSyncRaf) { cancelAnimationFrame(chatScrollFabSyncRaf); chatScrollFabSyncRaf = 0; }
   if (navJumpBadgeTimer) { clearTimeout(navJumpBadgeTimer); navJumpBadgeTimer = null; }
   if (navJumpBadgeHideTimer) { clearTimeout(navJumpBadgeHideTimer); navJumpBadgeHideTimer = null; }
   if (chatNavJumpBadge) {
@@ -1755,8 +1842,18 @@ function prefersReducedMotion() {
     && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
+function hasOlderChatHistoryForNav() {
+  return Boolean(
+    store.active
+    && store.active.hasMore
+    && chatMessages
+    && chatMessages.dataset.mode !== 'empty'
+    && chatMessages.dataset.mode !== 'roundtable'
+  );
+}
+
 function collectVisibleUserOffsets() {
-  if (!chatMessages) return [];
+  if (!isChatMessagesVisible()) return [];
   const rows = chatMessages.querySelectorAll('.msg-row.user');
   if (!rows.length) return [];
   const boxTop = chatMessages.getBoundingClientRect().top;
@@ -1772,31 +1869,35 @@ function collectVisibleUserOffsets() {
     const item = seq > 0 ? (itemBySeq.get(seq) || null) : null;
     if (item && isRoundtableProtocolItem(item)) continue;
     const top = Math.round(el.getBoundingClientRect().top - boxTop + baseScroll);
-    list.push({ index: i, top, el, item });
+    list.push({ index: i, seq, top, el, item });
   }
   return list;
 }
 
-function isNextUserJumpBlockedByBottom(navState, effectiveScrollTop, maxScrollTop) {
-  if (!navState || !navState.canJumpNext || !navState.nextTarget) return false;
-  return effectiveScrollTop >= maxScrollTop - 4
-    && (navState.nextTarget.top - NAV_JUMP_TOP_OFFSET_PX) >= maxScrollTop - 4;
-}
-
 function syncUserMessageNavPill() {
   if (!chatNavUserPill || !chatMessages) return false;
-  const maxScrollTop = Math.max(0, chatMessages.scrollHeight - chatMessages.clientHeight);
-  const scrollable = maxScrollTop > 64;
+  const vis = getChatScrollVisibility();
+  if (!vis.visible) {
+    return !chatNavUserPill.classList.contains('hidden');
+  }
+  const hasMore = hasOlderChatHistoryForNav();
   const offsets = collectVisibleUserOffsets();
   const effectiveScrollTop = Date.now() < navJumpPendingUntil ? navJumpTargetTop : chatMessages.scrollTop;
-  const navState = computeUserMessageNavState(offsets, effectiveScrollTop);
-  const showUserNav = scrollable && navState.showUserNav;
+  const navState = computeUserMessageNavState(offsets, effectiveScrollTop, NAV_ANCHOR_REF_OFFSET_PX, {
+    hasMore,
+    maxScrollTop: vis.maxScrollTop
+  });
+  const showUserNav = shouldShowFloatingUserNavPill(navState, {
+    scrollable: vis.scrollable,
+    hasMore
+  });
   chatNavUserPill.classList.toggle('hidden', !showUserNav);
   if (showUserNav) {
-    const canNext = navState.canJumpNext && !isNextUserJumpBlockedByBottom(navState, effectiveScrollTop, maxScrollTop);
+    const canPrev = navState.canJumpPrev && !navJumpLoadingOlder;
+    const canNext = navState.canJumpNext;
     if (btnNavUserPrev) {
-      btnNavUserPrev.disabled = !navState.canJumpPrev;
-      btnNavUserPrev.setAttribute('aria-disabled', navState.canJumpPrev ? 'false' : 'true');
+      btnNavUserPrev.disabled = !canPrev;
+      btnNavUserPrev.setAttribute('aria-disabled', canPrev ? 'false' : 'true');
     }
     if (btnNavUserNext) {
       btnNavUserNext.disabled = !canNext;
@@ -1860,50 +1961,157 @@ function pulseJumpedUserBubble(rowEl) {
   }, 1200);
 }
 
-function jumpUserMessage(direction) {
-  if (!chatMessages) return;
-  const maxScrollTop = Math.max(0, chatMessages.scrollHeight - chatMessages.clientHeight);
-  const offsets = collectVisibleUserOffsets();
-  const baseTop = Date.now() < navJumpPendingUntil ? navJumpTargetTop : chatMessages.scrollTop;
-  const navState = computeUserMessageNavState(offsets, baseTop);
-  if (!navState.showUserNav) return;
-  const nextBlockedAtBottom = direction > 0 && isNextUserJumpBlockedByBottom(navState, baseTop, maxScrollTop);
-  const target = direction < 0 ? navState.prevTarget : (nextBlockedAtBottom ? null : navState.nextTarget);
-  if (!target || !target.el) {
-    if (direction < 0 && navState.total > 0) {
-      showNavJumpBadge('已到当前最早 (1/' + navState.total + ')');
-    }
-    updateScrollFab(!isNearBottom());
-    return;
-  }
-  const destTop = Math.min(maxScrollTop, Math.max(0, target.top - NAV_JUMP_TOP_OFFSET_PX));
+function scrollToUserNavTarget(target, offsets) {
+  if (!isChatMessagesVisible() || !target || !target.el) return;
+  const vis = getChatScrollVisibility();
+  const hasMore = hasOlderChatHistoryForNav();
+  const destTop = Math.min(vis.maxScrollTop, Math.max(0, target.top - NAV_JUMP_TOP_OFFSET_PX));
   const reduced = prefersReducedMotion();
-  navJumpTargetTop = destTop;
-  navJumpPendingUntil = reduced ? 0 : (Date.now() + 450);
+  if (navJumpPendingTimer) { clearTimeout(navJumpPendingTimer); navJumpPendingTimer = null; }
+  if (!reduced) {
+    navJumpTargetTop = destTop;
+    navJumpPendingUntil = Date.now() + 450;
+    navJumpPendingTimer = setTimeout(() => {
+      navJumpPendingTimer = null;
+      navJumpPendingUntil = 0;
+      navJumpTargetTop = 0;
+      if (isChatMessagesVisible()) {
+        updateScrollFab(isInAroundSeqHistory() || !isNearBottom());
+      }
+    }, 460);
+  } else {
+    navJumpTargetTop = 0;
+    navJumpPendingUntil = 0;
+  }
   chatMessages.scrollTo({
     top: destTop,
     behavior: reduced ? 'auto' : 'smooth'
   });
-  showNavJumpBadge(formatUserJumpBadge(target.ordinal, navState.total));
+  const total = Array.isArray(offsets) ? offsets.length : 0;
+  showNavJumpBadge(formatUserJumpBadge(target.ordinal, total));
   pulseJumpedUserBubble(target.el);
-  if (btnNavUserPrev) {
-    const canPrev = target.ordinal > 1;
-    btnNavUserPrev.disabled = !canPrev;
-    btnNavUserPrev.setAttribute('aria-disabled', canPrev ? 'false' : 'true');
+  const afterState = computeUserMessageNavState(offsets, destTop, NAV_ANCHOR_REF_OFFSET_PX, {
+    hasMore,
+    maxScrollTop: vis.maxScrollTop
+  });
+  const showAfter = shouldShowFloatingUserNavPill(afterState, {
+    scrollable: vis.scrollable,
+    hasMore
+  });
+  if (chatNavUserPill) {
+    chatNavUserPill.classList.toggle('hidden', !showAfter);
   }
-  if (btnNavUserNext) {
-    const hasMoreNext = target.ordinal < navState.total;
-    const nextAfter = hasMoreNext ? offsets[target.ordinal] : null;
-    const blockedAfter = Boolean(
-      nextAfter
-      && destTop >= maxScrollTop - 4
-      && (nextAfter.top - NAV_JUMP_TOP_OFFSET_PX) >= maxScrollTop - 4
-    );
-    const canNext = hasMoreNext && !blockedAfter;
-    btnNavUserNext.disabled = !canNext;
-    btnNavUserNext.setAttribute('aria-disabled', canNext ? 'false' : 'true');
+  if (showAfter) {
+    if (btnNavUserPrev) {
+      const canPrev = afterState.canJumpPrev && !navJumpLoadingOlder;
+      btnNavUserPrev.disabled = !canPrev;
+      btnNavUserPrev.setAttribute('aria-disabled', canPrev ? 'false' : 'true');
+    }
+    if (btnNavUserNext) {
+      btnNavUserNext.disabled = !afterState.canJumpNext;
+      btnNavUserNext.setAttribute('aria-disabled', afterState.canJumpNext ? 'false' : 'true');
+    }
   }
-  updateScrollFab(!isNearBottom(), { skipUserNavSync: true });
+  updateScrollFab(isInAroundSeqHistory() || !isNearBottom(), { skipUserNavSync: true });
+}
+
+async function jumpUserMessage(direction) {
+  if (!isChatMessagesVisible()) return;
+  const vis = getChatScrollVisibility();
+  const hasMore = hasOlderChatHistoryForNav();
+  const offsets = collectVisibleUserOffsets();
+  const baseTop = Date.now() < navJumpPendingUntil ? navJumpTargetTop : chatMessages.scrollTop;
+  const navState = computeUserMessageNavState(offsets, baseTop, NAV_ANCHOR_REF_OFFSET_PX, {
+    hasMore,
+    maxScrollTop: vis.maxScrollTop
+  });
+  if (!shouldShowFloatingUserNavPill(navState, { scrollable: vis.scrollable, hasMore })) return;
+  const target = direction < 0 ? navState.prevTarget : navState.nextTarget;
+  if (!target || !target.el) {
+    if (direction < 0 && navState.canLoadOlderPrev) {
+      if (navJumpLoadingOlder) return;
+      navJumpLoadingOlder = true;
+      const reqToken = ++navJumpLoadOlderSeq;
+      const reqOpenSeq = openSessionSeq;
+      const reqGen = activeSocketGen;
+      const reqJumpId = jumpMessageReqGen;
+      const prevFirstSeq = Number((offsets[0] && (offsets[0].seq || (offsets[0].item && offsets[0].item.seq))) || 0);
+      const prevCount = offsets.length;
+      clearNavJumpPending();
+      if (btnNavUserPrev) {
+        btnNavUserPrev.disabled = true;
+        btnNavUserPrev.setAttribute('aria-disabled', 'true');
+      }
+      let jumped = false;
+      try {
+        let picked = null;
+        let nextOffsets = offsets;
+        let totalAdded = 0;
+        let lastLoadOk = true;
+        const maxPages = 3;
+        for (let attempt = 0; attempt < maxPages; attempt++) {
+          if (!hasOlderChatHistoryForNav()) break;
+          const res = await loadOlderMessages();
+          if (
+            reqToken !== navJumpLoadOlderSeq
+            || reqOpenSeq !== openSessionSeq
+            || reqGen !== activeSocketGen
+            || reqJumpId !== jumpMessageReqGen
+          ) {
+            return;
+          }
+          if (!isChatMessagesVisible()) return;
+          const loadOk = Boolean(res && res.ok);
+          const added = Number((res && res.added) || 0);
+          lastLoadOk = loadOk;
+          if (!loadOk || added <= 0) break;
+          totalAdded += added;
+          nextOffsets = collectVisibleUserOffsets();
+          picked = pickOlderUserOffsetTarget(nextOffsets, { prevFirstSeq, prevCount });
+          if (picked && picked.el) break;
+        }
+        if (
+          reqToken !== navJumpLoadOlderSeq
+          || reqOpenSeq !== openSessionSeq
+          || reqGen !== activeSocketGen
+          || reqJumpId !== jumpMessageReqGen
+        ) {
+          return;
+        }
+        if (picked && picked.el) {
+          jumped = true;
+          navJumpLoadingOlder = false;
+          scrollToUserNavTarget(picked, nextOffsets);
+          return;
+        }
+        if (totalAdded > 0 && hasOlderChatHistoryForNav()) {
+          showNavJumpBadge('已加载更早记录，可再点继续');
+        } else if (lastLoadOk && !hasOlderChatHistoryForNav() && nextOffsets.length > 0) {
+          showNavJumpBadge('已到最早消息 (1/' + nextOffsets.length + ')');
+        }
+      } finally {
+        if (reqToken === navJumpLoadOlderSeq) {
+          navJumpLoadingOlder = false;
+          if (
+            !jumped
+            && reqOpenSeq === openSessionSeq
+            && reqGen === activeSocketGen
+            && reqJumpId === jumpMessageReqGen
+            && isChatMessagesVisible()
+          ) {
+            updateScrollFab(isInAroundSeqHistory() || !isNearBottom());
+          }
+        }
+      }
+      return;
+    }
+    if (direction < 0 && navState.total > 0) {
+      showNavJumpBadge('已到当前最早 (1/' + navState.total + ')');
+    }
+    updateScrollFab(isInAroundSeqHistory() || !isNearBottom());
+    return;
+  }
+  scrollToUserNavTarget(target, offsets);
 }
 
 function applyNavDockSide(side, { animate = false, announce = false } = {}) {
@@ -2049,6 +2257,42 @@ function initFloatingNavDock() {
   };
   chatNavDock.addEventListener('pointerup', endDockSwipe);
   chatNavDock.addEventListener('pointercancel', endDockSwipe);
+
+  if (chatMessages) {
+    const cancelPendingNavJumpOnUserInput = () => {
+      if (navJumpPendingUntil > 0 || navJumpPendingTimer) {
+        clearNavJumpPending({ resync: true });
+      }
+    };
+    chatMessages.addEventListener('wheel', cancelPendingNavJumpOnUserInput, { passive: true });
+    chatMessages.addEventListener('touchstart', cancelPendingNavJumpOnUserInput, { passive: true });
+    chatMessages.addEventListener('pointerdown', cancelPendingNavJumpOnUserInput, { passive: true });
+
+    // Capture lazy-loaded image expansion inside chat stream to refresh floating nav without re-rendering
+    chatMessages.addEventListener('load', e => {
+      const target = e && e.target;
+      if (!target || target.tagName !== 'IMG') return;
+      if (!isChatMessagesVisible() || !hasActiveChatOrRoundtable()) return;
+      scheduleChatScrollFabSync({ debounceMs: 50 });
+    }, true);
+
+    if (typeof ResizeObserver === 'function') {
+      let lastObservedW = -1;
+      let lastObservedH = -1;
+      const chatMessagesResizeObserver = new ResizeObserver(() => {
+        if (!chatMessages) return;
+        const w = chatMessages.clientWidth;
+        const h = chatMessages.clientHeight;
+        if (w === lastObservedW && h === lastObservedH) return;
+        lastObservedW = w;
+        lastObservedH = h;
+        if (h > 0 && hasActiveChatOrRoundtable()) {
+          scheduleChatScrollFabSync({ debounceMs: 60 });
+        }
+      });
+      chatMessagesResizeObserver.observe(chatMessages);
+    }
+  }
 }
 
 // Renderers
@@ -3252,8 +3496,17 @@ function renderMessages({ preserveScroll = false, scrollToSeq = 0, skipSearchMar
     }
   }
   if (preserveScroll) {
-    const delta = chatMessages.scrollHeight - prevHeight;
-    chatMessages.scrollTop = prevTop + Math.max(0, delta);
+    if (isChatMessagesVisible()) {
+      const delta = chatMessages.scrollHeight - prevHeight;
+      if (delta > 0) {
+        chatMessages.scrollTop = prevTop + delta;
+        if (Date.now() < navJumpPendingUntil) {
+          navJumpTargetTop += delta;
+        }
+      } else {
+        chatMessages.scrollTop = prevTop;
+      }
+    }
   } else if (shouldFollow) {
     scrollToBottom();
   }
@@ -5336,12 +5589,30 @@ async function openConversation({
   renderSidebar();
   renderChatHeader();
   renderMessages();
+  let needsDeferredScrollRestore = false;
   if (restoredScroll && !restoredScroll.atBottom && chatMessages) {
-    const maxTop = Math.max(0, chatMessages.scrollHeight - chatMessages.clientHeight);
-    chatMessages.scrollTop = Math.min(maxTop, Math.max(0, restoredScroll.scrollTop));
-    followBottom = isNearBottom();
-    updateScrollFab(!followBottom);
+    if (isChatMessagesVisible()) {
+      const maxTop = Math.max(0, chatMessages.scrollHeight - chatMessages.clientHeight);
+      if (maxTop > 0) {
+        chatMessages.scrollTop = Math.min(maxTop, Math.max(0, restoredScroll.scrollTop));
+        followBottom = isNearBottom();
+        updateScrollFab(isInAroundSeqHistory() || !followBottom);
+      } else {
+        needsDeferredScrollRestore = true;
+      }
+    } else {
+      needsDeferredScrollRestore = true;
+    }
   }
+  requestAnimationFrame(() => {
+    if (openSeq !== openSessionSeq || !isChatMessagesVisible()) return;
+    if (needsDeferredScrollRestore && restoredScroll && !restoredScroll.atBottom) {
+      const maxTop = Math.max(0, chatMessages.scrollHeight - chatMessages.clientHeight);
+      chatMessages.scrollTop = Math.min(maxTop, Math.max(0, restoredScroll.scrollTop));
+      followBottom = isInAroundSeqHistory() ? false : isNearBottom();
+    }
+    updateScrollFab(isInAroundSeqHistory() || !isNearBottom());
+  });
   renderPendingCards();
   renderAroundSeqBanner();
   renderFooterMode();
@@ -5383,38 +5654,62 @@ async function openConversation({
   });
 }
 
+let activeLoadOlderPromise = null;
+
 async function loadOlderMessages() {
   const a = store.active;
-  if (!a.hasMore || a.loadingMore || a.items.length === 0) return;
+  if (!a.hasMore || a.items.length === 0) return { ok: false, added: 0 };
+  if (a.loadingMore) {
+    if (activeLoadOlderPromise) return activeLoadOlderPromise;
+    return { ok: false, added: 0 };
+  }
   a.loadingMore = true;
   const gen = activeSocketGen;
   const reqOpenSeq = openSessionSeq;
   const reqJumpId = jumpMessageReqGen;
+  const beforeCount = a.items.length;
+  const beforeOldestSeq = Number((a.items[0] && a.items[0].seq) || 0);
   renderMessages({ preserveScroll: true });
-  try {
-    const oldestSeq = a.items[0].seq;
-    const page = await fetchChat({
-      conversationId: a.conversationId,
-      pid: a.rootConversationId ? 0 : a.boundPid,
-      beforeSeq: oldestSeq,
-      limit: 30
-    });
-    if (gen !== activeSocketGen || reqOpenSeq !== openSessionSeq || reqJumpId !== jumpMessageReqGen) return;
-    if (page) {
-      mergeChatFrame(a, { ...page, type: 'page' });
-    }
-  } catch (e) {
-    if (reqOpenSeq === openSessionSeq && reqJumpId === jumpMessageReqGen) {
-      showToast('加载更早消息失败：' + e.message);
-    }
-  } finally {
-    if (reqOpenSeq === openSessionSeq) {
-      a.loadingMore = false;
-      if (gen === activeSocketGen && reqJumpId === jumpMessageReqGen) {
-        renderMessages({ preserveScroll: true });
+  const run = (async () => {
+    let ok = false;
+    let added = 0;
+    try {
+      const oldestSeq = a.items[0].seq;
+      const page = await fetchChat({
+        conversationId: a.conversationId,
+        pid: a.rootConversationId ? 0 : a.boundPid,
+        beforeSeq: oldestSeq,
+        limit: 30
+      });
+      if (gen !== activeSocketGen || reqOpenSeq !== openSessionSeq || reqJumpId !== jumpMessageReqGen) {
+        return { ok: false, added: 0 };
+      }
+      if (page) {
+        mergeChatFrame(a, { ...page, type: 'page' });
+        ok = true;
+        const afterOldestSeq = Number((a.items[0] && a.items[0].seq) || 0);
+        const countDelta = Math.max(0, a.items.length - beforeCount);
+        added = countDelta > 0
+          ? countDelta
+          : (beforeOldestSeq > 0 && afterOldestSeq > 0 && afterOldestSeq < beforeOldestSeq ? 1 : 0);
+      }
+    } catch (e) {
+      if (reqOpenSeq === openSessionSeq && reqJumpId === jumpMessageReqGen) {
+        showToast('加载更早消息失败：' + e.message);
+      }
+    } finally {
+      if (activeLoadOlderPromise === run) activeLoadOlderPromise = null;
+      if (reqOpenSeq === openSessionSeq) {
+        a.loadingMore = false;
+        if (gen === activeSocketGen && reqJumpId === jumpMessageReqGen) {
+          renderMessages({ preserveScroll: true });
+        }
       }
     }
-  }
+    return { ok, added };
+  })();
+  activeLoadOlderPromise = run;
+  return run;
 }
 
 // Refresh conversation list
@@ -12417,7 +12712,10 @@ wbPreviewMount.onclick = e => {
     if (codeEl) copyText(codeEl.textContent || '', '已复制代码', copyCodeBtn);
   }
 };
-btnMobileBack.onclick = () => { document.body.classList.remove('mobile-chat-open'); };
+btnMobileBack.onclick = () => {
+  stashActiveChatSnapshot();
+  document.body.classList.remove('mobile-chat-open');
+};
 btnReturnMainSession.onclick = () => {
   if (store.active.rootConversationId) {
     openConversation({
@@ -13703,6 +14001,7 @@ chatMessages.addEventListener('keydown', e => {
 });
 
 chatMessages.addEventListener('scroll', () => {
+  if (!isChatMessagesVisible()) return;
   hideSelectionQuoteFab();
   const inHistory = isInAroundSeqHistory();
   const near = isNearBottom();
@@ -14832,7 +15131,9 @@ window.addEventListener('resize', () => {
   if (seqShadowResizeTimer) clearTimeout(seqShadowResizeTimer);
   seqShadowResizeTimer = setTimeout(() => {
     syncAllSequenceCards();
-    updateScrollFab(!isNearBottom());
+    if (isChatMessagesVisible()) {
+      updateScrollFab(isInAroundSeqHistory() || !isNearBottom());
+    }
   }, 120);
 });
 
@@ -14850,6 +15151,11 @@ document.addEventListener('visibilitychange', () => {
     if (remoteWebState.expired401) return;
     updateLiveTimerCountdowns();
     syncTimerCountdownTicker();
+    requestAnimationFrame(() => {
+      if (!document.hidden && isChatMessagesVisible()) {
+        updateScrollFab(isInAroundSeqHistory() || !isNearBottom());
+      }
+    });
     const tabsOnlyOnVis = !shouldAllowRemoteFullPoll(
       remoteWebState.active,
       document.hidden,
@@ -16995,7 +17301,12 @@ function renderRoundtableStreamDom() {
     syncAllSequenceCards();
     syncAllTableCards();
     if (keepBottom) scrollToBottom();
-    else chatMessages.scrollTop = prevTop;
+    else {
+      chatMessages.scrollTop = prevTop;
+      updateScrollFab(!isNearBottom());
+    }
+  } else if (isChatMessagesVisible()) {
+    updateScrollFab(!isNearBottom());
   }
   syncTimerCountdownTicker();
 }

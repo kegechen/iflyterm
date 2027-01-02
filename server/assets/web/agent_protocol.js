@@ -1682,15 +1682,107 @@ function isExcludedNavEntry(entry, ctx = {}) {
 }
 
 /**
+ * Checks whether jumping to the next user message would produce no visible scroll movement
+ * because the viewport is already at (or within 4px of) the bottom scroll limit.
+ */
+export function isNextUserJumpBlockedByBottom(nextTargetTop, effectiveScrollTop, maxScrollTop, refOffsetPx = NAV_ANCHOR_REF_OFFSET_PX) {
+  if (nextTargetTop == null || !Number.isFinite(Number(nextTargetTop))) return false;
+  if (maxScrollTop == null || !Number.isFinite(Number(maxScrollTop))) return false;
+  const maxTop = Math.max(0, Number(maxScrollTop));
+  const curTop = Number(effectiveScrollTop || 0);
+  const destTop = Number(nextTargetTop) - Number(refOffsetPx || 0);
+  return curTop >= maxTop - 4 && destTop >= maxTop - 4;
+}
+
+/**
+ * Evaluates container visibility & scroll-bottom state with a strict `clientHeight > 0` guard
+ * so hidden (`display: none`) mobile containers never misreport `nearBottom = true` or pollute
+ * cached scroll snapshots.
+ */
+export function evaluateChatScrollVisibility({
+  clientHeight = 0,
+  scrollHeight = 0,
+  scrollTop = 0,
+  followBottom = true,
+  thresholdPx = 64
+} = {}) {
+  const ch = Number(clientHeight || 0);
+  const sh = Number(scrollHeight || 0);
+  const st = Number(scrollTop || 0);
+  const threshold = Number.isFinite(Number(thresholdPx)) ? Number(thresholdPx) : 64;
+  if (!(ch > 0)) {
+    return {
+      visible: false,
+      canSnapshot: false,
+      nearBottom: Boolean(followBottom),
+      maxScrollTop: 0,
+      scrollable: false
+    };
+  }
+  const maxScrollTop = Math.max(0, sh - ch);
+  const nearBottom = (sh - ch - st) <= threshold;
+  return {
+    visible: true,
+    canSnapshot: true,
+    nearBottom,
+    maxScrollTop,
+    scrollable: maxScrollTop > threshold
+  };
+}
+
+/**
+ * Determines whether the floating prev/next user message pill should be shown.
+ * Prevents dead pills (both prev & next disabled with no older history) while keeping the pill
+ * visible when `hasMore === true` and at least 1 real user message exists.
+ */
+export function shouldShowFloatingUserNavPill(navState, { scrollable = false, hasMore = false } = {}) {
+  if (!navState || !navState.showUserNav) return false;
+  if (!navState.canJumpPrev && !navState.canJumpNext) return false;
+  return Boolean(scrollable || (hasMore && navState.canLoadOlderPrev));
+}
+
+/**
+ * Selects the newest real user message among newly prepended history messages after
+ * `loadOlderMessages()` completes.
+ */
+export function pickOlderUserOffsetTarget(nextOffsets, { prevFirstSeq = 0, prevCount = 0 } = {}) {
+  const list = Array.isArray(nextOffsets) ? nextOffsets : [];
+  if (list.length === 0) return null;
+  const anchorSeq = Number(prevFirstSeq || 0);
+  if (anchorSeq > 0) {
+    for (let i = list.length - 1; i >= 0; i--) {
+      const entry = list[i];
+      const seq = Number((entry && (entry.seq || (entry.item && entry.item.seq))) || 0);
+      if (seq > 0 && seq < anchorSeq) {
+        return { ...entry, ordinal: i + 1 };
+      }
+    }
+    return null;
+  }
+  const prevTotal = Math.max(0, Number(prevCount || 0));
+  if (list.length > prevTotal) {
+    const idx = list.length - prevTotal - 1;
+    return { ...list[idx], ordinal: idx + 1 };
+  }
+  return null;
+}
+
+/**
  * Computes navigation state and prev/next jump targets relative to the viewport anchor.
  * Supports BOTH:
  * 1. `userTopOffsets`: array of `{ index, top, [item|roundtable_meta|role|content|text] }` sorted ascending by `top` (px),
  * 2. raw chat `items`: array of `{ role, content|text, roundtable_meta, ... }` (auto-filtering to real human user messages).
+ * Optional `ctx` supports:
+ * - `hasMore` (boolean): when true and `total >= 1`, allows `canJumpPrev` / `canLoadOlderPrev` to trigger history loading.
+ * - `maxScrollTop` (number): when provided, masks `nextTarget` blocked at the bottom limit and suppresses dead pills.
  * Roundtable protocol items (`item.roundtable_meta != null` or first-line `RT-`/`RTFF`/`<!-- RT:... -->`) are strictly excluded.
  */
 export function computeUserMessageNavState(userTopOffsetsOrItems, scrollTop, refOffsetPx = NAV_ANCHOR_REF_OFFSET_PX, ctx = {}) {
   const rawList = Array.isArray(userTopOffsetsOrItems) ? userTopOffsetsOrItems : [];
   const looksLikeRawItems = rawList.length > 0 && rawList.every(x => x && typeof x === 'object' && x.top == null && x.role != null);
+  const hasMore = Boolean(ctx && ctx.hasMore);
+  const hasMaxScrollTop = Boolean(ctx && typeof ctx.maxScrollTop === 'number' && Number.isFinite(ctx.maxScrollTop));
+  const maxScrollTop = hasMaxScrollTop ? Math.max(0, ctx.maxScrollTop) : null;
 
   let list;
   let effectiveRefOffset = refOffsetPx;
@@ -1718,7 +1810,9 @@ export function computeUserMessageNavState(userTopOffsetsOrItems, scrollTop, ref
       prevTarget: null,
       nextTarget: null,
       canJumpPrev: false,
-      canJumpNext: false
+      canJumpNext: false,
+      canLoadOlderPrev: false,
+      nextBlockedByBottom: false
     };
   }
 
@@ -1743,14 +1837,39 @@ export function computeUserMessageNavState(userTopOffsetsOrItems, scrollTop, ref
     }
   }
 
+  // Prevent no-op loop when already at scrollTop <= 4 and prevTarget also clamps to destTop <= 4
+  if (!looksLikeRawItems && prevIdx >= 0 && Number(effectiveScrollTop || 0) <= 4) {
+    const prevDest = Number(list[prevIdx].top) - Number(effectiveRefOffset || 0);
+    if (prevDest <= 4) {
+      currentIdx = prevIdx;
+      prevIdx = prevIdx > 0 ? prevIdx - 1 : -1;
+    }
+  }
+
+  const prevTarget = prevIdx >= 0 ? { ...list[prevIdx], ordinal: prevIdx + 1 } : null;
+  const nextTargetRaw = nextIdx >= 0 ? { ...list[nextIdx], ordinal: nextIdx + 1 } : null;
+  const nextBlockedByBottom = Boolean(
+    hasMaxScrollTop
+    && nextTargetRaw
+    && isNextUserJumpBlockedByBottom(nextTargetRaw.top, effectiveScrollTop, maxScrollTop, effectiveRefOffset)
+  );
+  const nextTarget = nextBlockedByBottom ? null : nextTargetRaw;
+  const canLoadOlderPrev = prevIdx < 0 && hasMore && total >= 1;
+  const canJumpPrev = prevIdx >= 0 || canLoadOlderPrev;
+  const canJumpNext = nextTarget !== null;
+  const rawShow = total >= 2 || (hasMore && total >= 1);
+  const showUserNav = rawShow && (canJumpPrev || canJumpNext);
+
   return {
     total,
-    showUserNav: total >= 2,
+    showUserNav,
     currentOrdinal: currentIdx + 1,
-    prevTarget: prevIdx >= 0 ? { ...list[prevIdx], ordinal: prevIdx + 1 } : null,
-    nextTarget: nextIdx >= 0 ? { ...list[nextIdx], ordinal: nextIdx + 1 } : null,
-    canJumpPrev: prevIdx >= 0,
-    canJumpNext: nextIdx >= 0
+    prevTarget,
+    nextTarget,
+    canJumpPrev,
+    canJumpNext,
+    canLoadOlderPrev,
+    nextBlockedByBottom
   };
 }
 

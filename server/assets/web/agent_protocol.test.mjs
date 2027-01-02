@@ -12,6 +12,10 @@ import {
   stripRoundtableProtocolNoise,
   isRoundtableProtocolItem,
   collectRealUserMessageIndices,
+  isNextUserJumpBlockedByBottom,
+  evaluateChatScrollVisibility,
+  shouldShowFloatingUserNavPill,
+  pickOlderUserOffsetTarget,
   computeUserMessageNavState,
   resolveUserJumpByAnchorIndex,
   formatUserJumpBadge,
@@ -21,6 +25,7 @@ import {
   shouldHandleNavShortcut,
   renderFloatingNavDockHtml
 } from './agent_protocol.js';
+import { readFileSync } from 'node:fs';
 import { SELECTION_NOISE_SELECTOR, extractSelectionMarkdown } from './markdown.js';
 import { buildMessageNodeSpecs } from './components.js';
 import { createInitialStore } from './store.js';
@@ -1187,4 +1192,248 @@ test('REQ-3e11-635 Case 10: components.js streaming guard, thinking preservation
   assert.ok(ackExpandedHtml.includes('&lt;script&gt;alert(1)&lt;/script&gt;'), 'expanded thinking must escape XSS');
   assert.equal(ackExpandedHtml.includes('<img src=x'), false, 'expanded Markdown body must escape XSS');
   assert.equal(/[\u{1F300}-\u{1FAFF}]/u.test(ackExpandedHtml), false, 'rendered card must contain zero bare color emojis');
+});
+
+test('Floating nav bugfix: evaluateChatScrollVisibility guards hidden (clientHeight=0) containers from polluting followBottom & snapshot cache', () => {
+  // Hidden container (mobile list view display:none -> clientHeight=0, scrollHeight=0, scrollTop=0)
+  // User was previously scrolled away from bottom (followBottom=false): must NOT report nearBottom=true or canSnapshot=true
+  const hiddenAway = evaluateChatScrollVisibility({
+    clientHeight: 0,
+    scrollHeight: 0,
+    scrollTop: 0,
+    followBottom: false
+  });
+  assert.equal(hiddenAway.visible, false);
+  assert.equal(hiddenAway.canSnapshot, false);
+  assert.equal(hiddenAway.nearBottom, false);
+  assert.equal(hiddenAway.scrollable, false);
+
+  const hiddenAtBottom = evaluateChatScrollVisibility({
+    clientHeight: 0,
+    scrollHeight: 0,
+    scrollTop: 0,
+    followBottom: true
+  });
+  assert.equal(hiddenAtBottom.visible, false);
+  assert.equal(hiddenAtBottom.canSnapshot, false);
+  assert.equal(hiddenAtBottom.nearBottom, true);
+
+  // Visible scrollable container scrolled away from bottom
+  const visAway = evaluateChatScrollVisibility({
+    clientHeight: 600,
+    scrollHeight: 2000,
+    scrollTop: 900,
+    followBottom: true
+  });
+  assert.equal(visAway.visible, true);
+  assert.equal(visAway.canSnapshot, true);
+  assert.equal(visAway.nearBottom, false);
+  assert.equal(visAway.maxScrollTop, 1400);
+  assert.equal(visAway.scrollable, true);
+
+  // Visible container within 64px bottom threshold
+  const visNear = evaluateChatScrollVisibility({
+    clientHeight: 600,
+    scrollHeight: 2000,
+    scrollTop: 1336,
+    followBottom: false
+  });
+  assert.equal(visNear.nearBottom, true);
+});
+
+test('Floating nav bugfix: hasMore keeps pill alive for 1 user msg, enables load-older prev, and eliminates dead pills at bottom', () => {
+  // 1. Single real user message in 25-item tail window
+  const singleOffset = [{ index: 0, seq: 100, top: 750 }];
+  const singleNoMore = computeUserMessageNavState(singleOffset, 600, NAV_JUMP_TOP_OFFSET_PX, {
+    hasMore: false,
+    maxScrollTop: 600
+  });
+  assert.equal(singleNoMore.showUserNav, false);
+  assert.equal(singleNoMore.canJumpPrev, false);
+  assert.equal(singleNoMore.canLoadOlderPrev, false);
+  assert.equal(shouldShowFloatingUserNavPill(singleNoMore, { scrollable: true, hasMore: false }), false);
+
+  const singleWithMore = computeUserMessageNavState(singleOffset, 600, NAV_JUMP_TOP_OFFSET_PX, {
+    hasMore: true,
+    maxScrollTop: 600
+  });
+  assert.equal(singleWithMore.showUserNav, true);
+  assert.equal(singleWithMore.canJumpPrev, true);
+  assert.equal(singleWithMore.canLoadOlderPrev, true);
+  assert.equal(singleWithMore.prevTarget, null);
+  assert.equal(singleWithMore.canJumpNext, false);
+  assert.equal(shouldShowFloatingUserNavPill(singleWithMore, { scrollable: true, hasMore: true }), true);
+  // Even if tail window is short (not scrollable yet), hasMore + canLoadOlderPrev still allows prev jump
+  assert.equal(shouldShowFloatingUserNavPill(singleWithMore, { scrollable: false, hasMore: true }), true);
+
+  // 2. Dead-pill guard: user at bottom (scrollTop=600, maxScrollTop=600), both visible user msgs below refY + eps
+  const bottomCluster = [
+    { index: 0, seq: 10, top: 750 },
+    { index: 1, seq: 12, top: 1050 }
+  ];
+  assert.equal(isNextUserJumpBlockedByBottom(750, 600, 600), true);
+
+  const deadPillPrevented = computeUserMessageNavState(bottomCluster, 600, NAV_JUMP_TOP_OFFSET_PX, {
+    hasMore: false,
+    maxScrollTop: 600
+  });
+  assert.equal(deadPillPrevented.nextBlockedByBottom, true);
+  assert.equal(deadPillPrevented.prevTarget, null);
+  assert.equal(deadPillPrevented.nextTarget, null);
+  assert.equal(deadPillPrevented.canJumpPrev, false);
+  assert.equal(deadPillPrevented.canJumpNext, false);
+  assert.equal(deadPillPrevented.showUserNav, false, 'must suppress dead pill when both prev & next are unusable and hasMore=false');
+  assert.equal(shouldShowFloatingUserNavPill(deadPillPrevented, { scrollable: true, hasMore: false }), false);
+
+  // Same bottom cluster WITH hasMore=true -> prev is enabled to load older messages!
+  const bottomClusterHasMore = computeUserMessageNavState(bottomCluster, 600, NAV_JUMP_TOP_OFFSET_PX, {
+    hasMore: true,
+    maxScrollTop: 600
+  });
+  assert.equal(bottomClusterHasMore.nextBlockedByBottom, true);
+  assert.equal(bottomClusterHasMore.canJumpNext, false);
+  assert.equal(bottomClusterHasMore.canJumpPrev, true);
+  assert.equal(bottomClusterHasMore.canLoadOlderPrev, true);
+  assert.equal(bottomClusterHasMore.showUserNav, true);
+  assert.equal(shouldShowFloatingUserNavPill(bottomClusterHasMore, { scrollable: true, hasMore: true }), true);
+
+  // 3. Top-clamp no-op loop guard: first user message sits at top=4 when scrollTop=0
+  const topEdge = [
+    { index: 0, seq: 1, top: 4 },
+    { index: 1, seq: 5, top: 420 }
+  ];
+  const atTopNoMore = computeUserMessageNavState(topEdge, 0, NAV_JUMP_TOP_OFFSET_PX, {
+    hasMore: false,
+    maxScrollTop: 400
+  });
+  assert.equal(atTopNoMore.prevTarget, null, 'must not loop back to top=4 message when already clamped at scrollTop=0');
+  assert.equal(atTopNoMore.canJumpPrev, false);
+  assert.equal(atTopNoMore.canJumpNext, true);
+  assert.equal(atTopNoMore.nextTarget.index, 1);
+
+  const atTopWithMore = computeUserMessageNavState(topEdge, 0, NAV_JUMP_TOP_OFFSET_PX, {
+    hasMore: true,
+    maxScrollTop: 400
+  });
+  assert.equal(atTopWithMore.prevTarget, null);
+  assert.equal(atTopWithMore.canLoadOlderPrev, true);
+  assert.equal(atTopWithMore.canJumpPrev, true);
+  assert.equal(atTopWithMore.canJumpNext, true);
+});
+
+test('Floating nav bugfix: pickOlderUserOffsetTarget picks the newest prepended real user message', () => {
+  const nextOffsets = [
+    { index: 0, seq: 60, top: 120 },
+    { index: 1, seq: 85, top: 480 },
+    { index: 2, seq: 100, top: 960 },
+    { index: 3, seq: 120, top: 1400 }
+  ];
+  const pickedBySeq = pickOlderUserOffsetTarget(nextOffsets, { prevFirstSeq: 100, prevCount: 2 });
+  assert.ok(pickedBySeq);
+  assert.equal(pickedBySeq.seq, 85);
+  assert.equal(pickedBySeq.ordinal, 2);
+
+  // When loaded page contains no real user messages older than prevFirstSeq
+  const noOlderBySeq = pickOlderUserOffsetTarget(nextOffsets.slice(2), { prevFirstSeq: 100, prevCount: 2 });
+  assert.equal(noOlderBySeq, null);
+
+  // Fallback by count when seq is absent
+  const noSeqOffsets = [
+    { index: 0, top: 100 },
+    { index: 1, top: 300 },
+    { index: 2, top: 700 }
+  ];
+  const pickedByCount = pickOlderUserOffsetTarget(noSeqOffsets, { prevFirstSeq: 0, prevCount: 1 });
+  assert.ok(pickedByCount);
+  assert.equal(pickedByCount.index, 1);
+  assert.equal(pickedByCount.ordinal, 2);
+});
+
+test('Floating nav bugfix: app.js wires mobile snapshot order, preserveScroll navJumpTargetTop shift, pending expiry/cancel, visibility/roundtable/ResizeObserver/img-load sync', () => {
+  const appSrc = readFileSync(new URL('./app.js', import.meta.url), 'utf8');
+
+  // 1. Mobile back stashes snapshot BEFORE removing mobile-chat-open
+  const backMatch = /btnMobileBack\.onclick\s*=\s*\(\)\s*=>\s*\{([\s\S]*?)\};/.exec(appSrc);
+  assert.ok(backMatch, 'btnMobileBack.onclick handler must exist');
+  const stashIdx = backMatch[1].indexOf('stashActiveChatSnapshot()');
+  const removeIdx = backMatch[1].indexOf("classList.remove('mobile-chat-open')");
+  assert.ok(stashIdx >= 0 && removeIdx > stashIdx, 'btnMobileBack must stashActiveChatSnapshot() before removing mobile-chat-open');
+
+  // 2. preserveScroll shifts navJumpTargetTop += delta when delta > 0
+  assert.ok(appSrc.includes('navJumpTargetTop += delta'), 'renderMessages preserveScroll must shift navJumpTargetTop on positive delta');
+
+  // 3. Pending jump expiry timer (460ms) & user input interruption (wheel / touchstart / pointerdown)
+  assert.ok(appSrc.includes('navJumpPendingTimer = setTimeout(') && appSrc.includes('460'), 'must expire navJumpPendingUntil via 460ms timer');
+  assert.ok(appSrc.includes("chatMessages.addEventListener('wheel', cancelPendingNavJumpOnUserInput"));
+  assert.ok(appSrc.includes("chatMessages.addEventListener('touchstart', cancelPendingNavJumpOnUserInput"));
+  assert.ok(appSrc.includes("chatMessages.addEventListener('pointerdown', cancelPendingNavJumpOnUserInput"));
+
+  // 4. ResizeObserver + capture-phase img load + visibilitychange rAF + roundtable non-keepBottom sync
+  assert.ok(appSrc.includes('new ResizeObserver('), 'must attach ResizeObserver to #chatMessages');
+  assert.ok(appSrc.includes("chatMessages.addEventListener('load',") && appSrc.includes("target.tagName !== 'IMG'"), 'must capture img load events on #chatMessages');
+  assert.ok(appSrc.includes('renderRoundtableStreamDom()') && appSrc.includes('chatMessages.scrollTop = prevTop;\n      updateScrollFab(!isNearBottom());'));
+
+  // 5. P1-1 / P1-2 / P1-3 / P2-1 / P2-2 regression guards
+  assert.ok(appSrc.includes('reqToken = ++navJumpLoadOlderSeq') && appSrc.includes('reqJumpId = jumpMessageReqGen'), 'jumpUserMessage(-1) must track generation token and jumpMessageReqGen');
+  assert.ok(appSrc.includes('if (reqToken === navJumpLoadOlderSeq)'), 'finally block must only release navJumpLoadingOlder for active generation');
+  assert.ok(appSrc.includes('if (!loadOk || added <= 0) break;'), 'must stop retrying immediately when loadOlderMessages fails or adds 0 items');
+  assert.ok(appSrc.includes("if (!hasActiveChatOrRoundtable() || (chatMessages && chatMessages.dataset.mode === 'empty'))"), 'updateScrollFab must force-hide dock on empty dashboard');
+  assert.ok(appSrc.includes("chatNavUserPill.classList.toggle('hidden', !showAfter)"), 'scrollToUserNavTarget must sync pill visibility for reduced-motion mode');
+  const stashMatch = /function stashActiveChatSnapshot\(\)\s*\{([\s\S]*?)\n\}/.exec(appSrc);
+  assert.ok(stashMatch && stashMatch[1].includes('store.activeRoundtable && store.activeRoundtable.roundtable_id'), 'stashActiveChatSnapshot must skip active roundtable view');
+});
+
+test('P0-1 regression: every agent_protocol.js exported symbol referenced in app.js must be explicitly imported from ./agent_protocol.js', async () => {
+  const protoMod = await import('./agent_protocol.js');
+  const exportedNames = Object.keys(protoMod);
+  assert.ok(exportedNames.includes('NAV_ANCHOR_REF_OFFSET_PX'));
+
+  const appSrc = readFileSync(new URL('./app.js', import.meta.url), 'utf8');
+  const importBlockRe = /import\s*\{([^}]*)\}\s*from\s*['"]\.\/agent_protocol\.js['"]\s*;/;
+  const importMatch = importBlockRe.exec(appSrc);
+  assert.ok(importMatch, 'app.js must import from ./agent_protocol.js');
+
+  const importedNames = new Set(
+    importMatch[1]
+      .split(',')
+      .map(s => s.trim())
+      .filter(Boolean)
+      .map(s => s.split(/\s+as\s+/)[0].trim())
+  );
+
+  // Collect identifiers imported from OTHER modules or declared locally in app.js (e.g. escapeHtml)
+  const otherImportedNames = new Set();
+  const anyImportRe = /import\s*\{([^}]*)\}\s*from\s*['"]([^'"]+)['"]\s*;/g;
+  let m;
+  while ((m = anyImportRe.exec(appSrc)) !== null) {
+    if (m[2] === './agent_protocol.js') continue;
+    for (const part of m[1].split(',')) {
+      const t = part.trim();
+      if (!t) continue;
+      const localName = t.includes(' as ') ? t.split(/\s+as\s+/)[1].trim() : t;
+      otherImportedNames.add(localName);
+    }
+  }
+
+  // Strip import statements, comments, and quoted string literals so only code references remain
+  const codeOnly = appSrc
+    .replace(/import\s*\{[^}]*\}\s*from\s*['"][^'"]+['"]\s*;/g, ' ')
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/\/\/[^\n]*/g, ' ')
+    .replace(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`/g, ' ');
+
+  const missing = [];
+  for (const sym of exportedNames) {
+    if (importedNames.has(sym) || otherImportedNames.has(sym)) continue;
+    const localDeclRe = new RegExp(`\\b(?:function|const|let|var|class)\\s+${sym}\\b`);
+    if (localDeclRe.test(codeOnly)) continue;
+    // Match standalone identifier reference (not property access `.sym` and not object key `sym:`)
+    const refRe = new RegExp(`(?<![.$\\w])${sym}(?![$\\w])(?!\\s*:)`);
+    if (refRe.test(codeOnly)) {
+      missing.push(sym);
+    }
+  }
+
+  assert.deepEqual(missing, [], `Missing imports from ./agent_protocol.js in app.js: ${missing.join(', ')}`);
+  assert.ok(importedNames.has('NAV_ANCHOR_REF_OFFSET_PX'), 'NAV_ANCHOR_REF_OFFSET_PX must be imported in app.js');
 });
