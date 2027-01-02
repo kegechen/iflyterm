@@ -167,6 +167,24 @@ object VoicePersonalRulesLogic {
         }
     }
 
+    fun shouldApplyScopedSessionCallback(
+        expectedHostId: String,
+        currentHostId: String,
+        expectedSessionId: String,
+        currentSessionId: String,
+        expectedBindGen: Long,
+        currentBindGen: Long,
+        running: Boolean = true,
+        stopping: Boolean = false,
+        hangingUp: Boolean = false
+    ): Boolean {
+        if (!running || stopping || hangingUp) return false
+        if (expectedBindGen != currentBindGen) return false
+        if (expectedHostId.isBlank() || expectedHostId != currentHostId) return false
+        if (expectedSessionId.isBlank() || expectedSessionId != currentSessionId) return false
+        return true
+    }
+
     fun countCodePoints(text: String): Int = text.codePointCount(0, text.length)
 
     fun formatRuleTimestamp(
@@ -985,7 +1003,7 @@ class VoicePersonalRulesActivity : AppCompatActivity() {
             if (night) {
                 Color.parseColor("#94A3B8") to Color.parseColor("#1E293B")
             } else {
-                Color.parseColor("#64748B") to Color.parseColor("#E2E8F0")
+                Color.parseColor("#475569") to Color.parseColor("#E2E8F0")
             }
         }
         styleAddCapsuleButton(btnAddRule, fg, bg)
@@ -1456,12 +1474,17 @@ class VoicePersonalRulesActivity : AppCompatActivity() {
                     VoiceRuleApiResult.Error(0, "host_switching", e.message ?: "主机已切换")
                 }
             }
-            savingBehavior = false
             if (!isActivityAlive() || AgyChatApp.instance.currentHostTag() != reqTag) return@launch
+            savingBehavior = false
             when (res) {
                 is VoiceRuleApiResult.Success -> {
                     currentResponse = currentResponse.copy(behaviorOverrides = res.data)
                     VoicePersonalRulesCache.save(this@VoicePersonalRulesActivity, reqTag.hostId, currentResponse)
+                    VoiceSessionService.syncBehaviorOverridesIfActive(
+                        context = this@VoicePersonalRulesActivity,
+                        hostId = reqTag.hostId,
+                        overrides = res.data
+                    )
                     renderBehaviorGate()
                     Toast.makeText(
                         this@VoicePersonalRulesActivity,
@@ -1511,8 +1534,8 @@ class VoicePersonalRulesActivity : AppCompatActivity() {
                     VoiceRuleApiResult.Error(0, "host_switching", e.message ?: "主机已切换")
                 }
             }
-            inFlightRuleIds.remove(rule.id)
             if (!isActivityAlive() || AgyChatApp.instance.currentHostTag() != reqTag) return@launch
+            inFlightRuleIds.remove(rule.id)
             when (res) {
                 is VoiceRuleApiResult.Success -> {
                     val updatedList = currentResponse.personalRules.map {
@@ -1570,8 +1593,8 @@ class VoicePersonalRulesActivity : AppCompatActivity() {
                     VoiceRuleApiResult.Error(0, "host_switching", e.message ?: "主机已切换")
                 }
             }
-            inFlightRuleIds.remove(rule.id)
             if (!isActivityAlive() || AgyChatApp.instance.currentHostTag() != reqTag) return@launch
+            inFlightRuleIds.remove(rule.id)
             when (res) {
                 is VoiceRuleApiResult.Success -> {
                     val remaining = currentResponse.personalRules.filterNot { it.id == rule.id }
@@ -1808,10 +1831,10 @@ class VoicePersonalRulesActivity : AppCompatActivity() {
                             VoiceRuleApiResult.Error(0, "host_switching", e.message ?: "主机已切换")
                         }
                     }
-                    submitting = false
                     if (!isActivityAlive() || AgyChatApp.instance.currentHostTag() != reqTag) {
                         return@launch
                     }
+                    submitting = false
                     btnSave.text = "保存规则"
                     btnCancel.isEnabled = true
                     etContent.isEnabled = true

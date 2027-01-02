@@ -236,6 +236,7 @@ class VoiceSessionService : Service() {
         const val ACTION_CANCEL_DISPATCH = "io.qzz.ifly.agychat.voice.CANCEL_DISPATCH"
         const val ACTION_CONFIRM_RULE_CHANGE = "io.qzz.ifly.agychat.voice.CONFIRM_RULE_CHANGE"
         const val ACTION_CANCEL_RULE_CHANGE = "io.qzz.ifly.agychat.voice.CANCEL_RULE_CHANGE"
+        const val ACTION_SYNC_BEHAVIOR_OVERRIDES = "io.qzz.ifly.agychat.voice.SYNC_BEHAVIOR_OVERRIDES"
         const val ACTION_RETRY_FAILED_TURN = "io.qzz.ifly.agychat.voice.RETRY_FAILED"
         const val ACTION_HARDWARE_DOUBLE_TAP = "io.qzz.ifly.agychat.voice.HW_DOUBLE_TAP"
         const val ACTION_ANNOUNCE_EVENT = "io.qzz.ifly.agychat.voice.ANNOUNCE_EVENT"
@@ -251,6 +252,8 @@ class VoiceSessionService : Service() {
         const val EXTRA_BYPASS = "bypass"
         const val EXTRA_PROMPT_TEXT = "prompt_text"
         const val EXTRA_RULE_CHANGE_ID = "rule_change_id"
+        const val EXTRA_PROACTIVE_IDLE_SEC = "proactive_idle_sec"
+        const val EXTRA_PROACTIVE_ENABLED = "proactive_enabled"
         const val EXTRA_MODE = "mode"
         const val EXTRA_HOST_ID = "host_id"
         const val EXTRA_HOST_EPOCH = "host_epoch"
@@ -374,6 +377,22 @@ class VoiceSessionService : Service() {
             VoiceWave2Logic.normalizeAudioRmsPeak(rms, peak)
 
         fun isRunning(): Boolean = _state.value.running
+
+        fun syncBehaviorOverridesIfActive(
+            context: Context,
+            hostId: String,
+            overrides: VoiceBehaviorOverrides
+        ) {
+            val st = _state.value
+            if (!st.running) return
+            val cleanHostId = hostId.trim()
+            if (cleanHostId.isEmpty() || st.boundHostId != cleanHostId) return
+            sendCommand(context, ACTION_SYNC_BEHAVIOR_OVERRIDES) {
+                putExtra(EXTRA_HOST_ID, cleanHostId)
+                putExtra(EXTRA_PROACTIVE_IDLE_SEC, overrides.proactivePushIdleSec)
+                putExtra(EXTRA_PROACTIVE_ENABLED, overrides.proactivePushEnabled)
+            }
+        }
 
         fun sendCommand(context: Context, action: String, extras: (Intent.() -> Unit)? = null) {
             if (action == ACTION_START) {
@@ -1295,6 +1314,7 @@ class VoiceSessionService : Service() {
     @Volatile
     private var btA2dpDecoupledFlag: Boolean = false
     private val sse404RebuildAttempts = AtomicInteger(0)
+    @Volatile
     private var voiceSessionId: String = "v_" + UUID.randomUUID().toString().replace("-", "").take(12)
     private var currentMode: String = "brainstorm"
     @Volatile
@@ -1564,6 +1584,28 @@ class VoiceSessionService : Service() {
             ACTION_CANCEL_RULE_CHANGE -> {
                 cancelPendingRuleChangeNow(intent.getStringExtra(EXTRA_RULE_CHANGE_ID).orEmpty())
             }
+            ACTION_SYNC_BEHAVIOR_OVERRIDES -> {
+                val targetHostId = intent.getStringExtra(EXTRA_HOST_ID).orEmpty().trim()
+                if (_state.value.running &&
+                    !stopping.get() &&
+                    !hangingUp.get() &&
+                    targetHostId.isNotEmpty() &&
+                    boundHostId == targetHostId
+                ) {
+                    val idleSec = intent.getIntExtra(
+                        EXTRA_PROACTIVE_IDLE_SEC,
+                        VoicePersonalRulesLogic.DEFAULT_PROACTIVE_PUSH_IDLE_SEC
+                    )
+                    val enabled = intent.getBooleanExtra(EXTRA_PROACTIVE_ENABLED, true)
+                    applyBehaviorOverrides(
+                        VoiceBehaviorOverrides(
+                            proactivePushIdleSec = idleSec,
+                            proactivePushEnabled = enabled
+                        ),
+                        "local_activity_sync"
+                    )
+                }
+            }
             ACTION_RETRY_FAILED_TURN -> retryLastFailedTurn()
             ACTION_HARDWARE_DOUBLE_TAP -> handleHardwareDoubleTap()
             ACTION_ANNOUNCE_EVENT -> {
@@ -1681,8 +1723,9 @@ class VoiceSessionService : Service() {
                 pendingPushPerfByTrace.values.forEach { it.finishAndReport("cancelled") }
                 pendingPushPerfByTrace.clear()
                 resetUtterancePerfCounters()
-                synchronized(pushQueueLock) {
-                    sessionBindGen.incrementAndGet()
+                confirmingRuleChangeId.set(null)
+                val expectedBindGen = synchronized(pushQueueLock) {
+                    val gen = sessionBindGen.incrementAndGet()
                     proactivePushTimerJob?.cancel()
                     proactivePushTimerJob = null
                     pushSlotGen.incrementAndGet()
@@ -1692,6 +1735,7 @@ class VoiceSessionService : Service() {
                         idleGateMs = ProactivePushIdleGate.DEFAULT_PROACTIVE_IDLE_GATE_MS,
                         proactivePushEnabled = true
                     )
+                    gen
                 }
                 listeningFilter.clearConsecutiveIgnores()
                 svResetPending.set(true)
@@ -1716,13 +1760,15 @@ class VoiceSessionService : Service() {
                         statusHint = "已切换到会话：${focusTitle.ifBlank { "#$focusWtPid" }}"
                     )
                 }
+                val expectedSid = voiceSessionId
+                val expectedPid = focusWtPid
                 val startTag = io.qzz.ifly.agychat.HostTag(boundHostId, boundHostEpoch)
                 val engineMode = VoiceModelPluginStore.getEngineMode(this@VoiceSessionService)
                 serviceScope.launch {
                     val resp = runCatching {
                         app.api.startVoiceSession(
-                            voiceSessionId = voiceSessionId,
-                            focusWtPid = focusWtPid,
+                            voiceSessionId = expectedSid,
+                            focusWtPid = expectedPid,
                             mode = currentMode,
                             assistantName = assistantName,
                             ttsVoice = voiceOpt.id,
@@ -1731,15 +1777,27 @@ class VoiceSessionService : Service() {
                             hostTag = startTag
                         )
                     }.getOrNull()
+                    if (!VoicePersonalRulesLogic.shouldApplyScopedSessionCallback(
+                            expectedHostId = startTag.hostId,
+                            currentHostId = boundHostId,
+                            expectedSessionId = expectedSid,
+                            currentSessionId = voiceSessionId,
+                            expectedBindGen = expectedBindGen,
+                            currentBindGen = sessionBindGen.get(),
+                            running = _state.value.running,
+                            stopping = stopping.get(),
+                            hangingUp = hangingUp.get()
+                        )
+                    ) {
+                        return@launch
+                    }
                     syncPerfToggleWithHostResponse(resp, startTag)
                     applyBehaviorOverrides(
                         VoiceRuleJsonParser.parseBehaviorOverridesFromOrgJson(resp),
                         "session_start_switch",
                         resetToDefaultIfNull = true
                     )
-                    if (_state.value.running && !stopping.get() && !hangingUp.get()) {
-                        startVoicePushStream()
-                    }
+                    startVoicePushStream()
                 }
             } else {
                 updateState {
@@ -1757,8 +1815,9 @@ class VoiceSessionService : Service() {
         }
         stopping.set(false)
         micMutedFlag = false
-        synchronized(pushQueueLock) {
-            sessionBindGen.incrementAndGet()
+        confirmingRuleChangeId.set(null)
+        val expectedBindGen = synchronized(pushQueueLock) {
+            val gen = sessionBindGen.incrementAndGet()
             proactivePushTimerJob?.cancel()
             proactivePushTimerJob = null
             pushSlotGen.incrementAndGet()
@@ -1768,7 +1827,12 @@ class VoiceSessionService : Service() {
                 idleGateMs = ProactivePushIdleGate.DEFAULT_PROACTIVE_IDLE_GATE_MS,
                 proactivePushEnabled = true
             )
+            gen
         }
+        val expectedSid = voiceSessionId
+        val expectedHostId = boundHostId
+        val expectedHostEpoch = boundHostEpoch
+        val expectedFocusPid = focusWtPid
         resetAssistantTurnTracking(clearPendingInterrupted = true)
         listeningFilter.onCallEnded()
         ignoreTonePlayer.resetForNewCall()
@@ -1845,13 +1909,13 @@ class VoiceSessionService : Service() {
                 }
                 refreshHotwordsAsync(boundHostId, focusWtPid, io.qzz.ifly.agychat.HostTag(boundHostId, boundHostEpoch))
 
-                val startTag = io.qzz.ifly.agychat.HostTag(boundHostId, boundHostEpoch)
+                val startTag = io.qzz.ifly.agychat.HostTag(expectedHostId, expectedHostEpoch)
                 val engineMode = VoiceModelPluginStore.getEngineMode(this@VoiceSessionService)
                 var serverGreeting = ""
                 val statusHint = runCatching {
                     val resp = app.api.startVoiceSession(
-                        voiceSessionId = voiceSessionId,
-                        focusWtPid = focusWtPid,
+                        voiceSessionId = expectedSid,
+                        focusWtPid = expectedFocusPid,
                         mode = currentMode,
                         assistantName = assistantName,
                         ttsVoice = voiceOpt.id,
@@ -1859,13 +1923,26 @@ class VoiceSessionService : Service() {
                         engineMode = engineMode,
                         hostTag = startTag
                     )
-                    syncPerfToggleWithHostResponse(resp, startTag)
-                    applyBehaviorOverrides(
-                        VoiceRuleJsonParser.parseBehaviorOverridesFromOrgJson(resp),
-                        "session_start",
-                        resetToDefaultIfNull = true
+                    val sameScope = VoicePersonalRulesLogic.shouldApplyScopedSessionCallback(
+                        expectedHostId = startTag.hostId,
+                        currentHostId = boundHostId,
+                        expectedSessionId = expectedSid,
+                        currentSessionId = voiceSessionId,
+                        expectedBindGen = expectedBindGen,
+                        currentBindGen = sessionBindGen.get(),
+                        running = _state.value.running,
+                        stopping = stopping.get(),
+                        hangingUp = hangingUp.get()
                     )
-                    serverGreeting = if (resp.isNull("greeting")) "" else resp.optString("greeting", "").trim().take(120)
+                    if (sameScope) {
+                        syncPerfToggleWithHostResponse(resp, startTag)
+                        applyBehaviorOverrides(
+                            VoiceRuleJsonParser.parseBehaviorOverridesFromOrgJson(resp),
+                            "session_start",
+                            resetToDefaultIfNull = true
+                        )
+                        serverGreeting = if (resp.isNull("greeting")) "" else resp.optString("greeting", "").trim().take(120)
+                    }
                     val bootstrapped = resp.optBoolean("subagent_bootstrapped", false)
                     val respEngine = resp.optString("engine_mode", engineMode).trim()
                     val assignedModel = resp.optString("model", "").trim()
@@ -2500,10 +2577,23 @@ class VoiceSessionService : Service() {
         val hId = boundHostId
         val hEpoch = boundHostEpoch
         val pid = focusWtPid
+        val expectedOldSid = voiceSessionId
+        val expectedBindGen = sessionBindGen.get()
         val job = serviceScope.launch(Dispatchers.IO) {
             if (delayMs > 0L) delay(delayMs)
-            if (!isActive || gen != pushStreamGen.get() || stopping.get() || hangingUp.get() || !_state.value.running) return@launch
-            if (boundHostId != hId || boundHostEpoch != hEpoch) return@launch
+            if (!isActive || gen != pushStreamGen.get() || boundHostEpoch != hEpoch ||
+                !VoicePersonalRulesLogic.shouldApplyScopedSessionCallback(
+                    expectedHostId = hId,
+                    currentHostId = boundHostId,
+                    expectedSessionId = expectedOldSid,
+                    currentSessionId = voiceSessionId,
+                    expectedBindGen = expectedBindGen,
+                    currentBindGen = sessionBindGen.get(),
+                    running = _state.value.running,
+                    stopping = stopping.get(),
+                    hangingUp = hangingUp.get()
+                )
+            ) return@launch
             val newSid = "v_" + UUID.randomUUID().toString().replace("-", "").take(12)
             val app = AgyChatApp.instance
             val tag = io.qzz.ifly.agychat.HostTag(hId, hEpoch)
@@ -2522,8 +2612,21 @@ class VoiceSessionService : Service() {
                     hostTag = tag
                 )
             }.getOrNull()
-            if (!isActive || gen != pushStreamGen.get() || stopping.get() || hangingUp.get() || !_state.value.running) return@launch
+            if (!isActive || gen != pushStreamGen.get() || boundHostEpoch != hEpoch ||
+                !VoicePersonalRulesLogic.shouldApplyScopedSessionCallback(
+                    expectedHostId = hId,
+                    currentHostId = boundHostId,
+                    expectedSessionId = expectedOldSid,
+                    currentSessionId = voiceSessionId,
+                    expectedBindGen = expectedBindGen,
+                    currentBindGen = sessionBindGen.get(),
+                    running = _state.value.running,
+                    stopping = stopping.get(),
+                    hangingUp = hangingUp.get()
+                )
+            ) return@launch
             if (rebuiltResp != null) {
+                confirmingRuleChangeId.set(null)
                 voiceSessionId = newSid
                 applyBehaviorOverrides(
                     VoiceRuleJsonParser.parseBehaviorOverridesFromOrgJson(rebuiltResp),
@@ -2539,6 +2642,7 @@ class VoiceSessionService : Service() {
                         offlineFallbackActive = false
                     )
                 }
+                syncMediaSessionState()
                 startVoicePushStream(backoffMs = 0L)
             } else {
                 val attempt = sse404RebuildAttempts.get()
@@ -2648,7 +2752,7 @@ class VoiceSessionService : Service() {
         val statusLabel = when {
             st.focusState?.pendingAuthSummary != null -> "待审批确认"
             st.focusState?.pendingQuestionSummary != null -> "待回答选择题"
-            st.pendingRuleChange != null -> "待确认规则变更"
+            st.pendingRuleChange != null -> "请确认规则变更"
             st.pttHolding -> "长说收音中"
             st.micMuted -> "已静音"
             st.phase == Phase.SPEAKING -> "播报中"
@@ -5453,22 +5557,11 @@ class VoiceSessionService : Service() {
         val pending = _state.value.pendingRuleChange ?: return
         val cleanRequestedId = requestedProposalId.trim()
         if (cleanRequestedId.isNotEmpty() && pending.proposalId != cleanRequestedId) return
-        if (pending.expiresAtMs > 0L && System.currentTimeMillis() >= pending.expiresAtMs) {
-            updateState { cur ->
-                if (cur.pendingRuleChange?.proposalId == pending.proposalId) {
-                    cur.copy(
-                        pendingRuleChange = null,
-                        ruleChangeSubmitting = false,
-                        statusHint = "规则变更确认已过期，请重新告诉助手"
-                    )
-                } else {
-                    cur
-                }
-            }
-            syncMediaSessionState()
-            return
-        }
         if (!confirmingRuleChangeId.compareAndSet(null, pending.proposalId)) return
+        val reqSessionId = voiceSessionId
+        val reqHostId = boundHostId
+        val reqHostEpoch = boundHostEpoch
+        val reqBindGen = sessionBindGen.get()
         lastVoiceActivityAtMs = System.currentTimeMillis()
         proactivePushGate.markDialogActivity(monotonicNowMs())
         updateState { cur ->
@@ -5478,17 +5571,28 @@ class VoiceSessionService : Service() {
                 cur
             }
         }
-        val sid = pending.voiceSessionId.ifBlank { voiceSessionId }
-        val boundTag = io.qzz.ifly.agychat.HostTag(boundHostId, boundHostEpoch)
+        val apiSessionId = pending.voiceSessionId.ifBlank { reqSessionId }
+        val boundTag = io.qzz.ifly.agychat.HostTag(reqHostId, reqHostEpoch)
         serviceScope.launch(Dispatchers.IO) {
+            fun isSameScope(): Boolean = VoicePersonalRulesLogic.shouldApplyScopedSessionCallback(
+                expectedHostId = reqHostId,
+                currentHostId = boundHostId,
+                expectedSessionId = reqSessionId,
+                currentSessionId = voiceSessionId,
+                expectedBindGen = reqBindGen,
+                currentBindGen = sessionBindGen.get(),
+                running = _state.value.running,
+                stopping = stopping.get(),
+                hangingUp = hangingUp.get()
+            )
             try {
                 val res = AgyChatApp.instance.api.confirmVoiceRuleChange(
-                    voiceSessionId = sid,
+                    voiceSessionId = apiSessionId,
                     proposalId = pending.proposalId,
                     expectedHash = pending.actionHash,
                     hostTag = boundTag
                 )
-                if (hangingUp.get() || stopping.get()) return@launch
+                if (!isSameScope()) return@launch
                 when (res) {
                     is VoiceRuleApiResult.Success -> {
                         applyBehaviorOverrides(res.data.behaviorOverrides, "rule_confirm_http")
@@ -5556,7 +5660,7 @@ class VoiceSessionService : Service() {
                 }
             } catch (t: Throwable) {
                 DiagLogStore.log("Voice", "confirmVoiceRuleChange failed: ${t.message}")
-                if (!hangingUp.get() && !stopping.get()) {
+                if (isSameScope()) {
                     updateState { cur ->
                         cur.copy(
                             ruleChangeSubmitting = false,
@@ -5565,7 +5669,9 @@ class VoiceSessionService : Service() {
                     }
                 }
             } finally {
-                confirmingRuleChangeId.compareAndSet(pending.proposalId, null)
+                if (isSameScope()) {
+                    confirmingRuleChangeId.compareAndSet(pending.proposalId, null)
+                }
             }
         }
     }
@@ -5576,6 +5682,10 @@ class VoiceSessionService : Service() {
         val cleanRequestedId = requestedProposalId.trim()
         if (cleanRequestedId.isNotEmpty() && pending.proposalId != cleanRequestedId) return
         if (confirmingRuleChangeId.get() == pending.proposalId) return
+        val reqSessionId = voiceSessionId
+        val reqHostId = boundHostId
+        val reqHostEpoch = boundHostEpoch
+        val reqBindGen = sessionBindGen.get()
         lastVoiceActivityAtMs = System.currentTimeMillis()
         proactivePushGate.markDialogActivity(monotonicNowMs())
         updateState { cur ->
@@ -5591,17 +5701,32 @@ class VoiceSessionService : Service() {
         }
         appendEntry("system", "已取消规则变更")
         syncMediaSessionState()
-        val sid = pending.voiceSessionId.ifBlank { voiceSessionId }
-        val boundTag = io.qzz.ifly.agychat.HostTag(boundHostId, boundHostEpoch)
-        if (sid.isNotBlank()) {
+        val apiSessionId = pending.voiceSessionId.ifBlank { reqSessionId }
+        val boundTag = io.qzz.ifly.agychat.HostTag(reqHostId, reqHostEpoch)
+        if (apiSessionId.isNotBlank()) {
             serviceScope.launch(Dispatchers.IO) {
-                runCatching {
+                val res = runCatching {
                     AgyChatApp.instance.api.cancelVoiceRuleChange(
-                        voiceSessionId = sid,
+                        voiceSessionId = apiSessionId,
                         proposalId = pending.proposalId,
                         hostTag = boundTag
                     )
-                }.onFailure {
+                }
+                if (!VoicePersonalRulesLogic.shouldApplyScopedSessionCallback(
+                        expectedHostId = reqHostId,
+                        currentHostId = boundHostId,
+                        expectedSessionId = reqSessionId,
+                        currentSessionId = voiceSessionId,
+                        expectedBindGen = reqBindGen,
+                        currentBindGen = sessionBindGen.get(),
+                        running = _state.value.running,
+                        stopping = stopping.get(),
+                        hangingUp = hangingUp.get()
+                    )
+                ) {
+                    return@launch
+                }
+                res.onFailure {
                     DiagLogStore.log("Voice", "cancelVoiceRuleChange sync failed: ${it.message}")
                 }
             }
@@ -6558,8 +6683,9 @@ class VoiceSessionService : Service() {
         pendingPushPerfByTrace.values.forEach { it.finishAndReport("cancelled") }
         pendingPushPerfByTrace.clear()
         resetUtterancePerfCounters()
-        synchronized(pushQueueLock) {
-            sessionBindGen.incrementAndGet()
+        confirmingRuleChangeId.set(null)
+        val expectedBindGen = synchronized(pushQueueLock) {
+            val gen = sessionBindGen.incrementAndGet()
             proactivePushTimerJob?.cancel()
             proactivePushTimerJob = null
             pushSlotGen.incrementAndGet()
@@ -6569,6 +6695,7 @@ class VoiceSessionService : Service() {
                 idleGateMs = ProactivePushIdleGate.DEFAULT_PROACTIVE_IDLE_GATE_MS,
                 proactivePushEnabled = true
             )
+            gen
         }
         listeningFilter.clearConsecutiveIgnores()
         svResetPending.set(true)
@@ -6616,20 +6743,27 @@ class VoiceSessionService : Service() {
                     hostTag = startTag
                 )
             }.getOrNull()
+            if (!VoicePersonalRulesLogic.shouldApplyScopedSessionCallback(
+                    expectedHostId = startTag.hostId,
+                    currentHostId = boundHostId,
+                    expectedSessionId = newSid,
+                    currentSessionId = voiceSessionId,
+                    expectedBindGen = expectedBindGen,
+                    currentBindGen = sessionBindGen.get(),
+                    running = _state.value.running,
+                    stopping = stopping.get(),
+                    hangingUp = hangingUp.get()
+                )
+            ) {
+                return@launch
+            }
             syncPerfToggleWithHostResponse(resp, startTag)
             applyBehaviorOverrides(
                 VoiceRuleJsonParser.parseBehaviorOverridesFromOrgJson(resp),
                 "session_focus_switch",
                 resetToDefaultIfNull = true
             )
-            if (_state.value.running &&
-                !stopping.get() &&
-                !hangingUp.get() &&
-                voiceSessionId == newSid &&
-                boundHostId == startTag.hostId
-            ) {
-                startVoicePushStream()
-            }
+            startVoicePushStream()
         }
         enterListeningAfterTurn(customIdleHint = switchedHint)
     }

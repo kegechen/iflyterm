@@ -345,7 +345,7 @@ object VoiceRuleJsonParser {
                 conflictingSystemRuleId = conflictingId
             )
         }
-        if (httpCode == 404 && code.isEmpty()) {
+        if ((httpCode == 404 || httpCode == 501) && code.isEmpty()) {
             return VoiceRuleApiResult.NotSupported404(
                 message = message.ifEmpty { "当前电脑端版本暂不支持个性化规则，请升级电脑端 iFlyTerm" }
             )

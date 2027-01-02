@@ -405,6 +405,34 @@ class VoicePersonalRulesLogicTest {
         )
         assertTrue(forbiddenSys is VoiceRuleApiResult.Error)
         assertEquals("cannot_modify_system_rule", (forbiddenSys as VoiceRuleApiResult.Error).errorCode)
+
+        // HTTP 501 with empty code (plain text, empty body, or JSON without code) -> NotSupported404
+        val legacy501Plain = VoiceRuleJsonParser.parseRuleApiError(501, "501 Not Implemented\n")
+        assertTrue(legacy501Plain is VoiceRuleApiResult.NotSupported404)
+
+        val legacy501Empty = VoiceRuleJsonParser.parseRuleApiError(501, "")
+        assertTrue(legacy501Empty is VoiceRuleApiResult.NotSupported404)
+
+        val legacy501JsonNoCode = VoiceRuleJsonParser.parseRuleApiError(
+            501,
+            """{"ok":false,"error":"not implemented on legacy host"}"""
+        )
+        assertTrue(legacy501JsonNoCode is VoiceRuleApiResult.NotSupported404)
+        assertEquals(
+            "not implemented on legacy host",
+            (legacy501JsonNoCode as VoiceRuleApiResult.NotSupported404).message
+        )
+
+        // HTTP 501 with structured error code -> Error(501, code, message)
+        val structured501 = VoiceRuleJsonParser.parseRuleApiError(
+            501,
+            """{"ok":false,"code":"voice_rules_disabled","error":"服务端未开启个性化规则"}"""
+        )
+        assertTrue(structured501 is VoiceRuleApiResult.Error)
+        val err501 = structured501 as VoiceRuleApiResult.Error
+        assertEquals(501, err501.httpCode)
+        assertEquals("voice_rules_disabled", err501.errorCode)
+        assertEquals("服务端未开启个性化规则", err501.message)
     }
 
     // =========================================================================
@@ -637,5 +665,117 @@ class VoicePersonalRulesLogicTest {
         // Corrupt JSON fails closed to null
         assertNull(VoicePersonalRulesCache.decodeRulesListFromJson("{broken json"))
         assertNull(VoicePersonalRulesCache.decodeRulesListFromJson(null))
+    }
+
+    // =========================================================================
+    // 8. Scoped session callback guard (anti cross-host / cross-session pollution)
+    // =========================================================================
+
+    @Test
+    fun shouldApplyScopedSessionCallbackRejectsCrossHostSessionBindGenAndStoppingStates() {
+        // Exact match with default lifecycle flags (6-arg call) -> true
+        assertTrue(
+            VoicePersonalRulesLogic.shouldApplyScopedSessionCallback(
+                expectedHostId = "host-A",
+                currentHostId = "host-A",
+                expectedSessionId = "v_session_1",
+                currentSessionId = "v_session_1",
+                expectedBindGen = 3L,
+                currentBindGen = 3L
+            )
+        )
+
+        // Cross-host slow response -> false
+        assertFalse(
+            VoicePersonalRulesLogic.shouldApplyScopedSessionCallback(
+                expectedHostId = "host-A",
+                currentHostId = "host-B",
+                expectedSessionId = "v_session_1",
+                currentSessionId = "v_session_1",
+                expectedBindGen = 3L,
+                currentBindGen = 3L
+            )
+        )
+
+        // Cross-session (or rebuilt session) slow response -> false
+        assertFalse(
+            VoicePersonalRulesLogic.shouldApplyScopedSessionCallback(
+                expectedHostId = "host-A",
+                currentHostId = "host-A",
+                expectedSessionId = "v_session_1",
+                currentSessionId = "v_session_2",
+                expectedBindGen = 3L,
+                currentBindGen = 3L
+            )
+        )
+
+        // Stale bindGen (e.g. session restarted on same host) -> false
+        assertFalse(
+            VoicePersonalRulesLogic.shouldApplyScopedSessionCallback(
+                expectedHostId = "host-A",
+                currentHostId = "host-A",
+                expectedSessionId = "v_session_1",
+                currentSessionId = "v_session_1",
+                expectedBindGen = 3L,
+                currentBindGen = 4L
+            )
+        )
+
+        // Lifecycle teardown states -> false
+        assertFalse(
+            VoicePersonalRulesLogic.shouldApplyScopedSessionCallback(
+                expectedHostId = "host-A",
+                currentHostId = "host-A",
+                expectedSessionId = "v_session_1",
+                currentSessionId = "v_session_1",
+                expectedBindGen = 3L,
+                currentBindGen = 3L,
+                running = false
+            )
+        )
+        assertFalse(
+            VoicePersonalRulesLogic.shouldApplyScopedSessionCallback(
+                expectedHostId = "host-A",
+                currentHostId = "host-A",
+                expectedSessionId = "v_session_1",
+                currentSessionId = "v_session_1",
+                expectedBindGen = 3L,
+                currentBindGen = 3L,
+                stopping = true
+            )
+        )
+        assertFalse(
+            VoicePersonalRulesLogic.shouldApplyScopedSessionCallback(
+                expectedHostId = "host-A",
+                currentHostId = "host-A",
+                expectedSessionId = "v_session_1",
+                currentSessionId = "v_session_1",
+                expectedBindGen = 3L,
+                currentBindGen = 3L,
+                hangingUp = true
+            )
+        )
+
+        // Blank expected identifiers fail closed
+        assertFalse(
+            VoicePersonalRulesLogic.shouldApplyScopedSessionCallback(
+                expectedHostId = "",
+                currentHostId = "",
+                expectedSessionId = "v_session_1",
+                currentSessionId = "v_session_1",
+                expectedBindGen = 3L,
+                currentBindGen = 3L
+            )
+        )
+        assertFalse(
+            VoicePersonalRulesLogic.shouldApplyScopedSessionCallback(
+                expectedHostId = "host-A",
+                currentHostId = "host-A",
+                expectedSessionId = "   ",
+                currentSessionId = "   ",
+                expectedBindGen = 3L,
+                currentBindGen = 3L
+            )
+        )
     }
 }
