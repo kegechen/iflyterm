@@ -96,8 +96,18 @@ const KIND_PRIORITY = Object.freeze({
 
 // Strictly linear single-tag regex (consumed in a bounded loop, zero nested-quantifier ReDoS)
 const SINGLE_TAG_RE = /^\[\s*(?:(ACK|DONE|PING|PROGRESS|NOTE)\s+)?(REQ-[A-Za-z0-9][A-Za-z0-9_-]{1,59})(?:\s+(@[^\]\r\n]{1,64}))?\s*\]/i;
-const PLACEHOLDER_REQ_RE = /^REQ-(?:XXXX|0000(?:-00)?$)/i;
+const PLACEHOLDER_REQ_RE = /^REQ-(?:XXXX|0000)(?:-|$)/i;
 const REQ_SHORT_CODE_RE = /^REQ-([A-Za-z0-9]{4})(?:-|$)/i;
+
+// Assistant outbound procedural receipt matchers (REQ-3e11-635: strictly linear, bounded to head 120 chars, zero ReDoS)
+const ASSISTANT_STRICT_HEAD_TAG_RE = /^\[\s*(ACK|PROGRESS|PROG|PING|NOTE)\s+(REQ-[A-Za-z0-9][A-Za-z0-9_-]{1,59})(?:\s+(@[^\]\r\n]{1,64}))?\s*\]/i;
+const ASSISTANT_INLINE_ACTION_TAG_RE = /\[\s*(ACK|PROGRESS|PROG|PING|NOTE)\s+(REQ-[A-Za-z0-9][A-Za-z0-9_-]{1,59})(?:\s+(@[^\]\r\n]{1,64}))?\s*\]/i;
+const ASSISTANT_DONE_TAG_GUARD_RE = /\[\s*DONE\s+REQ-[A-Za-z0-9]/i;
+const ASSISTANT_OUTBOUND_INTENT_A_RE = /^(?:已|刚已|现已|刚才已|已完成并|已经)?(?:向|给|对|回复|回传|发给|发送给|发出|同步给|通知|回执给|转发给)/;
+const ASSISTANT_OUTBOUND_INTENT_B_RE = /^(?:已收到|收到)[^。\n]{0,20}(?:并|，|,)?(?:已)?(?:向|给|回|发)/;
+const ASSISTANT_OUTBOUND_VERB_RE = /(?:发出|发送|回复|回传|回执|同步|追问|催办|告知|送达|投递)/;
+const ASSISTANT_TARGET_ALIAS_RE = /(?:向|给|对|回复|回传|发给|发送给|同步给|通知|回执给|转发给)\s*(@[^\s()[\],，。；：!?！？`*_<>'"]{1,24})/;
+const ASSISTANT_TARGET_SHORT_RE = /\(\s*#([A-Za-z0-9]{4})\s*\)/;
 const ALIAS_MAPPING_LINE_RE = /^\[iFlyTerm\s*别名映射:\s*([^\r\n\]]+)\]$/;
 const ALIAS_PAIR_RE = /@([^\s=<>()[\];,]+)\s*=>\s*#([A-Za-z0-9]{4})/g;
 const REPLY_GUIDE_HEADER_RE = /^\[iFlyTerm\s*协同回信指引\]/;
@@ -299,6 +309,177 @@ function buildProtocolTitle(themeKey, senderAlias) {
     default:
       return hasSender ? `收到来自 ${senderAlias} 的进展同步` : '收到 Agent 进展同步';
   }
+}
+
+function buildOutboundReceiptMeta(normKind, peerAlias) {
+  const hasPeer = Boolean(peerAlias);
+  switch (normKind) {
+    case 'ACK':
+      return {
+        themeKey: 'ack',
+        badgeLabel: '已回执',
+        title: hasPeer ? `已向 ${peerAlias} 回复确认` : '已发出协同回执'
+      };
+    case 'PING':
+      return {
+        themeKey: 'ping',
+        badgeLabel: '催办',
+        title: hasPeer ? `已向 ${peerAlias} 发送催办` : '已发出进度催办'
+      };
+    case 'NOTE':
+      return {
+        themeKey: 'progress',
+        badgeLabel: '说明',
+        title: hasPeer ? `已向 ${peerAlias} 发送协同说明` : '已发出协同说明'
+      };
+    case 'PROGRESS':
+    default:
+      return {
+        themeKey: 'progress',
+        badgeLabel: '进展',
+        title: hasPeer ? `已向 ${peerAlias} 同步进展` : '已发出进展同步'
+      };
+  }
+}
+
+function resolveOutboundPeerAlias({ probeSentence, tagMention, reqId, selfShortCode, aliasMap }) {
+  const selfShort = normalizeShortCode(selfShortCode);
+
+  // Priority 1: Explicit `@alias` immediately following outbound preposition/verb in head sentence
+  const aliasM = ASSISTANT_TARGET_ALIAS_RE.exec(probeSentence || '');
+  if (aliasM && aliasM[1]) {
+    return aliasM[1];
+  }
+  if (tagMention && String(tagMention).startsWith('@')) {
+    const cleanTagMention = String(tagMention).replace(/[`*_<>'"]/g, '').trim();
+    if (cleanTagMention.length > 1) return cleanTagMention;
+  }
+
+  // Priority 2: `(#xxxx)` short code in head sentence resolved via aliasMap (excluding selfShortCode)
+  const shortM = ASSISTANT_TARGET_SHORT_RE.exec(probeSentence || '');
+  if (shortM && shortM[1]) {
+    const code = normalizeShortCode(shortM[1]);
+    if (code && code !== selfShort && aliasMap.has(code)) {
+      return aliasMap.get(code);
+    }
+  }
+
+  // Priority 3: `REQ-<4-char>` short code resolved via aliasMap (excluding selfShortCode)
+  const reqShortM = REQ_SHORT_CODE_RE.exec(reqId || '');
+  if (reqShortM && reqShortM[1]) {
+    const reqShort = normalizeShortCode(reqShortM[1]);
+    if (reqShort && reqShort !== selfShort && aliasMap.has(reqShort)) {
+      return aliasMap.get(reqShort);
+    }
+  }
+
+  // Priority 4: Unknown -> empty string (fallback generic title)
+  return '';
+}
+
+function parseAssistantOutboundReceipt(rawText, { selfShortCode = '', aliasMap = new Map() } = {}) {
+  if (!rawText) return null;
+  const normalized = String(rawText).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const trimmedHead = normalized.replace(/^\uFEFF/, '').trimStart();
+  if (!trimmedHead) return null;
+
+  const nlIdx = trimmedHead.indexOf('\n');
+  const rawFirstLine = (nlIdx >= 0 ? trimmedHead.slice(0, nlIdx) : trimmedHead).trim();
+  if (
+    !rawFirstLine ||
+    rawFirstLine.startsWith('```') ||
+    rawFirstLine.startsWith('~~~') ||
+    rawFirstLine.startsWith('>') ||
+    rawFirstLine.startsWith('[引用消息')
+  ) {
+    return null;
+  }
+
+  // Inline Markdown shell-stripping probe (only for matching/extraction; rawText stays untouched for expansion)
+  const head120 = rawFirstLine.slice(0, 120);
+  const strippedHead = head120.replace(/`|\*\*|__/g, '').trim();
+  if (!strippedHead) return null;
+
+  // Hard redline: NEVER fold DONE verdicts even if another tag co-occurs in the same head sentence
+  const firstSentence = strippedHead.split('。')[0];
+  if (ASSISTANT_DONE_TAG_GUARD_RE.test(firstSentence)) return null;
+
+  let match = null;
+  let matchEnd = 0;
+
+  // Path A: Strict head tag (`[ACK|PROGRESS|PROG|PING|NOTE REQ-...]`)
+  const strictM = ASSISTANT_STRICT_HEAD_TAG_RE.exec(strippedHead);
+  if (strictM) {
+    match = strictM;
+    matchEnd = strictM[0].length;
+  } else {
+    // Path B: Natural-language outbound receipt sentence in first line (head 120 chars, first sentence)
+    const head24 = firstSentence.slice(0, 24);
+    const hasIntent = ASSISTANT_OUTBOUND_INTENT_A_RE.test(head24) || ASSISTANT_OUTBOUND_INTENT_B_RE.test(firstSentence.slice(0, 40));
+    if (hasIntent && ASSISTANT_OUTBOUND_VERB_RE.test(firstSentence)) {
+      const inlineM = ASSISTANT_INLINE_ACTION_TAG_RE.exec(firstSentence);
+      if (inlineM) {
+        match = inlineM;
+        matchEnd = inlineM.index + inlineM[0].length;
+      }
+    }
+  }
+
+  if (!match) return null;
+
+  const rawKind = String(match[1] || '').toUpperCase();
+  const kind = rawKind === 'PROG' ? 'PROGRESS' : rawKind;
+  const reqId = String(match[2] || '').trim();
+  const tagMention = String(match[3] || '').trim();
+  if (!reqId || PLACEHOLDER_REQ_RE.test(reqId)) return null;
+
+  const peerAlias = resolveOutboundPeerAlias({
+    probeSentence: firstSentence,
+    tagMention,
+    reqId,
+    selfShortCode,
+    aliasMap
+  });
+  const { themeKey, badgeLabel, title } = buildOutboundReceiptMeta(kind, peerAlias);
+  const theme = AGENT_PROTOCOL_THEMES[themeKey] || AGENT_PROTOCOL_THEMES.ack;
+
+  // Build concise single-line desktop summary from text after tag (or next non-empty line)
+  const fullFirstStripped = rawFirstLine.slice(0, 240).replace(/`|\*\*|__/g, '').trim();
+  let afterTag = fullFirstStripped.slice(matchEnd).replace(/^[，,。：:\s\-—]+/, '').trim();
+  if (!afterTag && nlIdx >= 0) {
+    const nextLine = trimmedHead
+      .slice(nlIdx + 1, nlIdx + 300)
+      .split('\n')
+      .map(l => l.trim())
+      .find(Boolean) || '';
+    afterTag = nextLine.replace(/`|\*\*|__/g, '').trim();
+  }
+  const summary = afterTag.length > 96 ? (afterTag.slice(0, 95).trimEnd() + '…') : afterTag;
+  const blocks = parseStructuredProtocolBody(normalized.slice(0, PROTOCOL_MAX_INPUT_BYTES));
+
+  return {
+    isProtocol: true,
+    isOutboundReceipt: true,
+    direction: 'outbound',
+    kind,
+    themeKey,
+    theme,
+    reqId,
+    allTags: [{ kind, reqId, mention: tagMention }],
+    verdict: '',
+    badgeLabel,
+    senderAlias: '',
+    peerAlias,
+    title,
+    summary,
+    bodyText: rawText,
+    blocks,
+    hasFootnotes: false,
+    footnoteSummary: '',
+    footnoteRaw: '',
+    aliasMappings: [],
+    rawText
+  };
 }
 
 export function shortenDisplayPath(rawPath, maxLen = 42) {
@@ -995,7 +1176,10 @@ export function parseAgentProtocolMessage(itemOrText, ctx = {}) {
     meta.isVoice || (item && item.isVoice) ||
     (Array.isArray(meta.images) && meta.images.length > 0) ||
     (item && Array.isArray(item.images) && item.images.length > 0) ||
-    meta.hasQuote || (item && item.hasQuote) || meta.quoteText
+    (Array.isArray(meta.attachments) && meta.attachments.length > 0) ||
+    (item && Array.isArray(item.attachments) && item.attachments.length > 0) ||
+    (Array.isArray(meta.localPaths) && meta.localPaths.length > 0) ||
+    meta.hasQuote || (item && item.hasQuote) || meta.quoteText || (item && item.quoteText)
   );
 
   // Path 2 (Legacy server fallback): Strictly first-line anchored `RT-` / `RTFF` / `<!-- RT:... -->`
@@ -1009,6 +1193,17 @@ export function parseAgentProtocolMessage(itemOrText, ctx = {}) {
         fallbackInfo: rtAnchor
       });
     }
+  }
+
+  // Path 3 (REQ-3e11-635): Assistant outbound procedural receipts (ACK | PROGRESS | PROG | PING | NOTE)
+  if (role === 'assistant') {
+    const itemStatus = String((opts.status != null ? opts.status : (item && item.status)) || '').trim().toLowerCase();
+    if (itemStatus === 'streaming' || hasAttachmentsOrQuote || !rawText) return null;
+    const aliasMap = normalizeAliasMap(opts.aliasMap);
+    return parseAssistantOutboundReceipt(rawText, {
+      selfShortCode: opts.selfShortCode || '',
+      aliasMap
+    });
   }
 
   // Standard 6-state Agent cross-session protocol cards remain strictly `role === 'user'`
@@ -1265,16 +1460,19 @@ export function renderAgentProtocolCardHtml(parsed, options = {}) {
     `--p-wash:${colors.washBg};--p-bd:${colors.border};--p-bar:${colors.accentBar};` +
     `--p-badge-fg:${colors.badgeFg};--p-badge-bg:${colors.badgeBg};`;
 
-  const blocksHtml = renderStructuredBlocksHtml(parsed.blocks);
+  const blocksHtml = typeof options.renderMarkdown === 'function'
+    ? `<div class="md-body">${String(options.renderMarkdown(parsed.rawText || parsed.bodyText || '') || '')}</div>`
+    : renderStructuredBlocksHtml(parsed.blocks);
 
   const footnotesHtml = parsed.hasFootnotes
     ? `<details class="peer-proto-footnotes"><summary>${escapeHtml(parsed.footnoteSummary)}</summary>` +
       `<pre class="peer-proto-footnote-raw">${escapeHtml(parsed.footnoteRaw)}</pre></details>`
     : '';
+  const dirAttr = parsed.direction ? ` data-proto-dir="${escapeHtml(parsed.direction)}"` : '';
 
   return (
     `<div class="peer-proto-card${expanded ? ' is-expanded' : ''}" data-proto-kind="${escapeHtml(parsed.themeKey)}" ` +
-    `data-req-id="${escapeHtml(parsed.reqId)}" style="${styleVars}">` +
+    `data-req-id="${escapeHtml(parsed.reqId)}"${dirAttr} style="${styleVars}">` +
       `<button type="button" class="peer-proto-header" data-proto-toggle="1" aria-expanded="${expanded ? 'true' : 'false'}">` +
         `<span class="peer-proto-icon" style="color:${colors.accentBar}">${CHAT_NAV_SVG_ICONS.ic_peer_proto_exchange}</span>` +
         `<span class="peer-proto-title">${escapeHtml(parsed.title)}</span>` +

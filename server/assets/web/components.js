@@ -1890,17 +1890,33 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
     }
 
     // Assistant or system bubble
+    let assistantOutboundProto = null;
     if (it.role === 'assistant') {
       const explicitRtMeta = it.roundtable_meta || it.roundtableMeta || null;
-      const rtAssistantProto = parseAgentProtocolMessage(
-        { role: 'assistant', text: it.content, roundtable_meta: explicitRtMeta },
-        { roundtableMeta: explicitRtMeta, role: 'assistant', selfShortCode, aliasMap: protoAliasMap }
+      const assistantProto = parseAgentProtocolMessage(
+        {
+          role: 'assistant',
+          text: it.content,
+          status: it.status,
+          images: it.images,
+          attachments: it.attachments,
+          hasQuote: it.hasQuote,
+          quoteText: it.quoteText,
+          roundtable_meta: explicitRtMeta
+        },
+        {
+          roundtableMeta: explicitRtMeta,
+          role: 'assistant',
+          status: it.status,
+          selfShortCode,
+          aliasMap: protoAliasMap
+        }
       );
-      if (rtAssistantProto && (rtAssistantProto.theme === 'roundtable' || rtAssistantProto.themeKey === 'roundtable')) {
+      if (assistantProto && (assistantProto.theme === 'roundtable' || assistantProto.themeKey === 'roundtable')) {
         const protoKey = 'proto_' + it.seq;
         const isExpanded = isProtoKeyExpanded(protoKey);
-        const rtMetaSig = '|rt:' + (rtAssistantProto.roundtableId || '') + ':' + Number(rtAssistantProto.round || 0)
-          + ':' + fastTextSig(rtAssistantProto.topic || '');
+        const rtMetaSig = '|rt:' + (assistantProto.roundtableId || '') + ':' + Number(assistantProto.round || 0)
+          + ':' + fastTextSig(assistantProto.topic || '');
         const sig = 'pr|' + it.seq + '|' + (isDocDark ? 'D' : 'L') + '|' + (isExpanded ? '1' : '0')
           + '|' + (isHit ? '1' : '0') + rtMetaSig + '|' + fastTextSig(it.content);
         nodes.push({
@@ -1909,7 +1925,7 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
           renderHtml: () => '<div class="msg-row peer-proto-row is-roundtable-proto is-rt-reply'
             + (isHit ? ' highlight-hit' : '')
             + '" data-seq="' + it.seq + '" data-proto-key="' + protoKey + '">'
-            + renderAgentProtocolCardHtml(rtAssistantProto, {
+            + renderAgentProtocolCardHtml(assistantProto, {
                 isDark: isDocDark,
                 expanded: isExpanded,
                 renderMarkdown: renderRtCardMd
@@ -1917,6 +1933,9 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
             + '</div>'
         });
         continue;
+      }
+      if (assistantProto && assistantProto.isOutboundReceipt) {
+        assistantOutboundProto = assistantProto;
       }
     }
 
@@ -1953,6 +1972,65 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
     const thinkDurStr = isThinkingStreaming
       ? formatThinkingElapsedSec(thinkStartedAtMs)
       : formatThinkingDurationSec(it, thinkFallbackMs);
+
+    const renderThinkingBoxHtml = () => {
+      if (!it.thinking) return '';
+      const headLabel = isThinkingStreaming
+        ? ('思考中' + (thinkDurStr ? (' ' + thinkDurStr) : '…'))
+        : ('已思考' + (thinkDurStr ? (' ' + thinkDurStr) : ''));
+      const startedAttr = (isThinkingStreaming && thinkStartedAtMs > 0)
+        ? (' data-thinking-started-at="' + thinkStartedAtMs + '"')
+        : '';
+      const actionLabel = thinkOpen ? '收起 ▴' : (isThinkingStreaming ? '展开全文 ▾' : '展开 ▾');
+      const peekText = (!thinkOpen && isThinkingStreaming) ? extractThinkingPeekText(it.thinking, 3) : '';
+      return '<div class="thinking-box' + (isThinkingStreaming ? ' is-streaming' : ' is-done') + (thinkOpen ? ' is-open' : '') + '">'
+        + '<button type="button" class="thinking-toggle" data-act="toggle-thinking" data-key="' + thinkKey + '" aria-expanded="' + (thinkOpen ? 'true' : 'false') + '">'
+        + '<span class="thinking-toggle-left">' + UI_SVG_SPARKLE + '<span class="thinking-toggle-label tabular"' + startedAttr + '>' + escapeHtml(headLabel) + '</span></span>'
+        + '<span class="thinking-toggle-action">' + escapeHtml(actionLabel) + '</span>'
+        + '</button>'
+        + (peekText
+          ? '<div class="thinking-peek" data-act="toggle-thinking" data-key="' + thinkKey + '" title="点击展开完整思考内容">' + escapeHtml(peekText) + '</div>'
+          : '')
+        + (thinkOpen
+          ? '<div class="thinking-content">' + escapeHtml(it.thinking) + '</div>'
+            + '<div class="thinking-actions" data-act="toggle-thinking" data-key="' + thinkKey + '" title="点击收起思考过程">'
+            + '<span class="collapse-hint">点击空白处可收起</span>'
+            + '<div style="display:inline-flex;gap:6px">'
+            + '<button type="button" class="mini-btn" data-act="copy-thinking" data-seq="' + it.seq + '">复制思考</button>'
+            + '<button type="button" class="mini-btn" data-act="toggle-thinking" data-key="' + thinkKey + '">收起思考 ▴</button>'
+            + '</div></div>'
+          : '')
+        + '</div>';
+    };
+
+    if (assistantOutboundProto) {
+      const protoKey = 'proto_' + it.seq;
+      const isExpanded = isProtoKeyExpanded(protoKey);
+      const sig = 'pa|' + it.seq + '|' + (isDocDark ? 'D' : 'L') + '|' + (isExpanded ? '1' : '0')
+        + '|' + (isHit ? '1' : '0')
+        + '|' + (thinkOpen ? '1' : '0')
+        + '|' + (isThinkingStreaming ? ('S:' + thinkStartedAtMs) : ('D:' + thinkDurStr))
+        + '|' + (assistantOutboundProto.themeKey || '')
+        + '|' + (assistantOutboundProto.peerAlias || '')
+        + '|' + fastTextSig(it.thinking)
+        + '|' + fastTextSig(it.content);
+      nodes.push({
+        key: 'seq_' + it.seq,
+        sig,
+        renderHtml: () => '<div class="msg-row peer-proto-row is-assistant-outbound'
+          + (isHit ? ' highlight-hit' : '')
+          + '" data-seq="' + it.seq + '" data-proto-key="' + protoKey + '">'
+          + renderThinkingBoxHtml()
+          + renderAgentProtocolCardHtml(assistantOutboundProto, {
+              isDark: isDocDark,
+              expanded: isExpanded,
+              renderMarkdown: renderRtCardMd
+            })
+          + '</div>'
+      });
+      continue;
+    }
+
     const roleCls = it.role === 'system' ? 'system' : 'assistant';
     const sig = roleCls + '|' + it.seq + '|' + clock + '|' + (it.model || '')
       + '|' + (isHit ? '1' : '0')
@@ -1965,35 +2043,7 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
       key: 'seq_' + it.seq,
       sig,
       renderHtml: () => {
-        let thinkHtml = '';
-        if (it.thinking) {
-          const headLabel = isThinkingStreaming
-            ? ('思考中' + (thinkDurStr ? (' ' + thinkDurStr) : '…'))
-            : ('已思考' + (thinkDurStr ? (' ' + thinkDurStr) : ''));
-          const startedAttr = (isThinkingStreaming && thinkStartedAtMs > 0)
-            ? (' data-thinking-started-at="' + thinkStartedAtMs + '"')
-            : '';
-          const actionLabel = thinkOpen ? '收起 ▴' : (isThinkingStreaming ? '展开全文 ▾' : '展开 ▾');
-          const peekText = (!thinkOpen && isThinkingStreaming) ? extractThinkingPeekText(it.thinking, 3) : '';
-          thinkHtml = '<div class="thinking-box' + (isThinkingStreaming ? ' is-streaming' : ' is-done') + (thinkOpen ? ' is-open' : '') + '">'
-            + '<button type="button" class="thinking-toggle" data-act="toggle-thinking" data-key="' + thinkKey + '" aria-expanded="' + (thinkOpen ? 'true' : 'false') + '">'
-            + '<span class="thinking-toggle-left">' + UI_SVG_SPARKLE + '<span class="thinking-toggle-label tabular"' + startedAttr + '>' + escapeHtml(headLabel) + '</span></span>'
-            + '<span class="thinking-toggle-action">' + escapeHtml(actionLabel) + '</span>'
-            + '</button>'
-            + (peekText
-              ? '<div class="thinking-peek" data-act="toggle-thinking" data-key="' + thinkKey + '" title="点击展开完整思考内容">' + escapeHtml(peekText) + '</div>'
-              : '')
-            + (thinkOpen
-              ? '<div class="thinking-content">' + escapeHtml(it.thinking) + '</div>'
-                + '<div class="thinking-actions" data-act="toggle-thinking" data-key="' + thinkKey + '" title="点击收起思考过程">'
-                + '<span class="collapse-hint">点击空白处可收起</span>'
-                + '<div style="display:inline-flex;gap:6px">'
-                + '<button type="button" class="mini-btn" data-act="copy-thinking" data-seq="' + it.seq + '">复制思考</button>'
-                + '<button type="button" class="mini-btn" data-act="toggle-thinking" data-key="' + thinkKey + '">收起思考 ▴</button>'
-                + '</div></div>'
-              : '')
-            + '</div>';
-        }
+        const thinkHtml = renderThinkingBoxHtml();
 
         const bodyMd = renderMarkdown(it.content || '');
         const files = extractAssistantFiles(it.content || '');

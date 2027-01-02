@@ -884,3 +884,307 @@ test('Roundtable 3.0 linear-time performance on 64KB adversarial inputs (< 50ms)
     assert.ok(dt < 50, `64KB roundtable input took too long: ${dt.toFixed(1)}ms`);
   }
 });
+
+test('REQ-3e11-635: Assistant outbound procedural receipts (ACK/PROGRESS/PROG/PING/NOTE) match Path A & Path B with shell-stripping and alias resolution', () => {
+  const ctx = {
+    selfShortCode: '60b8',
+    aliasMap: { '3e11': '@老A', '1827': '@架构师', '60b8': '@我自己' }
+  };
+
+  // Case 1: Real screenshot sentence with inline backticks & bold shell
+  const c1 = parseAgentProtocolMessage({
+    role: 'assistant',
+    text: '已向 `@老A` (`#3e11`) 发出 `[ACK REQ-3e11-633]`，并已派发子代理完成修复：\n1. 修复 `app.js`\n2. 补齐单测'
+  }, ctx);
+  assert.ok(c1);
+  assert.equal(c1.isOutboundReceipt, true);
+  assert.equal(c1.direction, 'outbound');
+  assert.equal(c1.kind, 'ACK');
+  assert.equal(c1.themeKey, 'ack');
+  assert.equal(c1.reqId, 'REQ-3e11-633');
+  assert.equal(c1.peerAlias, '@老A');
+  assert.equal(c1.title, '已向 @老A 回复确认');
+  assert.equal(c1.badgeLabel, '已回执');
+  assert.ok(c1.rawText.includes('`@老A`'), 'must preserve raw Markdown intact for expansion');
+
+  // Bold shell (**@老A** & **[ACK REQ-3e11-633]**) also matches
+  const c1Bold = parseAgentProtocolMessage({
+    role: 'assistant',
+    text: '已向 **@老A** 发出 **[ACK REQ-3e11-633]**，正在处理'
+  }, ctx);
+  assert.ok(c1Bold);
+  assert.equal(c1Bold.kind, 'ACK');
+  assert.equal(c1Bold.peerAlias, '@老A');
+  assert.equal(c1Bold.title, '已向 @老A 回复确认');
+
+  // Case 2: Natural language without backticks (PROGRESS)
+  const c2 = parseAgentProtocolMessage({
+    role: 'assistant',
+    text: '已给 @小二 同步 [PROGRESS REQ-3e11-635] 当前进度 50%'
+  }, ctx);
+  assert.ok(c2);
+  assert.equal(c2.kind, 'PROGRESS');
+  assert.equal(c2.themeKey, 'progress');
+  assert.equal(c2.peerAlias, '@小二');
+  assert.equal(c2.title, '已向 @小二 同步进展');
+  assert.equal(c2.badgeLabel, '进展');
+
+  // Case 3: PROG abbreviation normalized to PROGRESS
+  const c3 = parseAgentProtocolMessage({
+    role: 'assistant',
+    text: '已回复 @老A [PROG REQ-3e11-635] 正在测试'
+  }, ctx);
+  assert.ok(c3);
+  assert.equal(c3.kind, 'PROGRESS');
+  assert.equal(c3.themeKey, 'progress');
+  assert.equal(c3.title, '已向 @老A 同步进展');
+  assert.equal(c3.badgeLabel, '进展');
+
+  // Case 4: Strict head tag (Path A) resolves peer alias via REQ short code in aliasMap
+  const c4 = parseAgentProtocolMessage({
+    role: 'assistant',
+    text: '[ACK REQ-3e11-633] 收到，立即排查'
+  }, ctx);
+  assert.ok(c4);
+  assert.equal(c4.kind, 'ACK');
+  assert.equal(c4.reqId, 'REQ-3e11-633');
+  assert.equal(c4.peerAlias, '@老A');
+  assert.equal(c4.title, '已向 @老A 回复确认');
+
+  // Fallback generic title when REQ short code matches selfShortCode or is unknown
+  const c4Self = parseAgentProtocolMessage({
+    role: 'assistant',
+    text: '[ACK REQ-60b8-09] 收到'
+  }, ctx);
+  assert.ok(c4Self);
+  assert.equal(c4Self.peerAlias, '');
+  assert.equal(c4Self.title, '已发出协同回执');
+
+  // Short code in parentheses `(#3e11)` resolves via aliasMap when no `@alias`
+  const c4Paren = parseAgentProtocolMessage({
+    role: 'assistant',
+    text: '已向 (#3e11) 发出 [ACK REQ-9999-01] 确认收到'
+  }, ctx);
+  assert.ok(c4Paren);
+  assert.equal(c4Paren.peerAlias, '@老A');
+  assert.equal(c4Paren.title, '已向 @老A 回复确认');
+
+  // Case 5: PING & NOTE
+  const c5Ping = parseAgentProtocolMessage({
+    role: 'assistant',
+    text: '已向 @架构师 发送 [PING REQ-1827-01] 确认是否收到？'
+  }, ctx);
+  assert.ok(c5Ping);
+  assert.equal(c5Ping.kind, 'PING');
+  assert.equal(c5Ping.themeKey, 'ping');
+  assert.equal(c5Ping.title, '已向 @架构师 发送催办');
+  assert.equal(c5Ping.badgeLabel, '催办');
+
+  const c5Note = parseAgentProtocolMessage({
+    role: 'assistant',
+    text: '已向 @架构师 发送 [NOTE REQ-1827-02] 补充约束说明'
+  }, ctx);
+  assert.ok(c5Note);
+  assert.equal(c5Note.kind, 'NOTE');
+  assert.equal(c5Note.themeKey, 'progress');
+  assert.equal(c5Note.title, '已向 @架构师 发送协同说明');
+  assert.equal(c5Note.badgeLabel, '说明');
+
+  // Intent B (`已收到...并已向...发出`)
+  const cIntentB = parseAgentProtocolMessage({
+    role: 'assistant',
+    text: '已收到需求并已向 @老A 发出 [ACK REQ-3e11-640]，马上开始'
+  }, ctx);
+  assert.ok(cIntentB);
+  assert.equal(cIntentB.kind, 'ACK');
+  assert.equal(cIntentB.peerAlias, '@老A');
+
+  // Linear-time 64KB performance check on assistant outbound path
+  const t0 = performance.now();
+  parseAgentProtocolMessage({ role: 'assistant', text: '已向 @老A 发出 [ACK REQ-3e11-633] ' + 'x'.repeat(64000) }, ctx);
+  assert.ok(performance.now() - t0 < 50);
+});
+
+test('REQ-3e11-635: Hard redlines NEVER fold DONE, REQ, bare REQ-xxx, line-2/after-120-char, code/quote blocks, placeholders, attachments, or streaming', () => {
+  const ctx = { selfShortCode: '60b8', aliasMap: { '3e11': '@老A' } };
+
+  // Case 6: DONE final reply & REQ dispatch must NEVER fold
+  assert.equal(parseAgentProtocolMessage({
+    role: 'assistant',
+    text: '已向 `@老A` 回传 `[DONE REQ-3e11-633]`，全部修复结论如下：'
+  }, ctx), null);
+  assert.equal(parseAgentProtocolMessage({
+    role: 'assistant',
+    text: '[DONE REQ-3e11-633] 全部修复已完成并通过验证'
+  }, ctx), null);
+  assert.equal(parseAgentProtocolMessage({
+    role: 'assistant',
+    text: '[REQ-3e11-633] 请帮我排查此问题'
+  }, ctx), null);
+  assert.equal(parseAgentProtocolMessage({
+    role: 'assistant',
+    text: '已向 @老A 发出 [REQ-3e11-633] 请评审'
+  }, ctx), null);
+  // Co-occurring DONE + ACK in head sentence must still NOT fold
+  assert.equal(parseAgentProtocolMessage({
+    role: 'assistant',
+    text: '已向 @老A 回复 [ACK REQ-3e11-633] 并同时回传 [DONE REQ-3e11-633] 最终结论'
+  }, ctx), null);
+
+  // Case 7: Bare REQ-xxx without action verb
+  assert.equal(parseAgentProtocolMessage({
+    role: 'assistant',
+    text: '关于 REQ-3e11-633 的问题排查报告如下：'
+  }, ctx), null);
+
+  // Case 8: Line 2 or beyond 120 chars
+  assert.equal(parseAgentProtocolMessage({
+    role: 'assistant',
+    text: '本次排查已完成，以下是详细说明：\n第 2 步我们此前发出过 [ACK REQ-3e11-633]'
+  }, ctx), null);
+  assert.equal(parseAgentProtocolMessage({
+    role: 'assistant',
+    text: '已向 @老A 汇报如下非常长的前置上下文描述说明信息以便复核' + '补充说明内容'.repeat(20) + '发出 [ACK REQ-3e11-633]'
+  }, ctx), null);
+
+  // Case 9: Fenced code blocks, tilde code blocks, blockquotes, quoted reply, placeholder REQ IDs
+  assert.equal(parseAgentProtocolMessage({
+    role: 'assistant',
+    text: '```\n[ACK REQ-3e11-633]\n```'
+  }, ctx), null);
+  assert.equal(parseAgentProtocolMessage({
+    role: 'assistant',
+    text: '~~~\n[ACK REQ-3e11-633]\n~~~'
+  }, ctx), null);
+  assert.equal(parseAgentProtocolMessage({
+    role: 'assistant',
+    text: '> 已向 @老A 发出 [ACK REQ-3e11-633]'
+  }, ctx), null);
+  assert.equal(parseAgentProtocolMessage({
+    role: 'assistant',
+    text: '[引用消息]\n[ACK REQ-3e11-633]\n[/引用消息]\n好的'
+  }, ctx), null);
+  assert.equal(parseAgentProtocolMessage({
+    role: 'assistant',
+    text: '已向 @老A 发出 [ACK REQ-XXXX-01]'
+  }, ctx), null);
+  assert.equal(parseAgentProtocolMessage({
+    role: 'assistant',
+    text: '已向 @老A 发出 [ACK REQ-0000-00]'
+  }, ctx), null);
+
+  // Streaming & attachments guard
+  assert.equal(parseAgentProtocolMessage({
+    role: 'assistant',
+    status: 'streaming',
+    text: '已向 `@老A` (`#3e11`) 发出 `[ACK REQ-3e11-633]`，正在输出…'
+  }, ctx), null);
+  assert.equal(parseAgentProtocolMessage({
+    role: 'assistant',
+    images: ['/tmp/shot.png'],
+    text: '已向 @老A 发出 [ACK REQ-3e11-633]'
+  }, ctx), null);
+  assert.equal(parseAgentProtocolMessage({
+    role: 'assistant',
+    attachments: [{ name: 'a.txt' }],
+    text: '已向 @老A 发出 [ACK REQ-3e11-633]'
+  }, ctx), null);
+});
+
+test('REQ-3e11-635 Case 10: components.js streaming guard, thinking preservation above fold card, full Markdown expansion, and XSS escaping', () => {
+  const baseStore = {
+    conversations: [
+      { conversation_id: '3e11242d-77f2-4f42-8af6-cd1377bcfdd3', alias: '老A' },
+      { conversation_id: '60b8af96-249c-4ff6-930c-5b7bd7cda477', alias: '小喽喽' }
+    ],
+    tabs: [],
+    ui: {
+      expandedProtocols: new Set(),
+      expandedRoundtableMsgs: new Set(),
+      expandedTools: new Set(),
+      expandedThinkings: new Set()
+    },
+    active: {
+      conversationId: '60b8af96-249c-4ff6-930c-5b7bd7cda477',
+      boundPid: 14232,
+      initialized: true,
+      hasMore: false,
+      loadingMore: false,
+      runState: 'idle',
+      optimistic: [],
+      items: [
+        // 1. Streaming ACK -> must stay regular .msg-row.assistant (NOT folded while streaming)
+        {
+          seq: 10,
+          role: 'assistant',
+          status: 'streaming',
+          content: '已向 `@老A` (`#3e11`) 发出 `[ACK REQ-3e11-633]`，正在流式输出'
+        },
+        // 2. Settled ACK with thinking -> folds body into .peer-proto-card AND preserves .thinking-box ABOVE card
+        {
+          seq: 11,
+          role: 'assistant',
+          status: 'done',
+          thinking: '先核对请求编号再回执 <script>alert(1)</script>',
+          thinking_ms: 4200,
+          content: '已向 `@老A` (`#3e11`) 发出 `[ACK REQ-3e11-633]`，并已派发子代理：\n- 修改 `agent_protocol.js`\n- XSS <img src=x onerror=alert(2)>'
+        },
+        // 3. Settled DONE reply -> must NOT fold
+        {
+          seq: 12,
+          role: 'assistant',
+          status: 'done',
+          content: '已向 `@老A` 回传 `[DONE REQ-3e11-633]`，全部修复结论如下：'
+        }
+      ]
+    }
+  };
+
+  const specCollapsed = buildMessageNodeSpecs(baseStore, new Map());
+  const htmlByKey = new Map(specCollapsed.nodes.map(n => [n.key, n.renderHtml()]));
+
+  // Streaming assistant ACK stays normal assistant bubble
+  const streamingHtml = htmlByKey.get('seq_10');
+  assert.ok(streamingHtml.includes('class="msg-row assistant"'), 'streaming assistant ACK must NOT fold');
+  assert.equal(streamingHtml.includes('peer-proto-card'), false);
+
+  // Settled DONE reply stays normal assistant bubble
+  const doneHtml = htmlByKey.get('seq_12');
+  assert.ok(doneHtml.includes('class="msg-row assistant"'), 'DONE reply must NEVER fold');
+  assert.equal(doneHtml.includes('peer-proto-card'), false);
+
+  // Settled ACK with thinking folds body AND keeps thinking-box ABOVE .peer-proto-card
+  const ackHtml = htmlByKey.get('seq_11');
+  assert.ok(ackHtml.includes('class="msg-row peer-proto-row is-assistant-outbound"'));
+  assert.ok(ackHtml.includes('data-proto-key="proto_11"'));
+  assert.ok(ackHtml.includes('data-proto-dir="outbound"'));
+  assert.ok(ackHtml.includes('已向 @老A 回复确认'));
+  assert.ok(ackHtml.includes('REQ-3e11-633'));
+  assert.ok(ackHtml.includes('已回执'));
+  assert.ok(ackHtml.includes('class="thinking-box is-done"'), 'thinking-box must be preserved');
+  assert.ok(ackHtml.includes('已思考 4s'), 'thinking duration header must render');
+  assert.ok(
+    ackHtml.indexOf('class="thinking-box') < ackHtml.indexOf('class="peer-proto-card'),
+    'thinking-box must render strictly ABOVE .peer-proto-card'
+  );
+  assert.equal(ackHtml.includes('is-expanded'), false, 'default state must be collapsed');
+  // XSS escaping across both thinking & card body
+  assert.equal(ackHtml.includes('<script>alert(1)'), false);
+  assert.equal(ackHtml.includes('<img src=x'), false);
+
+  // Expanded state renders full Markdown (inline code & list preserved) + zero bare color emojis
+  baseStore.ui.expandedProtocols.add('proto_11');
+  baseStore.ui.expandedThinkings.add('th_11');
+  const specExpanded = buildMessageNodeSpecs(baseStore, new Map());
+  const ackExpandedHtml = specExpanded.nodes.find(n => n.key === 'seq_11').renderHtml();
+  assert.ok(ackExpandedHtml.includes('is-expanded'));
+  assert.ok(ackExpandedHtml.includes('aria-expanded="true"'));
+  assert.ok(ackExpandedHtml.includes('class="md-body"'), 'expanded assistant receipt must render full Markdown');
+  assert.ok(/<code\b[^>]*>\[ACK REQ-3e11-633\]<\/code>/.test(ackExpandedHtml), 'inline code in Markdown must be preserved');
+  assert.ok(ackExpandedHtml.includes('<li') && ackExpandedHtml.includes('agent_protocol.js'), 'Markdown list items must be preserved');
+  assert.ok(ackExpandedHtml.includes('复制原文'));
+  assert.ok(ackExpandedHtml.includes('收起 ▴\uFE0E'));
+  assert.ok(ackExpandedHtml.includes('&lt;script&gt;alert(1)&lt;/script&gt;'), 'expanded thinking must escape XSS');
+  assert.equal(ackExpandedHtml.includes('<img src=x'), false, 'expanded Markdown body must escape XSS');
+  assert.equal(/[\u{1F300}-\u{1FAFF}]/u.test(ackExpandedHtml), false, 'rendered card must contain zero bare color emojis');
+});

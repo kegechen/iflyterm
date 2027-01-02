@@ -9117,6 +9117,12 @@ span.alias-pill:active { transform: none; }
   line-height: 1.58;
   color: var(--text-primary);
 }
+.peer-proto-content > .md-body > :first-child {
+  margin-top: 0;
+}
+.peer-proto-content > .md-body > :last-child {
+  margin-bottom: 0;
+}
 .peer-proto-section-heading {
   margin: 10px 0 5px;
   padding-left: 8px;
@@ -14656,6 +14662,7 @@ span.alias-pill:active { transform: none; }
   .rt-header-chip,
   .rt-seat-filter-clear,
   .rt-decision-btn,
+  .peer-proto-header,
   .peer-proto-open-rt-btn,
   .peer-proto-rt-header {
     min-height: 44px;
