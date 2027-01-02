@@ -14649,7 +14649,7 @@ span.alias-pill:active { transform: none; }
   .rt-member-chip::after {
     content: '';
     position: absolute;
-    inset: -8px -4px;
+    inset: -12px -4px;
   }
   .rt-banner-more-chip,
   .rt-banner-dismiss-btn,
