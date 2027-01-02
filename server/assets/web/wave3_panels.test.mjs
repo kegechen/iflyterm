@@ -1936,3 +1936,98 @@ test('RT3-6: REQ-3e11-627 final P1-1 host epoch guard, P1-2 remoteWeb next guard
   assert.ok(!legacyHtml.includes('<img src=x'), 'user XSS must remain escaped');
   assert.ok(!legacyHtml.includes('<svg/onload='), 'body XSS must remain escaped');
 });
+
+test('RT3-7: REQ-3e11-642 E2E fixes — P1 roundtable hub entry in #btnGlobalMore & Cmd+K, P2-1 .peer-proto-badge nowrap/shrink-0, P2-2 .conv-preview strips [DONE RT-...] machine tags', async () => {
+  const { renderSidebarHtml } = await import('./components.js');
+  const appSrc = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  const cssSrc = fs.readFileSync(path.join(__dirname, 'styles.css'), 'utf8');
+
+  // --- P1: #btnGlobalMore menu & Cmd+K command palette both wire openRoundtableHubModal() ---
+  const globalMoreIdx = appSrc.indexOf('btnGlobalMore.onclick = () => {');
+  assert.ok(globalMoreIdx > 0, 'must locate btnGlobalMore.onclick in app.js');
+  const globalMoreBlock = appSrc.slice(globalMoreIdx, globalMoreIdx + 1600);
+  assert.match(globalMoreBlock, /data-pop="roundtable-hub"/);
+  assert.match(globalMoreBlock, /W3_SVG_ROUNDTABLE/);
+  assert.match(globalMoreBlock, /圆桌会议记录/);
+  assert.equal(/[\u{1F300}-\u{1FAFF}]/u.test(globalMoreBlock), false, '#btnGlobalMore menu must contain zero bare color emojis');
+  assert.match(appSrc, /else if \(pop === 'roundtable-hub'\) openRoundtableHubModal\(btnGlobalMore\);/);
+
+  const palIdx = appSrc.indexOf('function triggerQuickPalette() {');
+  const palEnd = appSrc.indexOf('const suggestState =', palIdx);
+  assert.ok(palIdx > 0 && palEnd > palIdx, 'must locate triggerQuickPalette in app.js');
+  const palBlock = appSrc.slice(palIdx, palEnd);
+  assert.match(palBlock, /圆桌会议记录 \/ 回看历史圆桌/);
+  assert.match(palBlock, /_isRoundtableHubCmd:\s*true/);
+  assert.match(palBlock, /if \(c && c\._isRoundtableHubCmd\)\s*\{\s*openRoundtableHubModal\(\);/);
+
+  // --- P2-1: .peer-proto-badge prevents vertical flex squeezing ---
+  const badgeIdx = cssSrc.indexOf('.peer-proto-badge {');
+  assert.ok(badgeIdx > 0, 'must locate .peer-proto-badge rule in styles.css');
+  const badgeRule = cssSrc.slice(badgeIdx, cssSrc.indexOf('}', badgeIdx) + 1);
+  assert.match(badgeRule, /white-space:\s*nowrap;/);
+  assert.match(badgeRule, /flex-shrink:\s*0;/);
+
+  // --- P2-2: sidebar .conv-preview strips [DONE RT-...] / [REQ RT-...] / RT-<hex> machine tags & escapes XSS ---
+  const sidebarStore = {
+    globalSearch: { query: '', hits: [], loading: false },
+    prefs: { dynamicSort: false },
+    stabilizer: { sortTabs: list => list.slice(), sortHistory: list => list.slice() },
+    tabs: [
+      {
+        wt_pid: 301,
+        conversation_id: 'aaaa1111-0000',
+        has_agy: true,
+        run_state: 'idle',
+        title: '成员甲',
+        preview: '[DONE RT-FBA64556-R3-S1] 同意方案 A <img src=x onerror=alert(1)>',
+        last_active_at: 3000
+      },
+      {
+        wt_pid: 302,
+        conversation_id: 'bbbb2222-0000',
+        has_agy: true,
+        run_state: 'idle',
+        title: '成员乙',
+        preview: '[DONE RT-FBA64556-R3-S2]',
+        last_active_at: 2000
+      },
+      {
+        wt_pid: 303,
+        conversation_id: 'cccc3333-0000',
+        has_agy: true,
+        run_state: 'idle',
+        title: '成员丙',
+        preview: '[REQ RT-FBA64556-R2-S1] 【iFlyTerm 多模型圆桌 · 第 2/3 轮】\n请对上轮观点表态',
+        last_active_at: 1000
+      },
+      {
+        wt_pid: 304,
+        conversation_id: 'dddd4444-0000',
+        has_agy: true,
+        run_state: 'idle',
+        title: '普通成员',
+        preview: '普通对话预览内容保持原样',
+        last_active_at: 500
+      }
+    ],
+    conversations: [],
+    roundtables: [],
+    active: { conversationId: '', boundPid: 0 },
+    activeRoundtable: null,
+    roleFilter: '',
+    statusFilter: '',
+    ui: { pendingAttachments: new Map() },
+    hiddenHistory: new Set(),
+    historyVisibleLimit: 8
+  };
+
+  const sbHtml = renderSidebarHtml(sidebarStore, { omitRoundtableList: true });
+  assert.ok(!sbHtml.includes('RT-FBA64556'), 'sidebar .conv-preview must NOT leak RT-<hex> machine tags');
+  assert.ok(!sbHtml.includes('[DONE RT-'), 'sidebar .conv-preview must strip [DONE RT-...] prefix');
+  assert.ok(!sbHtml.includes('[REQ RT-'), 'sidebar .conv-preview must strip [REQ RT-...] prefix');
+  assert.match(sbHtml, /<div class="conv-preview">同意方案 A &lt;img src=x onerror=alert\(1\)&gt;<\/div>/);
+  assert.ok(!sbHtml.includes('<img src=x'), 'sidebar .conv-preview must escape XSS');
+  assert.match(sbHtml, /<div class="conv-preview">圆桌会议发言<\/div>/, 'tag-only preview must gracefully fall back to 圆桌会议发言');
+  assert.match(sbHtml, /<div class="conv-preview">请对上轮观点表态<\/div>/);
+  assert.match(sbHtml, /<div class="conv-preview">普通对话预览内容保持原样<\/div>/);
+});

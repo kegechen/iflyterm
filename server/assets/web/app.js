@@ -1507,9 +1507,35 @@ function initResizers() {
 
 function triggerQuickPalette() {
   if (!modalRoot.classList.contains('hidden') || modalTrapHandler || typeof modalRoot._shareClose === 'function') closeModal();
+  const paletteStore = {
+    ...store,
+    stabilizer: {
+      sortTabs: (tabs, dyn) => store.stabilizer.sortTabs(tabs, dyn),
+      sortHistory: (convs, dyn) => {
+        const sorted = store.stabilizer.sortHistory(convs, dyn);
+        if (!store.roundtablesSupported) return sorted;
+        const rtAll = collectRoundtableBannerOverviews();
+        const rtActiveCnt = rtAll.filter(r => {
+          const st = String((r && r.status) || '').toUpperCase();
+          return st === 'RUNNING' || st === 'CONVERGING';
+        }).length;
+        const rtHint = rtActiveCnt > 0
+          ? ('进行中 ' + rtActiveCnt + ' 场 · 共 ' + rtAll.length + ' 场记录')
+          : (rtAll.length > 0 ? ('共 ' + rtAll.length + ' 场记录，支持完整回看与纪要导出') : '查看进行中与历史圆桌讨论、纪要与投票结论');
+        return [{
+          _isRoundtableHubCmd: true,
+          conversation_id: '',
+          pinned: false,
+          title: '圆桌会议记录 / 回看历史圆桌',
+          provider: '圆桌',
+          preview: rtHint
+        }, ...sorted];
+      }
+    }
+  };
   openCommandPalette({
     rootEl: modalRoot,
-    store,
+    store: paletteStore,
     actions: {
       newChat: () => openLaunchModal({ isResume: false }),
       toggleTerm: () => {
@@ -1552,7 +1578,13 @@ function triggerQuickPalette() {
           focusReview: t.run_state === 'needs_review'
         });
       },
-      openHistory: c => openConversation({ conversationId: c.conversation_id, pid: 0 })
+      openHistory: c => {
+        if (c && c._isRoundtableHubCmd) {
+          openRoundtableHubModal();
+          return;
+        }
+        openConversation({ conversationId: c.conversation_id, pid: 0 });
+      }
     }
   });
 }
@@ -12396,6 +12428,18 @@ btnReturnMainSession.onclick = () => {
 };
 
 btnGlobalMore.onclick = () => {
+  const rtList = collectRoundtableBannerOverviews();
+  const rtActiveCount = rtList.filter(r => {
+    const st = String((r && r.status) || '').toUpperCase();
+    return st === 'RUNNING' || st === 'CONVERGING';
+  }).length;
+  const rtSub = rtActiveCount > 0
+    ? ('（进行中 ' + rtActiveCount + ' 场）')
+    : (rtList.length > 0 ? ('（' + rtList.length + ' 场）') : '');
+  const rtHubItemHtml = store.roundtablesSupported
+    ? '<button type="button" class="popover-item" data-pop="roundtable-hub"><span class="pop-item-label">'
+      + W3_SVG_ROUNDTABLE + '<span>圆桌会议记录' + escapeHtml(rtSub) + '</span></span></button>'
+    : '';
   const fedSub = store.fed.lockdown
     ? '（急停生效中）'
     : (store.fed.hosts.length > 0 ? ('（' + store.fed.hosts.length + ' 台已配对）') : '');
@@ -12407,6 +12451,7 @@ btnGlobalMore.onclick = () => {
       + '<button type="button" class="popover-item danger" data-pop="remote-web-logout">退出中转网页登录</button>'
     : '';
   openPopover(btnGlobalMore, ''
+    + rtHubItemHtml
     + fedItemHtml
     + '<button type="button" class="popover-item" data-pop="doctor">系统健康自检与自愈</button>'
     + '<button type="button" class="popover-item" data-pop="settings">偏好设置（主题 / 排序 / 快捷键）</button>'
@@ -12986,6 +13031,7 @@ popoverRoot.onclick = async e => {
     return;
   }
   if (pop === 'settings') openSettingsModal();
+  else if (pop === 'roundtable-hub') openRoundtableHubModal(btnGlobalMore);
   else if (pop === 'doctor') openDoctorModal({ autoRefresh: false, returnFocusEl: btnGlobalMore });
   else if (pop === 'fed-hub') openFedHubEntry();
   else if (pop === 'fed-expose') openFedExposureForTarget({ conversationId: store.active.conversationId, pid: store.active.boundPid });

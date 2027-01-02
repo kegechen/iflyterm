@@ -9021,6 +9021,7 @@ span.alias-pill:active { transform: none; }
   align-items: center;
   gap: 7px;
   width: 100%;
+  min-width: 0;
   min-height: 38px;
   padding: 6px 10px;
   border: none;
@@ -9079,6 +9080,8 @@ span.alias-pill:active { transform: none; }
 .peer-proto-req-id {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
+  white-space: nowrap;
   padding: 2px 6px;
   border-radius: 6px;
   background: var(--bg-badge);
@@ -9090,6 +9093,8 @@ span.alias-pill:active { transform: none; }
 .peer-proto-badge {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
+  white-space: nowrap;
   padding: 2px 7px;
   border-radius: 999px;
   font-size: 11px;

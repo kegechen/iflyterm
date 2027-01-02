@@ -419,6 +419,28 @@ export const LEADING_CLI_SPINNER_RE = /^[⟳↻⏳\u{1F504}⠋⠙⠹⠸⠼⠴⠦
 
 // Strip static CLI terminal-title spinner prefixes (e.g. "⟳ Review PR...") so cards
 // and headers don't display a frozen loading glyph next to our real status indicators.
+const CONV_PREVIEW_RT_PREFIX_RE = /^\s*(?:\[\s*(?:(?:REQ|DONE|ACK|PING|PROGRESS|PROG|NOTE)\s+)?(?:RT-[A-Za-z0-9][A-Za-z0-9_-]{2,48}|RTFF[A-Za-z0-9_-]{0,48})\s*\]|(?:(?:REQ|DONE|ACK|PING|PROGRESS|PROG|NOTE)\s+)?(?:RT-[0-9A-Fa-f]{4,32}(?:-[A-Za-z0-9_-]{1,24})*|RTFF(?:[-_][A-Za-z0-9_-]{1,48}|[A-Za-z0-9]{2,48})?(?=\s*[:：\-]|\s|$))|<!--\s*RT(?::|\b)[^>\r\n]*-->)\s*[：:\-]?\s*/i;
+const CONV_PREVIEW_RT_INLINE_RE = /\[\s*(?:(?:REQ|DONE|ACK|PING|PROGRESS|PROG|NOTE)\s+)?(?:RT-[A-Za-z0-9][A-Za-z0-9_-]{2,48}|RTFF[A-Za-z0-9_-]{0,48})\s*\]/gi;
+
+function cleanConvPreviewText(rawPreview) {
+  const src = String(rawPreview || '').trim();
+  if (!src) return '';
+  let s = src;
+  let hadRtTag = false;
+  for (let i = 0; i < 4 && CONV_PREVIEW_RT_PREFIX_RE.test(s); i++) {
+    hadRtTag = true;
+    s = s.replace(CONV_PREVIEW_RT_PREFIX_RE, '');
+  }
+  if (hadRtTag || /RT-|RTFF|<!--\s*RT|iFlyTerm\s*多模型圆桌/i.test(s)) {
+    const before = s;
+    s = stripRoundtableMachineNoise(s.replace(CONV_PREVIEW_RT_INLINE_RE, ' '));
+    if (s !== before) hadRtTag = true;
+  }
+  s = s.replace(/\s+/g, ' ').trim();
+  if (!s && hadRtTag) return '圆桌会议发言';
+  return s;
+}
+
 export function cleanDisplayTitle(title) {
   const s = String(title || '').trim();
   if (!s) return '';
@@ -1264,13 +1286,15 @@ export function renderSidebarHtml(store, opts = {}) {
 
     let previewHtml;
     if (hit && hit.snippet) {
+      const cleanSnip = cleanConvPreviewText(hit.snippet) || hit.snippet;
       previewHtml = '<span class="search-hit-tag">[命中 ' + (hit.match_count || 1) + ' 处 · '
-        + matchFieldLabel(hit.match_field) + ']</span>' + highlightSearchHtml(hit.snippet, q);
+        + matchFieldLabel(hit.match_field) + ']</span>' + highlightSearchHtml(cleanSnip, q);
     } else if (hasDraftPreview) {
       const draftSummary = draftAttTags.join(' ') + (draftAttTags.length && item.draft_text ? ' ' : '') + (item.draft_text || '');
       previewHtml = '<span class="draft-prefix">[草稿]</span>' + escapeHtml(draftSummary);
     } else if (item.preview) {
-      previewHtml = q ? highlightSearchHtml(item.preview, q) : escapeHtml(item.preview);
+      const cleanPrev = cleanConvPreviewText(item.preview);
+      previewHtml = q ? highlightSearchHtml(cleanPrev, q) : escapeHtml(cleanPrev);
     } else {
       previewHtml = escapeHtml(isHistory ? ((item.message_count || 0) + ' 条记录') : (isTermOnly ? (item.cwd || '点击进入终端') : '点击进入实时对话...'));
     }
