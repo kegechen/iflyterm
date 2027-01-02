@@ -1157,9 +1157,11 @@ func (vc *voiceConciergeManager) toolReadSessionConversationRecent(
 	var latestItem AgyChatItem
 	latestIdx := -1
 	latestKey := ""
+	parsedRunState := ""
 	if tab.ConversationID != "" {
 		if parsed, err := vc.getTranscript(tab.ConversationID); err == nil {
 			parsedItems = parsed.items
+			parsedRunState = parsed.runState
 			latestItem, latestIdx = latestCompletedAssistantItemIndex(parsedItems)
 			if latestIdx >= 0 {
 				latestKey = buildMainReplyMessageKey(tab.ConversationID, latestItem)
@@ -1308,7 +1310,7 @@ func (vc *voiceConciergeManager) toolReadSessionConversationRecent(
 		truncated = true
 		resJSON = buildPayload(outItems)
 	}
-	if args.BeforeSeq == 0 && latestIdx >= 0 && latestOutIdx >= 0 {
+	if args.BeforeSeq == 0 && latestIdx >= 0 && latestOutIdx >= 0 && normalizeVoiceFiveState(parsedRunState) != stateRunning {
 		vc.recordPendingReplyWatermark(turnActions, voiceSessionID, tab, latestItem)
 	}
 	return resJSON

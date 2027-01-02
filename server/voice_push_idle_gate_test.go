@@ -83,6 +83,56 @@ func writeOpenAISSEToolCall(w http.ResponseWriter, callID, toolName, argsJSON st
 	}
 }
 
+func writeOpenAISSEToolCalls(w http.ResponseWriter, calls []struct {
+	ID   string
+	Name string
+	Args string
+}) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	flusher, _ := w.(http.Flusher)
+	tcPayload := make([]map[string]any, 0, len(calls))
+	for i, c := range calls {
+		tcPayload = append(tcPayload, map[string]any{
+			"index": i,
+			"id":    c.ID,
+			"type":  "function",
+			"function": map[string]any{
+				"name":      c.Name,
+				"arguments": c.Args,
+			},
+		})
+	}
+	b, _ := json.Marshal(map[string]any{
+		"choices": []map[string]any{
+			{"delta": map[string]any{"tool_calls": tcPayload}},
+		},
+	})
+	_, _ = w.Write([]byte("data: " + string(b) + "\n\n"))
+	_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"))
+	_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	if flusher != nil {
+		flusher.Flush()
+	}
+}
+
+type hookResponseWriter struct {
+	*httptest.ResponseRecorder
+	onWrite func(p []byte) error
+}
+
+func (h *hookResponseWriter) Write(p []byte) (int, error) {
+	if h.onWrite != nil {
+		if err := h.onWrite(p); err != nil {
+			return 0, err
+		}
+	}
+	return h.ResponseRecorder.Write(p)
+}
+
+func (h *hookResponseWriter) Flush() {
+	h.ResponseRecorder.Flush()
+}
+
 func isSummaryLLMRequest(body string) bool {
 	return strings.Contains(body, "语音播报摘要")
 }
@@ -876,6 +926,340 @@ func TestVoicePushIdleGate_ExplicitProgressReadWatermarkAndGuards(t *testing.T) 
 		}
 		if vc.sessions[sidCross].LastNotifiedReplyKey != "cid:2:new" || vc.sessions[sidCross].PendingDispatchedWatch || vc.sessions[sidCross].PendingTraceID != "" {
 			t.Fatalf("cross-session dispatch should clear old focus watch: %+v", vc.sessions[sidCross])
+		}
+	})
+
+	t.Run("done_write_failure_or_bargein_cancel_does_not_commit_watermark", func(t *testing.T) {
+		for _, mode := range []string{"done_write_error", "cancel_before_done"} {
+			t.Run(mode, func(t *testing.T) {
+				clock := newFakeVoiceClock(time.Date(2026, 6, 1, 12, 50, 0, 0, time.UTC))
+				var chatStep atomic.Int32
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					raw, _ := io.ReadAll(r.Body)
+					if isSummaryLLMRequest(string(raw)) {
+						writeOpenAISSEText(w, "主会话已完成最新处理。")
+						return
+					}
+					if chatStep.Add(1) == 1 {
+						writeOpenAISSEToolCall(w, "tc_done_1", "get_session_digest", `{"wt_pid":8310}`)
+						return
+					}
+					writeOpenAISSEText(w, "主会话已经修复好了。")
+				}))
+				defer upstream.Close()
+
+				vc := newVoiceConciergeManager(VoiceConfig{
+					Enabled:          true,
+					Mode:             "external",
+					ExternalOverride: true,
+					APIBase:          upstream.URL,
+					Model:            "test-light-model",
+					APIFormat:        "openai",
+					NoKey:            true,
+					ToolMode:         voiceToolModeAuto,
+				}, nil, nil)
+				vc.skipIPCheckForTest = true
+				vc.nowFn = clock.Now
+
+				const sid = "vs-done-guard"
+				const cid = "33333333-0000-0000-0000-000000000310"
+				oldItem := AgyChatItem{Seq: 1, Role: "assistant", Status: "done", Content: "旧进展。"}
+				newItem := AgyChatItem{Seq: 2, Role: "assistant", Status: "done", Content: "新进展：接口已修复。"}
+				oldKey := buildMainReplyMessageKey(cid, oldItem)
+				newKey := buildMainReplyMessageKey(cid, newItem)
+
+				vc.listTabsFn = func() []AgyTabSummary {
+					return []AgyTabSummary{{
+						WTPID:          8310,
+						ConversationID: cid,
+						Provider:       providerAgy,
+						Title:          "断连测试会话",
+						Cwd:            t.TempDir(),
+						RunState:       stateIdle,
+						MainRunState:   stateIdle,
+					}}
+				}
+				vc.getTranscriptFn = func(convID string) (cachedTranscript, error) {
+					return cachedTranscript{items: []AgyChatItem{oldItem, newItem}, runState: stateIdle}, nil
+				}
+
+				vc.mu.Lock()
+				vc.sessions[sid] = &voiceSession{
+					ID:                     sid,
+					TargetWTPID:            8310,
+					EngineMode:             voiceEngineLightHTTP,
+					WatermarkSeeded:        true,
+					WatermarkWTPID:         8310,
+					LastNotifiedReplyKey:   oldKey,
+					AnnouncedReplyKeys:     map[string]struct{}{oldKey: {}},
+					PendingDispatchedWatch: true,
+					PendingTraceID:         "tr-done-guard",
+					UpdatedAt:              clock.Now(),
+				}
+				vc.mu.Unlock()
+
+				mux := http.NewServeMux()
+				vc.registerRoutes(mux, func(http.ResponseWriter, *http.Request) bool { return true })
+
+				reqCtx, cancelReq := context.WithCancel(context.Background())
+				defer cancelReq()
+				req := httptest.NewRequest(http.MethodPost, "/api/voice/chat", strings.NewReader(`{
+					"voice_session_id":"vs-done-guard",
+					"turn_id":"t-done-guard",
+					"focus_wt_pid":8310,
+					"text":"进展怎么样了？"
+				}`)).WithContext(reqCtx)
+
+				hw := &hookResponseWriter{
+					ResponseRecorder: httptest.NewRecorder(),
+					onWrite: func(p []byte) error {
+						if mode == "done_write_error" && bytes.Contains(p, []byte("event: done")) {
+							return io.ErrClosedPipe
+						}
+						if mode == "cancel_before_done" && bytes.Contains(p, []byte("主会话已经修复好了")) {
+							cancelReq()
+						}
+						return nil
+					},
+				}
+				mux.ServeHTTP(hw, req)
+
+				vc.mu.Lock()
+				gotKey := vc.sessions[sid].LastNotifiedReplyKey
+				stillPending := vc.sessions[sid].PendingDispatchedWatch
+				vc.mu.Unlock()
+
+				if gotKey != oldKey || !stillPending {
+					t.Fatalf("%s must NOT commit watermark or clear watch: gotKey=%q want=%q pending=%v",
+						mode, gotKey, oldKey, stillPending)
+				}
+
+				clock.Advance(25 * time.Second)
+				ev, _, _ := vc.prepareNewMainSessionReply(context.Background(), sid, 8310)
+				if ev == nil || ev.MessageKey != newKey {
+					t.Fatalf("%s should allow reply broadcast after 20s, got %+v", mode, ev)
+				}
+			})
+		}
+	})
+
+	t.Run("parallel_tool_fast_path_short_circuit_does_not_commit_watermark", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			secondTool string
+			secondArgs string
+		}{
+			{
+				name:       "digest_plus_end_voice_call_hangup_short_circuit",
+				secondTool: "end_voice_call",
+				secondArgs: `{"reason":"user_requested","farewell_text":"好的，下次见。"}`,
+			},
+			{
+				name:       "digest_plus_navigate_app_ui_error_fast_path",
+				secondTool: voiceToolNameNavigateAppUI,
+				secondArgs: `{"action":"open_invalid_page_xyz"}`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				clock := newFakeVoiceClock(time.Date(2026, 6, 1, 12, 55, 0, 0, time.UTC))
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					raw, _ := io.ReadAll(r.Body)
+					if isSummaryLLMRequest(string(raw)) {
+						writeOpenAISSEText(w, "主会话已完成最新处理。")
+						return
+					}
+					writeOpenAISSEToolCalls(w, []struct {
+						ID   string
+						Name string
+						Args string
+					}{
+						{ID: "tc_par_1", Name: "get_session_digest", Args: `{"wt_pid":8311}`},
+						{ID: "tc_par_2", Name: tc.secondTool, Args: tc.secondArgs},
+					})
+				}))
+				defer upstream.Close()
+
+				vc := newVoiceConciergeManager(VoiceConfig{
+					Enabled:          true,
+					Mode:             "external",
+					ExternalOverride: true,
+					APIBase:          upstream.URL,
+					Model:            "test-light-model",
+					APIFormat:        "openai",
+					NoKey:            true,
+					ToolMode:         voiceToolModeAuto,
+				}, nil, nil)
+				vc.skipIPCheckForTest = true
+				vc.nowFn = clock.Now
+
+				const sid = "vs-parallel-shortcircuit"
+				const cid = "33333333-0000-0000-0000-000000000311"
+				oldItem := AgyChatItem{Seq: 1, Role: "assistant", Status: "done", Content: "旧状态。"}
+				newItem := AgyChatItem{Seq: 2, Role: "assistant", Status: "done", Content: "新状态：构建通过。"}
+				oldKey := buildMainReplyMessageKey(cid, oldItem)
+				newKey := buildMainReplyMessageKey(cid, newItem)
+
+				vc.listTabsFn = func() []AgyTabSummary {
+					return []AgyTabSummary{{
+						WTPID:          8311,
+						ConversationID: cid,
+						Provider:       providerAgy,
+						Title:          "短路测试会话",
+						Cwd:            t.TempDir(),
+						RunState:       stateIdle,
+						MainRunState:   stateIdle,
+					}}
+				}
+				vc.getTranscriptFn = func(convID string) (cachedTranscript, error) {
+					return cachedTranscript{items: []AgyChatItem{oldItem, newItem}, runState: stateIdle}, nil
+				}
+
+				vc.mu.Lock()
+				vc.sessions[sid] = &voiceSession{
+					ID:                     sid,
+					TargetWTPID:            8311,
+					EngineMode:             voiceEngineLightHTTP,
+					WatermarkSeeded:        true,
+					WatermarkWTPID:         8311,
+					LastNotifiedReplyKey:   oldKey,
+					AnnouncedReplyKeys:     map[string]struct{}{oldKey: {}},
+					PendingDispatchedWatch: true,
+					PendingTraceID:         "tr-shortcircuit",
+					UpdatedAt:              clock.Now(),
+				}
+				vc.mu.Unlock()
+
+				mux := http.NewServeMux()
+				vc.registerRoutes(mux, func(http.ResponseWriter, *http.Request) bool { return true })
+
+				req := httptest.NewRequest(http.MethodPost, "/api/voice/chat", strings.NewReader(`{
+					"voice_session_id":"vs-parallel-shortcircuit",
+					"turn_id":"t-shortcircuit",
+					"focus_wt_pid":8311,
+					"text":"顺便查下进展并执行操作"
+				}`))
+				rec := httptest.NewRecorder()
+				mux.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("unexpected status %d: %s", rec.Code, rec.Body.String())
+				}
+
+				vc.mu.Lock()
+				gotKey := vc.sessions[sid].LastNotifiedReplyKey
+				stillPending := vc.sessions[sid].PendingDispatchedWatch
+				vc.mu.Unlock()
+
+				if gotKey != oldKey || !stillPending {
+					t.Fatalf("%s short-circuit MUST NOT advance watermark or clear watch: gotKey=%q want=%q pending=%v",
+						tc.name, gotKey, oldKey, stillPending)
+				}
+
+				clock.Advance(25 * time.Second)
+				ev, _, _ := vc.prepareNewMainSessionReply(context.Background(), sid, 8311)
+				if ev == nil || ev.MessageKey != newKey {
+					t.Fatalf("%s should still broadcast unread reply after 20s, got %+v", tc.name, ev)
+				}
+			})
+		}
+	})
+
+	t.Run("parsed_transcript_running_guard_overrides_stale_idle_tab", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			toolName string
+			toolArgs string
+		}{
+			{name: "get_session_digest", toolName: "get_session_digest", toolArgs: `{"wt_pid":8312}`},
+			{name: "read_session_conversation_recent", toolName: "read_session_conversation", toolArgs: `{"wt_pid":8312,"mode":"recent","turns":6}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				clock := newFakeVoiceClock(time.Date(2026, 6, 1, 12, 58, 0, 0, time.UTC))
+				var chatStep atomic.Int32
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if chatStep.Add(1) == 1 {
+						writeOpenAISSEToolCall(w, "tc_run_guard", tc.toolName, tc.toolArgs)
+						return
+					}
+					writeOpenAISSEText(w, "我看了下主会话记录，它还在继续跑。")
+				}))
+				defer upstream.Close()
+
+				vc := newVoiceConciergeManager(VoiceConfig{
+					Enabled:          true,
+					Mode:             "external",
+					ExternalOverride: true,
+					APIBase:          upstream.URL,
+					Model:            "test-light-model",
+					APIFormat:        "openai",
+					NoKey:            true,
+					ToolMode:         voiceToolModeAuto,
+				}, nil, nil)
+				vc.skipIPCheckForTest = true
+				vc.nowFn = clock.Now
+
+				const sid = "vs-parsed-running"
+				const cid = "33333333-0000-0000-0000-000000000312"
+				oldItem := AgyChatItem{Seq: 1, Role: "assistant", Status: "done", Content: "旧进展。"}
+				midItem := AgyChatItem{Seq: 2, Role: "assistant", Status: "done", Content: "中间结论：还在继续执行。"}
+				oldKey := buildMainReplyMessageKey(cid, oldItem)
+
+				// Stale 3s tab cache reports idle, while parsed transcript reports running!
+				vc.listTabsFn = func() []AgyTabSummary {
+					return []AgyTabSummary{{
+						WTPID:          8312,
+						ConversationID: cid,
+						Provider:       providerAgy,
+						Title:          "运行态滞后测试",
+						Cwd:            t.TempDir(),
+						RunState:       stateIdle,
+						MainRunState:   stateIdle,
+					}}
+				}
+				vc.getTranscriptFn = func(convID string) (cachedTranscript, error) {
+					return cachedTranscript{items: []AgyChatItem{oldItem, midItem}, runState: stateRunning}, nil
+				}
+
+				vc.mu.Lock()
+				vc.sessions[sid] = &voiceSession{
+					ID:                     sid,
+					TargetWTPID:            8312,
+					EngineMode:             voiceEngineLightHTTP,
+					WatermarkSeeded:        true,
+					WatermarkWTPID:         8312,
+					LastNotifiedReplyKey:   oldKey,
+					AnnouncedReplyKeys:     map[string]struct{}{oldKey: {}},
+					PendingDispatchedWatch: true,
+					PendingTraceID:         "tr-parsed-running",
+					UpdatedAt:              clock.Now(),
+				}
+				vc.mu.Unlock()
+
+				mux := http.NewServeMux()
+				vc.registerRoutes(mux, func(http.ResponseWriter, *http.Request) bool { return true })
+
+				req := httptest.NewRequest(http.MethodPost, "/api/voice/chat", strings.NewReader(`{
+					"voice_session_id":"vs-parsed-running",
+					"turn_id":"t-parsed-running",
+					"focus_wt_pid":8312,
+					"text":"现在进展到哪了？"
+				}`))
+				rec := httptest.NewRecorder()
+				mux.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("unexpected status %d: %s", rec.Code, rec.Body.String())
+				}
+
+				vc.mu.Lock()
+				gotKey := vc.sessions[sid].LastNotifiedReplyKey
+				stillPending := vc.sessions[sid].PendingDispatchedWatch
+				vc.mu.Unlock()
+
+				if gotKey != oldKey || !stillPending {
+					t.Fatalf("%s MUST NOT record watermark when parsed.runState=running (stale tab idle): gotKey=%q want=%q pending=%v",
+						tc.name, gotKey, oldKey, stillPending)
+				}
+			})
 		}
 	})
 }
