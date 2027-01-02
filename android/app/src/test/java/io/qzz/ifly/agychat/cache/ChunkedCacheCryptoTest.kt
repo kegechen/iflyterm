@@ -10,6 +10,7 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.security.InvalidKeyException
 import java.security.KeyStoreException
 import java.security.ProviderException
 import java.security.SecureRandom
@@ -349,6 +350,168 @@ class ChunkedCacheCryptoTest {
             assertFalse("disk caching must be blocked after degradation", privacyConfig.isDiskAllowed("host_1"))
             assertTrue("memory caching remains available after degradation", privacyConfig.isMemoryAllowed("host_1"))
             assertTrue("tmp dir must remain completely clean", tmp.listFiles().orEmpty().isEmpty())
+        } finally {
+            CachePrivacyConfig.deleteRecursively(tmp)
+        }
+    }
+
+    @Test
+    fun wrapFreshDek_nonSecretKeySpecKeystoreFailure_neverFallsBackToIv_recoversOnceAndDegradesCleanly() {
+        val tmp = newTempDir("ift-ks-nonspec")
+        try {
+            val aad = CacheCryptoAad("host_1", "k_nonspec", "orig", "b_nonspec")
+            val rng = SecureRandom()
+
+            // Part A: Non-SecretKeySpec key failing inside Cipher.init with ProviderException MUST NOT
+            // generate a fallbackIv or retry Cipher.init(..., GCMParameterSpec); it must propagate
+            // immediately and trigger a single rotateKey() recovery.
+            val rotatedA = AtomicInteger(0)
+            val degradedA = AtomicInteger(0)
+            var fallbackIvAllocatedBeforeRotate = false
+            val trackingRng = object : SecureRandom() {
+                override fun nextBytes(bytes: ByteArray) {
+                    if (rotatedA.get() == 0 && bytes.size == ChunkedCacheCrypto.GCM_IV_BYTES) {
+                        fallbackIvAllocatedBeforeRotate = true
+                    }
+                    rng.nextBytes(bytes)
+                }
+            }
+            val faultyProviderKey = object : SecretKey {
+                override fun getAlgorithm(): String = "AES"
+                override fun getFormat(): String = "RAW"
+                override fun getEncoded(): ByteArray {
+                    throw ProviderException("simulated Keystore TEE failure during Cipher.init")
+                }
+            }
+            val providerA = object : CacheKeyProvider {
+                private var ep = 1
+                private var current: SecretKey = faultyProviderKey
+                override val currentKeyEpoch: Int get() = ep
+                override fun getOrCreateKey(): SecretKey = current
+                override fun getExistingKey(): SecretKey = current
+                override fun rotateKey(): Int {
+                    ep++
+                    current = InMemoryCacheKeyProvider.generateAes256Key(rng)
+                    return ep
+                }
+                override fun destroyKey(): Int {
+                    ep++
+                    return ep
+                }
+            }
+            val listenerA = object : CacheKeyRecoveryListener {
+                override fun onKeyRotatedCryptoShred(newKeyEpoch: Int, reason: String) {
+                    rotatedA.incrementAndGet()
+                }
+                override fun onKeystoreUnavailableDegradeToMemoryOnly(reason: String) {
+                    degradedA.incrementAndGet()
+                }
+            }
+            val cryptoA = ChunkedCacheCrypto(providerA, listenerA, trackingRng)
+            val encA = cryptoA.encryptBytes("recovered-from-provider-err".toByteArray(), aad)
+            assertFalse(
+                "non-SecretKeySpec failure must NEVER allocate fallbackIv or retry Cipher.init",
+                fallbackIvAllocatedBeforeRotate
+            )
+            assertEquals(1, rotatedA.get())
+            assertEquals(0, degradedA.get())
+            assertEquals(2, encA.keyEpoch)
+            assertEquals(
+                "recovered-from-provider-err",
+                String(cryptoA.decryptBytes(encA.bytes, aad, expectedKeyEpoch = 2))
+            )
+
+            // Part B: Transient InvalidKeyException from non-SecretKeySpec key triggers single rotateKey() recovery.
+            val invalidKeyNonSpec = object : SecretKey {
+                override fun getAlgorithm(): String = "AES"
+                override fun getFormat(): String = "RAW"
+                override fun getEncoded(): ByteArray = ByteArray(3) // Invalid AES key length -> InvalidKeyException
+            }
+            val rotatedB = AtomicInteger(0)
+            val degradedB = AtomicInteger(0)
+            val providerB = object : CacheKeyProvider {
+                private var ep = 1
+                private var current: SecretKey = invalidKeyNonSpec
+                override val currentKeyEpoch: Int get() = ep
+                override fun getOrCreateKey(): SecretKey = current
+                override fun getExistingKey(): SecretKey = current
+                override fun rotateKey(): Int {
+                    ep++
+                    current = InMemoryCacheKeyProvider.generateAes256Key(rng)
+                    return ep
+                }
+                override fun destroyKey(): Int {
+                    ep++
+                    return ep
+                }
+            }
+            val listenerB = object : CacheKeyRecoveryListener {
+                override fun onKeyRotatedCryptoShred(newKeyEpoch: Int, reason: String) {
+                    rotatedB.incrementAndGet()
+                }
+                override fun onKeystoreUnavailableDegradeToMemoryOnly(reason: String) {
+                    degradedB.incrementAndGet()
+                }
+            }
+            val cryptoB = ChunkedCacheCrypto(providerB, listenerB)
+            val encB = cryptoB.encryptBytes("recovered-from-invalid-key".toByteArray(), aad)
+            assertEquals(1, rotatedB.get())
+            assertEquals(0, degradedB.get())
+            assertEquals(2, encB.keyEpoch)
+            assertEquals(
+                "recovered-from-invalid-key",
+                String(cryptoB.decryptBytes(encB.bytes, aad, expectedKeyEpoch = 2))
+            )
+
+            // Part C: Persistent non-SecretKeySpec InvalidKeyException degrades safely to MEMORY_ONLY
+            // with ZERO plaintext files on disk and preserves InvalidKeyException as cause.
+            val rotateCountC = AtomicInteger(0)
+            val destroyCountC = AtomicInteger(0)
+            val persistentFaultyProvider = object : CacheKeyProvider {
+                private var ep = 1
+                override val currentKeyEpoch: Int get() = ep
+                override fun getOrCreateKey(): SecretKey = invalidKeyNonSpec
+                override fun getExistingKey(): SecretKey = invalidKeyNonSpec
+                override fun rotateKey(): Int {
+                    rotateCountC.incrementAndGet()
+                    ep++
+                    return ep
+                }
+                override fun destroyKey(): Int {
+                    destroyCountC.incrementAndGet()
+                    ep++
+                    return ep
+                }
+            }
+            val privacyConfig = CachePrivacyConfig(
+                prefs = InMemoryCachePrefsStore(),
+                freeBytesProvider = { 10L * 1024L * 1024L * 1024L }
+            )
+            val cryptoC = ChunkedCacheCrypto(persistentFaultyProvider, privacyConfig)
+            val dest = File(tmp, "must_not_exist_nonspec.enc")
+            var caught: CacheKeyUnavailableException? = null
+            try {
+                cryptoC.encryptStreamToFile(
+                    input = ByteArrayInputStream("sensitive-plaintext-must-not-hit-disk".toByteArray()),
+                    knownPlainSize = 37L,
+                    destFile = dest,
+                    aad = aad
+                )
+            } catch (e: CacheKeyUnavailableException) {
+                caught = e
+            }
+            assertTrue("persistent non-SecretKeySpec failure must throw CacheKeyUnavailableException", caught != null)
+            assertTrue(
+                "cause must preserve InvalidKeyException (not masked by fallbackIv), got: ${caught!!.cause}",
+                caught.cause is InvalidKeyException
+            )
+            assertEquals(1, rotateCountC.get())
+            assertEquals(1, destroyCountC.get())
+            assertTrue("must degrade to MEMORY_ONLY", privacyConfig.isDegradedToMemoryOnly())
+            assertEquals(CachePrivacyMode.MEMORY_ONLY, privacyConfig.getEffectiveMode())
+            assertFalse("disk caching must be disabled after degradation", privacyConfig.isDiskAllowed("host_1"))
+            assertFalse("must NEVER write plaintext or partial blob on permanent failure", dest.exists())
+            assertTrue("tmp dir must remain completely empty", tmp.listFiles().orEmpty().isEmpty())
         } finally {
             CachePrivacyConfig.deleteRecursively(tmp)
         }

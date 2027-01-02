@@ -591,13 +591,15 @@ object DownloadTaskStore {
             // Only remove internal .part temporary files; NEVER touch completed localPath or publicUri.
             if (r.partPath.isNotBlank()) {
                 val pf = File(r.partPath)
-                if (pf.name.endsWith(".part", ignoreCase = true) || r.status != DownloadTask.STATUS_COMPLETED) {
+                if (pf.name.endsWith(".part", ignoreCase = true)) {
                     runCatching { if (pf.exists()) pf.delete() }
                 }
             }
             if (r.localPath.isNotBlank()) {
                 val fallbackPart = File("${r.localPath}.part")
-                runCatching { if (fallbackPart.exists()) fallbackPart.delete() }
+                if (fallbackPart.name.endsWith(".part", ignoreCase = true)) {
+                    runCatching { if (fallbackPart.exists()) fallbackPart.delete() }
+                }
             }
             taskLocks.remove(r.id)
         }

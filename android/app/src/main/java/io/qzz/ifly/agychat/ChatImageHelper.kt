@@ -47,6 +47,14 @@ data class PreparedUploadImage(
 object ChatImageCacheLogic {
     const val MIN_L1_THUMB_CACHE_BYTES: Int = 4 * 1024 * 1024
     const val MAX_L1_THUMB_CACHE_BYTES: Int = 16 * 1024 * 1024
+    const val MAX_ORIG_SWR_REVALIDATE_BYTES: Long = 12L * 1024L * 1024L
+
+    data class ThumbSwrRevalidatePlan(
+        val targetVariant: CacheVariant,
+        val requestThumbPx: Int,
+        val ifNoneMatch: String?,
+        val evictStaleOrigOnUpdate: Boolean
+    )
 
     /**
      * Computes L1 thumbnail LruCache budget: 1/12 of JVM max heap, clamped to [4 MiB, 16 MiB].
@@ -112,6 +120,55 @@ object ChatImageCacheLogic {
             return requestedVariant
         }
         return CacheVariant.fromThumbPx(responseThumbPx)
+    }
+
+    /**
+     * Decides thumbnail SWR revalidation strategy so oversized (`> 12 MiB`) `ORIG` hits NEVER
+     * trigger a full `> 12 MiB` original re-download just to refresh a chat/list thumbnail.
+     * Instead, oversized `ORIG` hits downgrade SWR to `?thumb=<preferredThumb.thumbPx>`.
+     */
+    fun decideThumbSwrRevalidatePlan(
+        staleVariant: CacheVariant,
+        stalePlainSize: Long,
+        staleEtag: String,
+        preferredThumb: CacheVariant,
+        maxOrigSwrBytes: Long = MAX_ORIG_SWR_REVALIDATE_BYTES
+    ): ThumbSwrRevalidatePlan {
+        if (staleVariant.isThumb) {
+            return ThumbSwrRevalidatePlan(
+                targetVariant = staleVariant,
+                requestThumbPx = staleVariant.thumbPx,
+                ifNoneMatch = staleEtag.ifBlank { null },
+                evictStaleOrigOnUpdate = false
+            )
+        }
+        if (stalePlainSize > maxOrigSwrBytes) {
+            val safeThumb = if (preferredThumb.isThumb) preferredThumb else CacheVariant.THUMB_480
+            return ThumbSwrRevalidatePlan(
+                targetVariant = safeThumb,
+                requestThumbPx = safeThumb.thumbPx,
+                ifNoneMatch = null,
+                evictStaleOrigOnUpdate = true
+            )
+        }
+        return ThumbSwrRevalidatePlan(
+            targetVariant = CacheVariant.ORIG,
+            requestThumbPx = 0,
+            ifNoneMatch = staleEtag.ifBlank { null },
+            evictStaleOrigOnUpdate = false
+        )
+    }
+
+    /**
+     * When an oversized `ORIG` entry was revalidated via `?thumb=<bucketPx>`, determines whether
+     * the stale `ORIG` must be evicted (true when mtime changed or is unavailable) or can be kept
+     * and marked verified (false when both mtimes are valid and identical).
+     */
+    fun shouldEvictStaleOrigAfterThumbSwr(
+        staleRemoteMtimeMs: Long,
+        responseMtimeMs: Long
+    ): Boolean {
+        return !(responseMtimeMs > 0L && staleRemoteMtimeMs > 0L && responseMtimeMs == staleRemoteMtimeMs)
     }
 }
 
@@ -245,7 +302,7 @@ object ChatImageHelper {
                                 thumbCache.put(l1Key, bmp)
                             }
                             if (!origHit.fresh) {
-                                revalidateThumbnailAsync(api, hostTag, remotePath, origHit)
+                                revalidateThumbnailAsync(api, hostTag, remotePath, origHit, preferredThumb)
                             }
                             return@withContext bmp
                         }
@@ -268,7 +325,7 @@ object ChatImageHelper {
                                 thumbCache.put(l1Key, bmp)
                             }
                             if (!bestHit.fresh) {
-                                revalidateThumbnailAsync(api, hostTag, remotePath, bestHit)
+                                revalidateThumbnailAsync(api, hostTag, remotePath, bestHit, preferredThumb)
                             }
                             return@withContext bmp
                         }
@@ -372,23 +429,28 @@ object ChatImageHelper {
         api: AgyApiClient,
         hostTag: HostTag,
         remotePath: String,
-        staleHit: CacheLookupResult.Hit
+        staleHit: CacheLookupResult.Hit,
+        preferredThumb: CacheVariant = CacheVariant.THUMB_480
     ) {
         val app = runCatching { AgyChatApp.instance }.getOrNull() ?: return
         val contentCache = app.localContentCache
-        val variant = staleHit.entry.variant
-        val reqThumbPx = if (variant.isThumb) variant.thumbPx else 0
+        val plan = ChatImageCacheLogic.decideThumbSwrRevalidatePlan(
+            staleVariant = staleHit.entry.variant,
+            stalePlainSize = staleHit.entry.plainSize,
+            staleEtag = staleHit.entry.etag,
+            preferredThumb = preferredThumb
+        )
         cleanupScope.launch {
             runCatching {
-                contentCache.singleFlight(hostTag, remotePath, variant) {
+                contentCache.singleFlight(hostTag, remotePath, plan.targetVariant) {
                     val writeGuard = contentCache.captureWriteGuard(hostTag)
                     val baos = ByteArrayOutputStream()
                     val res = api.fetchFileConditional(
                         remotePath = remotePath,
                         hostTag = hostTag,
                         output = baos,
-                        ifNoneMatch = staleHit.entry.etag.ifBlank { null },
-                        thumbPx = reqThumbPx,
+                        ifNoneMatch = plan.ifNoneMatch,
+                        thumbPx = plan.requestThumbPx,
                         maxBytes = MAX_THUMB_FETCH_BYTES.toLong()
                     )
                     when (res) {
@@ -396,7 +458,7 @@ object ChatImageHelper {
                             contentCache.markVerifiedNotModified(
                                 hostTag = hostTag,
                                 remotePath = remotePath,
-                                variant = variant,
+                                variant = plan.targetVariant,
                                 newRemoteMtimeMs = res.mtimeMs,
                                 newEtag = res.etag
                             )
@@ -409,12 +471,39 @@ object ChatImageHelper {
                             if (res.noCache || CacheSensitivityGuard.isSensitivePath(remotePath)) {
                                 contentCache.evictAllVariants(hostTag, remotePath)
                                 clearPathThumbnails(hostTag.hostId, remotePath)
-                            } else if (!res.truncated) {
+                            } else if (res.truncated) {
+                                // Remote image grew past 12 MiB; evict stale ORIG so subsequent loads
+                                // cleanly fetch a lightweight ?thumb=<bucketPx> instead of stale data.
+                                if (!plan.targetVariant.isThumb) {
+                                    contentCache.evictAllVariants(hostTag, remotePath)
+                                    clearPathThumbnails(hostTag.hostId, remotePath)
+                                }
+                            } else {
                                 val bytes = baos.toByteArray()
-                                val targetVariant = if (variant.isThumb) {
-                                    ChatImageCacheLogic.resolveStorageVariantForThumbResponse(variant, res.thumbPx)
+                                val targetVariant = if (plan.targetVariant.isThumb) {
+                                    ChatImageCacheLogic.resolveStorageVariantForThumbResponse(
+                                        requestedVariant = plan.targetVariant,
+                                        responseThumbPx = res.thumbPx
+                                    )
                                 } else {
                                     CacheVariant.ORIG
+                                }
+                                if (plan.evictStaleOrigOnUpdate) {
+                                    if (ChatImageCacheLogic.shouldEvictStaleOrigAfterThumbSwr(
+                                            staleRemoteMtimeMs = staleHit.entry.remoteMtimeMs,
+                                            responseMtimeMs = res.mtimeMs
+                                        )
+                                    ) {
+                                        contentCache.evictAllVariants(hostTag, remotePath)
+                                    } else {
+                                        contentCache.markVerifiedNotModified(
+                                            hostTag = hostTag,
+                                            remotePath = remotePath,
+                                            variant = CacheVariant.ORIG,
+                                            newRemoteMtimeMs = res.mtimeMs,
+                                            newEtag = staleHit.entry.etag
+                                        )
+                                    }
                                 }
                                 if (bytes.isNotEmpty() && targetVariant != null) {
                                     contentCache.putBytes(

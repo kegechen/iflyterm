@@ -54,10 +54,12 @@ import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
 import com.google.android.material.snackbar.Snackbar
 import io.qzz.ifly.agychat.cache.CacheHitSource
 import io.qzz.ifly.agychat.cache.CacheLookupResult
+import io.qzz.ifly.agychat.cache.CachePutResult
 import io.qzz.ifly.agychat.cache.CacheSensitivityGuard
 import io.qzz.ifly.agychat.cache.CacheVariant
 import io.qzz.ifly.agychat.cache.ContentCategory
 import io.qzz.ifly.agychat.cache.LocalContentCache
+import io.qzz.ifly.agychat.data.ConditionalFileResponseMeta
 import io.qzz.ifly.agychat.data.ConditionalFileResult
 import io.qzz.ifly.agychat.data.DownloadTaskStore
 import io.qzz.ifly.agychat.databinding.ActivityFilePreviewBinding
@@ -77,6 +79,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.nio.charset.StandardCharsets
 import java.util.Collections
 import java.util.Locale
@@ -87,6 +90,10 @@ import java.util.concurrent.atomic.AtomicReference
  * and 304/200/403-404 revalidation routing. Strictly zero Android runtime dependencies.
  */
 object FilePreviewCacheLogic {
+    const val TOP_BAR_REFRESH_WIDE_SCREEN_DP: Int = 420
+    const val MAX_AUDIO_PREVIEW_BYTES: Long = 50L * 1024L * 1024L
+    const val MAX_AUDIO_RAM_PLAYBACK_BYTES: Long = 16L * 1024L * 1024L
+
     enum class InitialLoadAction {
         SHOW_FRESH_CACHE_NO_NET,
         SHOW_STALE_CACHE_AND_REVALIDATE,
@@ -99,6 +106,17 @@ object FilePreviewCacheLogic {
         APPLY_IMMEDIATELY,
         EVICT_AND_SHOW_GONE,
         KEEP_CURRENT_ON_ERROR
+    }
+
+    enum class RemoteAudioSinkPlan {
+        /** Stream directly into encrypted LocalContentCache `.enc` blob via putStream (zero plaintext). */
+        STREAM_TO_ENCRYPTED_DISK,
+
+        /** Buffer into bounded RAM (<= 16 MiB) and play via PreviewMemoryMediaDataSource (zero plaintext). */
+        BUFFER_TO_MEMORY,
+
+        /** Abort safely without touching disk (exceeds 50 MiB disk cap or 16 MiB memory-only cap). */
+        REJECT_TOO_LARGE
     }
 
     fun decideInitialLoad(hit: CacheLookupResult?, forceRefresh: Boolean): InitialLoadAction {
@@ -140,6 +158,74 @@ object FilePreviewCacheLogic {
         if (truncated || noCache) return false
         if (writtenBytes <= 0L || writtenBytes > maxDiskEntryBytes) return false
         if (contentLength >= 0L && writtenBytes != contentLength) return false
+        return true
+    }
+
+    /**
+     * Determines whether an HTTP 200 response requires evicting any existing cached `ORIG` entry:
+     * true for `X-iFlyTerm-No-Cache`, sensitive paths, or truncated responses (e.g., remote text
+     * grew past 1 MiB during SWR revalidation so the older cached `ORIG` is stale).
+     */
+    fun shouldEvictStaleCacheOnOk(
+        noCache: Boolean,
+        isSensitive: Boolean,
+        truncated: Boolean
+    ): Boolean = noCache || isSensitive || truncated
+
+    /**
+     * Zero-plaintext remote audio routing decision evaluated as soon as response headers arrive:
+     * - `!allowDisk` / sensitive / `metaNoCache`: NEVER writes to disk; `<= 16 MiB` plays from RAM,
+     *   `> 16 MiB` aborts cleanly.
+     * - `allowDisk && !sensitive && !metaNoCache`: `<= 16 MiB` buffers to RAM (sync encrypted
+     *   `putBytes`), `> 16 MiB` (and `<= 50 MiB`) streams directly to encrypted `.enc` via
+     *   `putStream`, `> 50 MiB` rejects cleanly.
+     */
+    fun decideRemoteAudioSinkPlan(
+        allowDisk: Boolean,
+        isSensitive: Boolean,
+        metaNoCache: Boolean,
+        contentLength: Long,
+        knownSizeBytes: Long = -1L,
+        maxRamBytes: Long = MAX_AUDIO_RAM_PLAYBACK_BYTES,
+        maxDiskBytes: Long = MAX_AUDIO_PREVIEW_BYTES
+    ): RemoteAudioSinkPlan {
+        val diskPermitted = allowDisk && !isSensitive && !metaNoCache
+        if (!diskPermitted) {
+            return if (contentLength > maxRamBytes) {
+                RemoteAudioSinkPlan.REJECT_TOO_LARGE
+            } else {
+                RemoteAudioSinkPlan.BUFFER_TO_MEMORY
+            }
+        }
+        if (contentLength > maxDiskBytes) {
+            return RemoteAudioSinkPlan.REJECT_TOO_LARGE
+        }
+        val effectiveSize = when {
+            contentLength >= 0L -> contentLength
+            knownSizeBytes > 0L -> knownSizeBytes
+            else -> -1L
+        }
+        if (effectiveSize in 0L..maxRamBytes) {
+            return RemoteAudioSinkPlan.BUFFER_TO_MEMORY
+        }
+        return RemoteAudioSinkPlan.STREAM_TO_ENCRYPTED_DISK
+    }
+
+    /**
+     * Prevents 360dp top-bar crowding on text/Markdown preview (where Copy / Source-Render buttons
+     * are visible): on `< 420dp` narrow screens with text/Markdown actions visible, the refresh
+     * action moves into the pinned top entry of the "More" menu; on image/audio/video/PDF or wide
+     * screens (`>= 420dp`), the toolbar refresh button stays directly visible.
+     */
+    fun shouldShowTopBarRefreshButton(
+        screenWidthDp: Int,
+        hasRemotePath: Boolean,
+        isTextOrMarkdownWithActions: Boolean
+    ): Boolean {
+        if (!hasRemotePath) return false
+        if (screenWidthDp < TOP_BAR_REFRESH_WIDE_SCREEN_DP && isTextOrMarkdownWithActions) {
+            return false
+        }
         return true
     }
 
@@ -313,6 +399,8 @@ class FilePreviewActivity : AppCompatActivity() {
     // Strictly closed-allowlist image gallery (never scans directories or MediaStore).
     private var galleryItems: List<GalleryItem> = emptyList()
     private var currentGalleryIndex: Int = 0
+    private var initialGalleryIndex: Int = -1
+    private var initialGalleryRemotePath: String = ""
     private var galleryAdapter: ImageGalleryAdapter? = null
     private val galleryStates = HashMap<Int, GalleryPageState>()
     private val galleryLoadJobs = HashMap<Int, Job>()
@@ -508,7 +596,7 @@ class FilePreviewActivity : AppCompatActivity() {
         fun px(v: Int): Int = (v * dp).toInt()
         val night = ThemeHelper.isNightMode(this)
 
-        // 1. Toolbar 48dp manual force-refresh button (zero bare emoji, WCAG AA dual-theme).
+        // 1. Toolbar 40x48dp manual force-refresh button (zero bare emoji, WCAG AA dual-theme).
         val borderlessRipple = TypedValue().also {
             theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, it, true)
         }.resourceId
@@ -518,8 +606,8 @@ class FilePreviewActivity : AppCompatActivity() {
             scaleType = ImageView.ScaleType.CENTER_INSIDE
             contentDescription = "重新获取最新版本"
             if (borderlessRipple != 0) setBackgroundResource(borderlessRipple)
-            setPadding(px(13), px(13), px(13), px(13))
-            visibility = if (hasRemoteSource()) View.VISIBLE else View.GONE
+            setPadding(px(9), px(13), px(9), px(13))
+            visibility = View.GONE
             setOnClickListener { onManualForceRefresh() }
         }
         val insertIdx = binding.appBarPreview.indexOfChild(binding.btnPreviewDownload)
@@ -527,9 +615,10 @@ class FilePreviewActivity : AppCompatActivity() {
         binding.appBarPreview.addView(
             refreshBtn,
             insertIdx,
-            LinearLayout.LayoutParams(px(48), px(48))
+            LinearLayout.LayoutParams(px(40), px(48))
         )
         btnPreviewRefresh = refreshBtn
+        updateTopBarRefreshVisibility()
 
         // 2. SWR non-blocking update banner directly below appBarPreview (never steals scroll pos).
         val bannerBgColor = Color.parseColor(if (night) "#172554" else "#EFF6FF")
@@ -608,7 +697,7 @@ class FilePreviewActivity : AppCompatActivity() {
         banner.addView(tvBannerMsg, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
             marginEnd = px(8)
         })
-        banner.addView(btnApplyRefresh, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, px(44)))
+        banner.addView(btnApplyRefresh, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         banner.addView(btnDismissBanner, LinearLayout.LayoutParams(px(44), px(44)))
         binding.rootPreview.addView(
             banner,
@@ -691,6 +780,25 @@ class FilePreviewActivity : AppCompatActivity() {
             )
             goneStateOverlay = goneWrap
         }
+    }
+
+    private fun updateTopBarRefreshVisibility() {
+        val btn = btnPreviewRefresh ?: return
+        if (goneStateOverlay?.visibility == View.VISIBLE) {
+            btn.visibility = View.GONE
+            return
+        }
+        val hasRemote = if (galleryItems.size > 1) remotePath.isNotBlank() else hasRemoteSource()
+        val isTextOrMarkdownWithActions = binding.btnPreviewCopy.visibility == View.VISIBLE ||
+            binding.btnToggleMode.visibility == View.VISIBLE
+        val screenWidthDp = resources.configuration.screenWidthDp.takeIf { it > 0 }
+            ?: (resources.displayMetrics.widthPixels / resources.displayMetrics.density).toInt()
+        val show = FilePreviewCacheLogic.shouldShowTopBarRefreshButton(
+            screenWidthDp = screenWidthDp,
+            hasRemotePath = hasRemote,
+            isTextOrMarkdownWithActions = isTextOrMarkdownWithActions
+        )
+        btn.visibility = if (show) View.VISIBLE else View.GONE
     }
 
     private fun showSwrUpdateBanner(onApply: () -> Unit) {
@@ -896,23 +1004,26 @@ class FilePreviewActivity : AppCompatActivity() {
         }
 
         galleryItems = built
+        val intentInitialRemotePath = remotePath
         val restoredIdx = savedInstanceState?.getInt(STATE_GALLERY_INDEX, -1) ?: -1
         val explicitIdx = intent.getIntExtra(EXTRA_GALLERY_INDEX, -1)
         val explicitMatchesTarget = explicitIdx in built.indices && (
-            (remotePath.isNotBlank() && built[explicitIdx].remotePath == remotePath) ||
+            (intentInitialRemotePath.isNotBlank() && built[explicitIdx].remotePath == intentInitialRemotePath) ||
                 (localUriStr.isNotBlank() && built[explicitIdx].localUriStr == localUriStr) ||
-                (remotePath.isBlank() && localUriStr.isBlank())
+                (intentInitialRemotePath.isBlank() && localUriStr.isBlank())
             )
-        currentGalleryIndex = when {
-            restoredIdx in built.indices -> restoredIdx
+        val initialIdx = when {
             explicitMatchesTarget -> explicitIdx
-            remotePath.isNotBlank() -> built.indexOfFirst { it.remotePath == remotePath }.takeIf { it >= 0 }
-                ?: explicitIdx.coerceIn(0, built.lastIndex)
-            localUriStr.isNotBlank() -> built.indexOfFirst { it.localUriStr == localUriStr }.takeIf { it >= 0 }
-                ?: explicitIdx.coerceIn(0, built.lastIndex)
+            intentInitialRemotePath.isNotBlank() -> built.indexOfFirst { it.remotePath == intentInitialRemotePath }
+                .takeIf { it >= 0 } ?: explicitIdx.coerceIn(0, built.lastIndex)
+            localUriStr.isNotBlank() -> built.indexOfFirst { it.localUriStr == localUriStr }
+                .takeIf { it >= 0 } ?: explicitIdx.coerceIn(0, built.lastIndex)
             explicitIdx in built.indices -> explicitIdx
             else -> 0
         }
+        initialGalleryIndex = initialIdx
+        initialGalleryRemotePath = intentInitialRemotePath.ifBlank { built[initialIdx].remotePath }
+        currentGalleryIndex = if (restoredIdx in built.indices) restoredIdx else initialIdx
         val active = built[currentGalleryIndex]
         remotePath = active.remotePath
         localUriStr = active.localUriStr
@@ -1011,7 +1122,7 @@ class FilePreviewActivity : AppCompatActivity() {
 
         binding.tvPreviewTitle.text = fileName
         binding.btnPreviewDownload.visibility = if (remotePath.isNotBlank()) View.VISIBLE else View.GONE
-        btnPreviewRefresh?.visibility = if (remotePath.isNotBlank()) View.VISIBLE else View.GONE
+        updateTopBarRefreshVisibility()
         binding.tvImageIndexBadge.text = "${index + 1} / ${galleryItems.size}"
         updateGalleryHeaderMeta(index, 1f)
 
@@ -1159,13 +1270,18 @@ class FilePreviewActivity : AppCompatActivity() {
                             }
                         }
                     } else {
+                        val matchesInitialKnownMeta =
+                            (initialGalleryRemotePath.isNotBlank() && item.remotePath == initialGalleryRemotePath) ||
+                                (initialGalleryRemotePath.isBlank() && index == initialGalleryIndex)
+                        val itemKnownSize = if (matchesInitialKnownMeta) knownSizeBytes else -1L
+                        val itemKnownMtime = if (matchesInitialKnownMeta) knownMtimeMs else -1L
                         val readRes = withContext(Dispatchers.IO) {
                             readRemoteBytesWithCache(
                                 srcRemotePath = item.remotePath,
                                 maxBytes = MAX_IMAGE_PREVIEW_BYTES,
                                 category = ContentCategory.STATIC_MEDIA,
-                                knownSize = -1L,
-                                knownMtime = -1L,
+                                knownSize = itemKnownSize,
+                                knownMtime = itemKnownMtime,
                                 forceRefresh = forceRefresh,
                                 persistOrig = true
                             )
@@ -1509,7 +1625,12 @@ class FilePreviewActivity : AppCompatActivity() {
                 }
                 is ConditionalFileResult.Ok -> {
                     val bytes = baos.toByteArray()
-                    if (res.noCache || sensitive) {
+                    if (FilePreviewCacheLogic.shouldEvictStaleCacheOnOk(
+                            noCache = res.noCache,
+                            isSensitive = sensitive,
+                            truncated = res.truncated
+                        )
+                    ) {
                         cache.evictAllVariants(hostTag, srcRemotePath)
                         ChatImageHelper.clearPathThumbnails(hostTag.hostId, srcRemotePath)
                     } else if (persistOrig && FilePreviewCacheLogic.shouldPersistOrig(
@@ -1605,7 +1726,12 @@ class FilePreviewActivity : AppCompatActivity() {
                     RemoteTempFetchOutcome.Error(res.message.ifBlank { "网络异常" })
                 }
                 is ConditionalFileResult.Ok -> {
-                    if (res.noCache || sensitive) {
+                    if (FilePreviewCacheLogic.shouldEvictStaleCacheOnOk(
+                            noCache = res.noCache,
+                            isSensitive = sensitive,
+                            truncated = res.truncated
+                        )
+                    ) {
                         cache.evictAllVariants(hostTag, srcRemotePath)
                         ChatImageHelper.clearPathThumbnails(hostTag.hostId, srcRemotePath)
                     } else if (FilePreviewCacheLogic.shouldPersistOrig(
@@ -1978,6 +2104,7 @@ class FilePreviewActivity : AppCompatActivity() {
             if (truncated) append("（已截断前 1MB）")
         }
 
+        binding.btnPreviewCopy.visibility = View.VISIBLE
         if (isMarkdownFile) {
             binding.btnToggleMode.visibility = View.VISIBLE
             if (!preserveScroll) {
@@ -1987,6 +2114,7 @@ class FilePreviewActivity : AppCompatActivity() {
             binding.btnToggleMode.visibility = View.GONE
             showMarkdownRendered = false
         }
+        updateTopBarRefreshVisibility()
         renderTextContent()
         if (preserveScroll) {
             binding.scrollMarkdown.post { binding.scrollMarkdown.scrollTo(0, savedMdScrollY) }
@@ -2055,6 +2183,8 @@ class FilePreviewActivity : AppCompatActivity() {
         }
         binding.tvPreviewMeta.text = imageBaseMeta
         binding.btnPreviewCopy.visibility = View.GONE
+        binding.btnToggleMode.visibility = View.GONE
+        updateTopBarRefreshVisibility()
         binding.imagePreviewContainer.visibility = View.VISIBLE
         binding.ivPreviewImage.onScaleChanged = { scale ->
             binding.tvPreviewMeta.text = if (scale >= 1.05f) {
@@ -2180,36 +2310,287 @@ class FilePreviewActivity : AppCompatActivity() {
         data class EncryptedOrMemoryDs(val ds: MediaDataSource, val byteSize: Long, val etag: String, val staleHit: CacheLookupResult.Hit?) : PreviewAudioMediaSource()
     }
 
-    private fun buildAudioSourceFromFetchedTemp(outcome: RemoteTempFetchOutcome.Ok): PreviewAudioMediaSource {
-        if (outcome.truncated) {
-            deleteTempFileAsync(outcome.file)
-            throw IOException("音频体积超过 50 MB，请点击右上角下载后用系统播放器收听")
-        }
-        val cache = AgyChatApp.instance.localContentCache
-        val hostTag = currentHostTag()
-        // Prefer zero-plaintext ChunkedEncryptedMediaDataSource when cached on disk.
-        val encDs = if (!outcome.noCache) {
-            cache.openEncryptedMediaDataSource(hostTag, remotePath, CacheVariant.ORIG)
-        } else {
-            null
-        }
-        if (encDs != null) {
-            deleteTempFileAsync(outcome.file)
-            return PreviewAudioMediaSource.EncryptedOrMemoryDs(encDs, outcome.byteSize, outcome.etag, null)
-        }
-        if (outcome.byteSize in 1L..MAX_AUDIO_RAM_PLAYBACK_BYTES.toLong()) {
-            val bytes = runCatching { outcome.file.readBytes() }.getOrNull()
-            if (bytes != null && bytes.isNotEmpty()) {
-                deleteTempFileAsync(outcome.file)
-                return PreviewAudioMediaSource.EncryptedOrMemoryDs(
-                    PreviewMemoryMediaDataSource(bytes),
-                    bytes.size.toLong(),
-                    outcome.etag,
-                    null
-                )
+    private sealed class RemoteAudioFetchOutcome {
+        data class NotModified(val etag: String, val mtimeMs: Long) : RemoteAudioFetchOutcome()
+        data class Ready(
+            val source: PreviewAudioMediaSource.EncryptedOrMemoryDs,
+            val noCache: Boolean
+        ) : RemoteAudioFetchOutcome()
+        data class GoneOrForbidden(val httpCode: Int, val message: String) : RemoteAudioFetchOutcome()
+        data class Error(val message: String) : RemoteAudioFetchOutcome()
+    }
+
+    private fun readCappedAudioBytes(
+        input: InputStream,
+        maxBytes: Long,
+        parentJob: Job?,
+        activeCallRef: AtomicReference<okhttp3.Call?>
+    ): ByteArray {
+        val baos = ByteArrayOutputStream(32 * 1024)
+        val buf = ByteArray(32 * 1024)
+        var total = 0L
+        while (true) {
+            if (parentJob?.isActive == false) {
+                activeCallRef.get()?.cancel()
+                throw CancellationException("audio_preview_cancelled")
             }
+            val n = input.read(buf)
+            if (n < 0) break
+            if (n == 0) continue
+            total += n.toLong()
+            if (total > maxBytes) {
+                activeCallRef.get()?.cancel()
+                throw IOException("audio_memory_cap_exceeded")
+            }
+            baos.write(buf, 0, n)
         }
-        return PreviewAudioMediaSource.EphemeralFile(outcome.file, outcome.byteSize, outcome.etag, null)
+        return baos.toByteArray()
+    }
+
+    /**
+     * Fetches remote audio with 100% ZERO plaintext temp files on disk:
+     * - `!isDiskAllowed` / sensitive / `meta.noCache` / `<= 16 MiB`: buffers into RAM (`<= 16 MiB`)
+     *   and plays via [PreviewMemoryMediaDataSource] (sync encrypted `putBytes` when cacheable).
+     * - `isDiskAllowed && !sensitive && !meta.noCache && > 16 MiB (<= 50 MiB)`: streams straight
+     *   into `LocalContentCache.putStream` with real `meta` headers & 4-way `writeGuard`, then
+     *   plays via `openEncryptedMediaDataSource`.
+     */
+    private suspend fun fetchRemoteAudioZeroPlaintext(
+        srcRemotePath: String,
+        ifNoneMatch: String?,
+        knownSizeHint: Long = knownSizeBytes
+    ): RemoteAudioFetchOutcome {
+        val app = AgyChatApp.instance
+        val cache = app.localContentCache
+        val privacy = app.cachePrivacyConfig
+        val hostTag = currentHostTag()
+        val allowDisk = privacy.isDiskAllowed(hostTag.hostId)
+        val allowMemory = privacy.isMemoryAllowed(hostTag.hostId)
+        val sensitive = CacheSensitivityGuard.isSensitivePath(srcRemotePath)
+        val writeGuard = cache.captureWriteGuard(hostTag)
+        val parentJob = currentCoroutineContext()[Job]
+        val activeCallRef = AtomicReference<okhttp3.Call?>(null)
+        val cancelHandle = parentJob?.invokeOnCompletion {
+            activeCallRef.get()?.cancel()
+        }
+
+        var bufferedMemoryBytes: ByteArray? = null
+        var streamedToEncryptedDisk = false
+        var abortErrorMessage: String? = null
+        val maxRequestBytes = if (allowDisk && !sensitive) {
+            MAX_AUDIO_PREVIEW_BYTES.toLong()
+        } else {
+            MAX_AUDIO_RAM_PLAYBACK_BYTES.toLong()
+        }
+
+        return try {
+            val res = app.api.fetchFileConditionalWithMeta(
+                remotePath = srcRemotePath,
+                hostTag = hostTag,
+                ifNoneMatch = ifNoneMatch,
+                thumbPx = 0,
+                maxBytes = maxRequestBytes + 1L,
+                onCallCreated = { call ->
+                    activeCallRef.set(call)
+                    if (parentJob?.isActive == false) {
+                        call.cancel()
+                    }
+                }
+            ) { input: InputStream, meta: ConditionalFileResponseMeta ->
+                if (parentJob?.isActive == false) {
+                    activeCallRef.get()?.cancel()
+                    throw CancellationException("audio_preview_cancelled")
+                }
+                if (meta.noCache || sensitive) {
+                    cache.evictAllVariants(hostTag, srcRemotePath)
+                }
+
+                when (FilePreviewCacheLogic.decideRemoteAudioSinkPlan(
+                    allowDisk = allowDisk,
+                    isSensitive = sensitive,
+                    metaNoCache = meta.noCache,
+                    contentLength = meta.contentLength,
+                    knownSizeBytes = knownSizeHint
+                )) {
+                    FilePreviewCacheLogic.RemoteAudioSinkPlan.REJECT_TOO_LARGE -> {
+                        activeCallRef.get()?.cancel()
+                        val diskDisallowed = meta.noCache || sensitive || !allowDisk
+                        val msg = if (diskDisallowed) {
+                            "该音频禁止本地缓存且体积超过 16 MB，请点击右上角下载后用系统播放器收听"
+                        } else {
+                            "音频体积超过 50 MB，请点击右上角下载后用系统播放器收听"
+                        }
+                        abortErrorMessage = msg
+                        throw IOException(if (diskDisallowed) msg else "Audio exceeds 50MB cache limit")
+                    }
+                    FilePreviewCacheLogic.RemoteAudioSinkPlan.STREAM_TO_ENCRYPTED_DISK -> {
+                        val guardedInput = InlineAudioCacheLogic.SizeCappedAudioInputStream(
+                            delegate = input,
+                            maxBytes = MAX_AUDIO_PREVIEW_BYTES.toLong(),
+                            onCancelCheck = {
+                                if (parentJob?.isActive == false) {
+                                    activeCallRef.get()?.cancel()
+                                    throw CancellationException("audio_preview_cancelled")
+                                }
+                            },
+                            onExceeded = { activeCallRef.get()?.cancel() }
+                        )
+                        val putRes = cache.putStream(
+                            hostTag = hostTag,
+                            remotePath = srcRemotePath,
+                            input = guardedInput,
+                            knownPlainSize = meta.contentLength,
+                            variant = CacheVariant.ORIG,
+                            etag = meta.etag,
+                            remoteMtimeMs = meta.mtimeMs.coerceAtLeast(0L),
+                            contentType = meta.contentType,
+                            truncated = false,
+                            expectedContentLength = meta.contentLength,
+                            noCacheHeader = meta.noCache,
+                            writeGuard = writeGuard
+                        )
+                        if (parentJob?.isActive == false) {
+                            throw CancellationException("audio_preview_cancelled")
+                        }
+                        if (guardedInput.exceededLimit) {
+                            abortErrorMessage = "音频体积超过 50 MB，请点击右上角下载后用系统播放器收听"
+                            throw IOException("Audio exceeds 50MB cache limit")
+                        }
+                        if (putRes is CachePutResult.Stored && putRes.source == CacheHitSource.DISK) {
+                            streamedToEncryptedDisk = true
+                            putRes.entry.plainSize
+                        } else {
+                            throw IOException("音频写入加密缓存失败")
+                        }
+                    }
+                    FilePreviewCacheLogic.RemoteAudioSinkPlan.BUFFER_TO_MEMORY -> {
+                        val bytes = try {
+                            readCappedAudioBytes(
+                                input = input,
+                                maxBytes = MAX_AUDIO_RAM_PLAYBACK_BYTES.toLong(),
+                                parentJob = parentJob,
+                                activeCallRef = activeCallRef
+                            )
+                        } catch (ioe: IOException) {
+                            if (ioe.message == "audio_memory_cap_exceeded") {
+                                abortErrorMessage = if (meta.noCache || sensitive || !allowDisk) {
+                                    "该音频禁止本地缓存且体积超过 16 MB，请点击右上角下载后用系统播放器收听"
+                                } else {
+                                    "音频体积超过 16 MB，请点击右上角下载后用系统播放器收听"
+                                }
+                            }
+                            throw ioe
+                        }
+                        bufferedMemoryBytes = bytes
+                        bytes.size.toLong()
+                    }
+                }
+            }
+
+            currentCoroutineContext().ensureActive()
+
+            when (res) {
+                is ConditionalFileResult.NotModified -> {
+                    cache.markVerifiedNotModified(
+                        hostTag = hostTag,
+                        remotePath = srcRemotePath,
+                        variant = CacheVariant.ORIG,
+                        newRemoteMtimeMs = res.mtimeMs,
+                        newEtag = res.etag
+                    )
+                    RemoteAudioFetchOutcome.NotModified(res.etag, res.mtimeMs)
+                }
+                is ConditionalFileResult.GoneOrForbidden -> {
+                    cache.evictOnGoneOrForbidden(hostTag, srcRemotePath)
+                    RemoteAudioFetchOutcome.GoneOrForbidden(res.httpCode, res.message)
+                }
+                is ConditionalFileResult.Error -> {
+                    if (streamedToEncryptedDisk) {
+                        cache.evictAllVariants(hostTag, srcRemotePath)
+                    }
+                    RemoteAudioFetchOutcome.Error(abortErrorMessage ?: res.message.ifBlank { "音频加载失败" })
+                }
+                is ConditionalFileResult.Ok -> {
+                    if (res.truncated) {
+                        if (streamedToEncryptedDisk) {
+                            cache.evictAllVariants(hostTag, srcRemotePath)
+                        }
+                        RemoteAudioFetchOutcome.Error(
+                            abortErrorMessage ?: "音频体积超过预览上限，请点击右上角下载后用系统播放器收听"
+                        )
+                    } else if (streamedToEncryptedDisk) {
+                        if (res.noCache || sensitive) {
+                            cache.evictAllVariants(hostTag, srcRemotePath)
+                            RemoteAudioFetchOutcome.Error("该音频禁止本地缓存且体积较大，请点击右上角下载后用系统播放器收听")
+                        } else {
+                            val encDs = cache.openEncryptedMediaDataSource(hostTag, srcRemotePath, CacheVariant.ORIG)
+                            if (encDs != null) {
+                                RemoteAudioFetchOutcome.Ready(
+                                    PreviewAudioMediaSource.EncryptedOrMemoryDs(encDs, res.writtenBytes, res.etag, null),
+                                    noCache = false
+                                )
+                            } else {
+                                RemoteAudioFetchOutcome.Error("无法打开加密音频流")
+                            }
+                        }
+                    } else {
+                        val bytes = bufferedMemoryBytes
+                        if (bytes == null || bytes.isEmpty()) {
+                            RemoteAudioFetchOutcome.Error("音频文件为空")
+                        } else if (res.noCache || sensitive) {
+                            cache.evictAllVariants(hostTag, srcRemotePath)
+                            RemoteAudioFetchOutcome.Ready(
+                                PreviewAudioMediaSource.EncryptedOrMemoryDs(
+                                    PreviewMemoryMediaDataSource(bytes),
+                                    bytes.size.toLong(),
+                                    res.etag,
+                                    null
+                                ),
+                                noCache = true
+                            )
+                        } else {
+                            if (allowMemory && FilePreviewCacheLogic.shouldPersistOrig(
+                                    truncated = false,
+                                    noCache = false,
+                                    contentLength = res.contentLength,
+                                    writtenBytes = bytes.size.toLong()
+                                )
+                            ) {
+                                cache.putBytes(
+                                    hostTag = hostTag,
+                                    remotePath = srcRemotePath,
+                                    bytes = bytes,
+                                    variant = CacheVariant.ORIG,
+                                    etag = res.etag,
+                                    remoteMtimeMs = res.mtimeMs.coerceAtLeast(0L),
+                                    contentType = res.contentType,
+                                    truncated = false,
+                                    expectedContentLength = res.contentLength,
+                                    noCacheHeader = false,
+                                    writeGuard = writeGuard
+                                )
+                            }
+                            RemoteAudioFetchOutcome.Ready(
+                                PreviewAudioMediaSource.EncryptedOrMemoryDs(
+                                    PreviewMemoryMediaDataSource(bytes),
+                                    bytes.size.toLong(),
+                                    res.etag,
+                                    null
+                                ),
+                                noCache = false
+                            )
+                        }
+                    }
+                }
+            }
+        } catch (ce: CancellationException) {
+            if (streamedToEncryptedDisk) {
+                cache.evictAllVariants(hostTag, srcRemotePath)
+            }
+            throw ce
+        } finally {
+            cancelHandle?.dispose()
+        }
     }
 
     private suspend fun resolveAudioPreviewSource(ext: String, forceRefresh: Boolean): PreviewAudioMediaSource {
@@ -2225,7 +2606,8 @@ class FilePreviewActivity : AppCompatActivity() {
         val app = AgyChatApp.instance
         val cache = app.localContentCache
         val hostTag = currentHostTag()
-        if (!forceRefresh) {
+        val sensitive = CacheSensitivityGuard.isSensitivePath(remotePath)
+        if (!forceRefresh && !sensitive) {
             val hit = cache.lookup(
                 hostTag = hostTag,
                 remotePath = remotePath,
@@ -2255,23 +2637,21 @@ class FilePreviewActivity : AppCompatActivity() {
             }
         }
 
-        val outcome = fetchRemoteToEphemeralAndCache(
+        return when (val outcome = fetchRemoteAudioZeroPlaintext(
             srcRemotePath = remotePath,
-            maxBytes = MAX_AUDIO_PREVIEW_BYTES,
-            suffix = ext,
-            ifNoneMatch = null
-        )
-        return when (outcome) {
-            is RemoteTempFetchOutcome.GoneOrForbidden -> {
+            ifNoneMatch = null,
+            knownSizeHint = knownSizeBytes
+        )) {
+            is RemoteAudioFetchOutcome.GoneOrForbidden -> {
                 throw RemoteGoneOrForbiddenException(outcome.httpCode, "远端音频已失效或无权限")
             }
-            is RemoteTempFetchOutcome.NotModified -> {
+            is RemoteAudioFetchOutcome.NotModified -> {
                 throw IOException("音频校验响应异常，请重试")
             }
-            is RemoteTempFetchOutcome.Error -> {
+            is RemoteAudioFetchOutcome.Error -> {
                 throw IOException(outcome.message)
             }
-            is RemoteTempFetchOutcome.Ok -> buildAudioSourceFromFetchedTemp(outcome)
+            is RemoteAudioFetchOutcome.Ready -> outcome.source
         }
     }
 
@@ -2282,28 +2662,27 @@ class FilePreviewActivity : AppCompatActivity() {
         val ext = CodeHighlighter.extOf(fileName).ifBlank { "mp3" }
         val resolved = if (forceRefresh && hasExistingVisual && remotePath.isNotBlank()) {
             when (val check = withContext(Dispatchers.IO) {
-                fetchRemoteToEphemeralAndCache(
+                fetchRemoteAudioZeroPlaintext(
                     srcRemotePath = remotePath,
-                    maxBytes = MAX_AUDIO_PREVIEW_BYTES,
-                    suffix = ext,
-                    ifNoneMatch = currentEtag.ifBlank { null }
+                    ifNoneMatch = currentEtag.ifBlank { null },
+                    knownSizeHint = mediaPreviewByteSize.takeIf { it > 0L } ?: knownSizeBytes
                 )
             }) {
-                is RemoteTempFetchOutcome.NotModified -> {
+                is RemoteAudioFetchOutcome.NotModified -> {
                     Toast.makeText(this, "已是最新版本", Toast.LENGTH_SHORT).show()
                     return
                 }
-                is RemoteTempFetchOutcome.GoneOrForbidden -> {
+                is RemoteAudioFetchOutcome.GoneOrForbidden -> {
                     showGoneOrForbiddenState()
                     return
                 }
-                is RemoteTempFetchOutcome.Error -> {
+                is RemoteAudioFetchOutcome.Error -> {
                     Toast.makeText(this, "刷新失败：${check.message}", Toast.LENGTH_SHORT).show()
                     return
                 }
-                is RemoteTempFetchOutcome.Ok -> {
+                is RemoteAudioFetchOutcome.Ready -> {
                     cleanupActiveMediaResources()
-                    withContext(Dispatchers.IO) { buildAudioSourceFromFetchedTemp(check) }
+                    check.source
                 }
             }
         } else {
@@ -2370,6 +2749,7 @@ class FilePreviewActivity : AppCompatActivity() {
         binding.viewPreviewLoading.visibility = View.GONE
         binding.btnPreviewCopy.visibility = View.GONE
         binding.btnToggleMode.visibility = View.GONE
+        updateTopBarRefreshVisibility()
         binding.audioPreviewContainer.visibility = View.VISIBLE
         binding.tvAudioFileName.text = fileName
         binding.tvAudioTotalTime.text = formatMediaDuration(durationMs)
@@ -2438,9 +2818,43 @@ class FilePreviewActivity : AppCompatActivity() {
         }
 
         if (staleHit != null && remotePath.isNotBlank()) {
-            launchMediaSwrRevalidate(staleHit, MAX_AUDIO_PREVIEW_BYTES, ext) {
-                cleanupActiveMediaResources()
-                loadFileContent(forceRefresh = false)
+            launchAudioSwrRevalidate(staleHit)
+        }
+    }
+
+    private fun launchAudioSwrRevalidate(staleHit: CacheLookupResult.Hit) {
+        swrValidateJob?.cancel()
+        val expectedPath = remotePath
+        swrValidateJob = scope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                AgyChatApp.instance.localContentCache.singleFlight(
+                    currentHostTag(),
+                    expectedPath,
+                    CacheVariant.ORIG
+                ) {
+                    fetchRemoteAudioZeroPlaintext(
+                        srcRemotePath = expectedPath,
+                        ifNoneMatch = staleHit.entry.etag.ifBlank { null },
+                        knownSizeHint = staleHit.entry.plainSize
+                    )
+                }
+            }
+            if (outcome is RemoteAudioFetchOutcome.Ready) {
+                runCatching { outcome.source.ds.close() }
+            }
+            if (isFinishing || isDestroyed || remotePath != expectedPath) return@launch
+            when (outcome) {
+                is RemoteAudioFetchOutcome.NotModified,
+                is RemoteAudioFetchOutcome.Error -> Unit
+                is RemoteAudioFetchOutcome.GoneOrForbidden -> {
+                    showGoneOrForbiddenState()
+                }
+                is RemoteAudioFetchOutcome.Ready -> {
+                    showSwrUpdateBanner {
+                        cleanupActiveMediaResources()
+                        loadFileContent(forceRefresh = outcome.noCache)
+                    }
+                }
             }
         }
     }
@@ -2485,6 +2899,7 @@ class FilePreviewActivity : AppCompatActivity() {
         binding.viewPreviewLoading.visibility = View.GONE
         binding.btnPreviewCopy.visibility = View.GONE
         binding.btnToggleMode.visibility = View.GONE
+        updateTopBarRefreshVisibility()
         binding.videoPreviewContainer.visibility = View.VISIBLE
         binding.tvPreviewMeta.text = "${ext.uppercase(Locale.ROOT)} · ${formatSize(res.byteSize)}"
 
@@ -2579,6 +2994,7 @@ class FilePreviewActivity : AppCompatActivity() {
         binding.viewPreviewLoading.visibility = View.GONE
         binding.btnPreviewCopy.visibility = View.GONE
         binding.btnToggleMode.visibility = View.GONE
+        updateTopBarRefreshVisibility()
         binding.pdfPreviewContainer.visibility = View.VISIBLE
         binding.tvPreviewMeta.text = buildString {
             append("PDF · 共 $totalPages 页 · ${formatSize(res.byteSize)}")
@@ -3057,6 +3473,12 @@ class FilePreviewActivity : AppCompatActivity() {
         val snap = captureCurrentSnapshot()
         val fileItems = mutableListOf<GlobalMoreSheetHelper.MenuItem>()
         if (snap.remotePath.isNotBlank()) {
+            fileItems.add(
+                GlobalMoreSheetHelper.MenuItem.Action(
+                    title = "重新获取最新版本",
+                    subtitle = "忽略本地缓存校验并拉取电脑端最新内容"
+                ) { onManualForceRefresh() }
+            )
             if (allowQuote) {
                 fileItems.add(
                     GlobalMoreSheetHelper.MenuItem.Action(

@@ -297,6 +297,26 @@ class LocalCacheFoundationTest {
             assertTrue("short ORIG must be rejected", shortRes is CachePutResult.Rejected)
 
             // 3. Missing/mismatched X-iFlyTerm-Thumb header must NOT pollute THUMB_360 bucket
+            //    even when requireThumbHeaderForThumbVariant is omitted (Fail-Closed default = true).
+            val defaultMissingThumb = h.contentCache.putBytes(
+                hostTag = tag,
+                remotePath = "/img/default_missing.webp",
+                bytes = ByteArray(512),
+                variant = CacheVariant.THUMB_360
+            )
+            assertTrue("default Fail-Closed must reject THUMB_360 without responseThumbPx", defaultMissingThumb is CachePutResult.Rejected)
+            assertEquals(CacheLookupResult.Miss, h.contentCache.lookup(tag, "/img/default_missing.webp", CacheVariant.THUMB_360))
+
+            val defaultMismatchThumb = h.contentCache.putBytes(
+                hostTag = tag,
+                remotePath = "/img/default_mismatch.jpg",
+                bytes = ByteArray(512),
+                variant = CacheVariant.THUMB_360,
+                responseThumbPx = 144
+            )
+            assertTrue("default Fail-Closed must reject THUMB_360 with mismatched responseThumbPx", defaultMismatchThumb is CachePutResult.Rejected)
+            assertEquals(CacheLookupResult.Miss, h.contentCache.lookup(tag, "/img/default_mismatch.jpg", CacheVariant.THUMB_360))
+
             val badThumb = h.contentCache.putBytes(
                 hostTag = tag,
                 remotePath = "/img/photo.webp",
@@ -317,14 +337,13 @@ class LocalCacheFoundationTest {
             )
             assertTrue("mismatched thumb px must reject THUMB_360", wrongThumbPx is CachePutResult.Rejected)
 
-            // Valid X-iFlyTerm-Thumb=360 succeeds
+            // Valid X-iFlyTerm-Thumb=360 succeeds (with default requireThumbHeaderForThumbVariant = true)
             val okThumb = h.contentCache.putBytes(
                 hostTag = tag,
                 remotePath = "/img/photo.jpg",
                 bytes = ByteArray(512),
                 variant = CacheVariant.THUMB_360,
-                responseThumbPx = 360,
-                requireThumbHeaderForThumbVariant = true
+                responseThumbPx = 360
             )
             assertTrue("valid THUMB_360 must store", okThumb is CachePutResult.Stored)
         } finally {
@@ -414,7 +433,15 @@ class LocalCacheFoundationTest {
 
             h.contentCache.putBytes(tag, "/pics/banner.jpg", imgBytes, CacheVariant.ORIG, etag = "\"v1-img\"", remoteMtimeMs = 10_000L)
             h.contentCache.putBytes(tag, "/src/Main.kt", codeBytes, CacheVariant.ORIG, etag = "\"v1-code\"", remoteMtimeMs = 20_000L)
-            h.contentCache.putBytes(tag, "/pics/banner.jpg", "thumb".toByteArray(), CacheVariant.THUMB_360, etag = "\"t1-360\"", remoteMtimeMs = 10_000L)
+            h.contentCache.putBytes(
+                tag,
+                "/pics/banner.jpg",
+                "thumb".toByteArray(),
+                CacheVariant.THUMB_360,
+                etag = "\"t1-360\"",
+                remoteMtimeMs = 10_000L,
+                responseThumbPx = 360
+            )
 
             // +59s: both media (300s) and active text (60s) are fresh
             h.nowMs.addAndGet(59_000L)
@@ -480,7 +507,13 @@ class LocalCacheFoundationTest {
             // HOT_PREVIEW (thumbnails + regular originals) survives 3 days and expires after 7 days
             val putPdf = h.contentCache.putBytes(tag, "/docs/report.pdf", "pdf-bytes".toByteArray(), CacheVariant.ORIG)
             assertTrue(putPdf is CachePutResult.Stored && putPdf.entry.bucket == CacheBucket.LARGE_MEDIA)
-            val putThumb = h.contentCache.putBytes(tag, "/pics/t.jpg", "t".toByteArray(), CacheVariant.THUMB_144)
+            val putThumb = h.contentCache.putBytes(
+                tag,
+                "/pics/t.jpg",
+                "t".toByteArray(),
+                CacheVariant.THUMB_144,
+                responseThumbPx = 144
+            )
             assertTrue(putThumb is CachePutResult.Stored && putThumb.entry.bucket == CacheBucket.HOT_PREVIEW)
             val putCode = h.contentCache.putBytes(tag, "/src/A.kt", "a".toByteArray(), CacheVariant.ORIG)
             assertTrue(putCode is CachePutResult.Stored && putCode.entry.bucket == CacheBucket.HOT_PREVIEW)
@@ -538,6 +571,63 @@ class LocalCacheFoundationTest {
         }
     }
 
+    @Test
+    fun t8_coldStartCrossHostBudget_loadsExistingHostEvictsOverBudgetAndPersistsDirtyHostIndex() {
+        // usableBytes = 600 KB -> 5% effective cap = 30 KB -> HOT_PREVIEW budget = 20 KB (2/3)
+        val h = TestHarness(freeBytes = 600L * 1024L)
+        try {
+            val (hotBudget, _) = h.privacyConfig.computeBucketBudgets()
+            assertEquals(20L * 1024L, hotBudget)
+
+            val hostATag = h.hostTag("host_a")
+            val payloadA1 = ByteArray(8 * 1024) { 11 }
+            val payloadA2 = ByteArray(8 * 1024) { 22 }
+            assertTrue(h.contentCache.putBytes(hostATag, "/a/file1.bin", payloadA1, CacheVariant.ORIG) is CachePutResult.Stored)
+            assertTrue(h.contentCache.putBytes(hostATag, "/a/file2.bin", payloadA2, CacheVariant.ORIG) is CachePutResult.Stored)
+
+            // Cold-start instance #2: never accessed Host A, writes Host B pushing combined usage > 20 KB.
+            val coldCache2 = LocalContentCache(
+                rootDir = h.contentDir,
+                crypto = h.crypto,
+                privacyConfig = h.privacyConfig,
+                currentHostEpochProvider = { h.activeHostEpoch.get() },
+                clockMs = { h.nowMs.get() }
+            )
+            h.activeHostEpoch.incrementAndGet()
+            val hostBTag = h.hostTag("host_b")
+            val payloadB1 = ByteArray(8 * 1024) { 33 }
+            assertTrue(coldCache2.putBytes(hostBTag, "/b/file1.bin", payloadB1, CacheVariant.ORIG) is CachePutResult.Stored)
+
+            val statsAfterWrite = coldCache2.stats()
+            assertTrue(
+                "Cross-host HOT_PREVIEW bytes (${statsAfterWrite.hotPreviewDiskBytes}) must stay <= $hotBudget",
+                statsAfterWrite.hotPreviewDiskBytes <= hotBudget
+            )
+
+            // Cold-start instance #3: reload every host's persisted index.enc from disk and verify
+            // Host A's index.enc persisted the eviction of /a/file1.bin while keeping /a/file2.bin.
+            val coldCache3 = LocalContentCache(
+                rootDir = h.contentDir,
+                crypto = h.crypto,
+                privacyConfig = h.privacyConfig,
+                currentHostEpochProvider = { h.activeHostEpoch.get() },
+                clockMs = { h.nowMs.get() }
+            )
+            val hostATag3 = h.hostTag("host_a")
+            val hostBTag3 = h.hostTag("host_b")
+            assertEquals(
+                "Evicted Host A entry must remain Miss after cold reload (dirty index persisted)",
+                CacheLookupResult.Miss,
+                coldCache3.lookup(hostATag3, "/a/file1.bin")
+            )
+            assertArrayEquals(payloadA2, coldCache3.readDecryptedBytes(hostATag3, "/a/file2.bin"))
+            assertArrayEquals(payloadB1, coldCache3.readDecryptedBytes(hostBTag3, "/b/file1.bin"))
+            assertTrue(coldCache3.stats().hotPreviewDiskBytes <= hotBudget)
+        } finally {
+            h.cleanup()
+        }
+    }
+
     // =========================================================================
     // T9 & T10: Privacy Modes, 5% Free Space Clamp, Sensitive Paths, Crypto-Shredding, Host Isolation
     // =========================================================================
@@ -565,6 +655,9 @@ class LocalCacheFoundationTest {
             val sensitiveSamples = listOf(
                 "/app/.env",
                 "/app/.env.production",
+                "/app/.envrc",
+                "/app/.env_local",
+                "/app/.env-prod",
                 "/home/u/.ssh/id_ed25519",
                 "/home/u/.ssh/id_rsa.pub",
                 "/certs/server.pem",

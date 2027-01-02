@@ -3,6 +3,7 @@ package io.qzz.ifly.agychat.cache
 import io.qzz.ifly.agychat.ConnectionMode
 import io.qzz.ifly.agychat.HostTag
 import io.qzz.ifly.agychat.data.AgyApiClient
+import io.qzz.ifly.agychat.data.ConditionalFileResponseMeta
 import io.qzz.ifly.agychat.data.ConditionalFileResult
 import io.qzz.ifly.agychat.data.HostProfile
 import io.qzz.ifly.agychat.data.ResumeMetaView
@@ -185,6 +186,70 @@ class HostCacheWiringTest {
             val req = recorded.get()
             assertNotNull(req)
             assertTrue(req!!.requestLine.contains("&thumb=360"))
+        }
+    }
+
+    @Test
+    fun fetchFileConditionalWithMeta_deliversParsedMetaBeforeReadingFirstBodyByte() {
+        val payload = ByteArray(256) { ((it * 7 + 3) and 0xFF).toByte() }
+        withSingleResponseServer(
+            responseWriter = { _, out ->
+                val header = buildString {
+                    append("HTTP/1.1 200 OK\r\n")
+                    append("Content-Type: image/jpeg; charset=binary\r\n")
+                    append("Content-Length: ${payload.size}\r\n")
+                    append("ETag: \"t1-360-meta123456\"\r\n")
+                    append("X-File-Mtime-Ms: 1735689800456\r\n")
+                    append("X-iFlyTerm-Thumb: 360\r\n")
+                    append("X-iFlyTerm-No-Cache: 1\r\n")
+                    append("Connection: close\r\n\r\n")
+                }
+                out.write(header.toByteArray(Charsets.ISO_8859_1))
+                out.write(payload)
+            }
+        ) { baseUrl, recorded ->
+            val api = newTestApiClient(baseUrl)
+            val metaBeforeFirstByte = AtomicReference<ConditionalFileResponseMeta?>(null)
+            val bodyOut = ByteArrayOutputStream()
+            val res = api.fetchFileConditionalWithMeta(
+                remotePath = "/photos/secret_thumb.jpg",
+                hostTag = HostTag("host_alpha_01", 1L),
+                thumbPx = 360
+            ) { input, meta ->
+                // Inspect response metadata BEFORE reading a single byte from input.
+                assertEquals("bodyOut must be empty before first read", 0, bodyOut.size())
+                metaBeforeFirstByte.set(meta)
+                val buf = ByteArray(64)
+                var total = 0L
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    bodyOut.write(buf, 0, n)
+                    total += n
+                }
+                total
+            }
+            val meta = metaBeforeFirstByte.get()
+            assertNotNull("sink must receive ConditionalFileResponseMeta before reading body", meta)
+            assertTrue(meta!!.noCache)
+            assertEquals("\"t1-360-meta123456\"", meta.etag)
+            assertEquals(1735689800456L, meta.mtimeMs)
+            assertEquals("image/jpeg", meta.contentType)
+            assertEquals(360, meta.thumbPx)
+            assertEquals(payload.size.toLong(), meta.contentLength)
+
+            assertTrue("Expected Ok but got $res", res is ConditionalFileResult.Ok)
+            val ok = res as ConditionalFileResult.Ok
+            assertTrue(ok.noCache)
+            assertEquals("\"t1-360-meta123456\"", ok.etag)
+            assertEquals(1735689800456L, ok.mtimeMs)
+            assertEquals("image/jpeg", ok.contentType)
+            assertEquals(360, ok.thumbPx)
+            assertEquals(payload.size.toLong(), ok.contentLength)
+            assertEquals(payload.size.toLong(), ok.writtenBytes)
+            assertFalse(ok.truncated)
+            assertArrayEquals(payload, bodyOut.toByteArray())
+            assertTrue(recorded.get()!!.requestLine.contains("&thumb=360"))
         }
     }
 

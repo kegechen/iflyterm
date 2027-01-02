@@ -11,6 +11,7 @@ import io.qzz.ifly.agychat.cache.CachePutResult
 import io.qzz.ifly.agychat.cache.CacheSensitivityGuard
 import io.qzz.ifly.agychat.cache.CacheVariant
 import io.qzz.ifly.agychat.cache.ContentCategory
+import io.qzz.ifly.agychat.data.ConditionalFileResponseMeta
 import io.qzz.ifly.agychat.data.ConditionalFileResult
 import io.qzz.ifly.agychat.data.DownloadTask
 import io.qzz.ifly.agychat.data.DownloadTaskStore
@@ -89,6 +90,111 @@ object InlineAudioCacheLogic {
     ): Boolean {
         if (noCacheHeader || truncated || isSensitive) return false
         return byteSize in 1L..maxBytes
+    }
+
+    enum class StreamSinkPlan {
+        /** Stream directly into encrypted LocalContentCache `.enc` blob via putStream (zero plaintext). */
+        STREAM_TO_ENCRYPTED_DISK,
+
+        /** Buffer in bounded RAM and persist to LocalContentCache (encrypted disk or RAM LRU). */
+        BUFFER_IN_MEMORY_AND_CACHE,
+
+        /** Buffer in bounded ephemeral RAM (<= 24 MiB) with ZERO disk/RAM cache persistence. */
+        BUFFER_IN_EPHEMERAL_MEMORY_NO_DISK,
+
+        /** Reject immediately without writing to disk (exceeds disk 50 MiB or memory 24 MiB cap). */
+        REJECT_EXCEEDS_LIMIT
+    }
+
+    /**
+     * Pure-JVM stream-entry routing decision executed as soon as HTTP response headers
+     * ([ConditionalFileResponseMeta]) arrive — before a single byte is written to disk.
+     * Guarantees `meta.noCache == true` or sensitive paths NEVER write `.enc` then delete.
+     */
+    fun decideStreamSinkPlan(
+        allowDisk: Boolean,
+        allowMemory: Boolean,
+        isSensitive: Boolean,
+        metaNoCache: Boolean,
+        contentLength: Long,
+        maxDiskBytes: Long = MAX_AUDIO_BYTES,
+        maxMemoryBytes: Long = MAX_EPHEMERAL_MEMORY_AUDIO_BYTES,
+        streamThresholdBytes: Long = IN_MEMORY_STREAM_THRESHOLD_BYTES
+    ): StreamSinkPlan {
+        if (metaNoCache || isSensitive) {
+            return if (contentLength > maxMemoryBytes) {
+                StreamSinkPlan.REJECT_EXCEEDS_LIMIT
+            } else {
+                StreamSinkPlan.BUFFER_IN_EPHEMERAL_MEMORY_NO_DISK
+            }
+        }
+        if (!allowDisk) {
+            if (contentLength > maxMemoryBytes) {
+                return StreamSinkPlan.REJECT_EXCEEDS_LIMIT
+            }
+            return if (allowMemory) {
+                StreamSinkPlan.BUFFER_IN_MEMORY_AND_CACHE
+            } else {
+                StreamSinkPlan.BUFFER_IN_EPHEMERAL_MEMORY_NO_DISK
+            }
+        }
+        if (contentLength > maxDiskBytes) {
+            return StreamSinkPlan.REJECT_EXCEEDS_LIMIT
+        }
+        return if (contentLength < 0L || contentLength > streamThresholdBytes) {
+            StreamSinkPlan.STREAM_TO_ENCRYPTED_DISK
+        } else {
+            StreamSinkPlan.BUFFER_IN_MEMORY_AND_CACHE
+        }
+    }
+
+    /**
+     * Counting + cancellation-aware [InputStream] wrapper that actively throws
+     * `IOException("Audio exceeds 50MB cache limit")` when streaming past [maxBytes], causing
+     * `LocalContentCache.putStream` to abort and delete the uncommitted `.enc` temp blob so
+     * truncated audio NEVER enters the `ORIG` bucket.
+     */
+    class SizeCappedAudioInputStream(
+        private val delegate: InputStream,
+        private val maxBytes: Long = MAX_AUDIO_BYTES,
+        private val onCancelCheck: (() -> Unit)? = null,
+        private val onExceeded: (() -> Unit)? = null
+    ) : InputStream() {
+        var bytesRead: Long = 0L
+            private set
+        var exceededLimit: Boolean = false
+            private set
+
+        override fun read(): Int {
+            onCancelCheck?.invoke()
+            val v = delegate.read()
+            if (v >= 0) {
+                bytesRead += 1L
+                if (bytesRead > maxBytes) {
+                    exceededLimit = true
+                    onExceeded?.invoke()
+                    throw IOException("Audio exceeds 50MB cache limit")
+                }
+            }
+            return v
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            onCancelCheck?.invoke()
+            if (len == 0) return 0
+            val n = delegate.read(b, off, len)
+            if (n > 0) {
+                bytesRead += n.toLong()
+                if (bytesRead > maxBytes) {
+                    exceededLimit = true
+                    onExceeded?.invoke()
+                    throw IOException("Audio exceeds 50MB cache limit")
+                }
+            }
+            return n
+        }
+
+        override fun close() = delegate.close()
     }
 
     fun shouldStopForHostEvent(activeKey: String, stoppedHostId: String?): Boolean {
@@ -453,41 +559,98 @@ class ChatInlineAudioPlayer(
             val cache = app.localContentCache
             val writeGuard = cache.captureWriteGuard(tag)
             var putResult: CachePutResult? = null
+            var revalCall: Call? = null
             val res = runCatching {
-                app.api.fetchFileConditional(
+                app.api.fetchFileConditionalWithMeta(
                     remotePath = remotePath,
                     hostTag = tag,
                     ifNoneMatch = staleHit.entry.etag.ifBlank { null },
                     thumbPx = 0,
-                    maxBytes = MAX_AUDIO_BYTES
-                ) { input, contentLength ->
+                    maxBytes = MAX_AUDIO_BYTES + 1L,
+                    onCallCreated = { call ->
+                        revalCall = call
+                        if (expectedGen != playGen.get()) {
+                            runCatching { call.cancel() }
+                        }
+                    }
+                ) { input: InputStream, meta: ConditionalFileResponseMeta ->
+                    if (expectedGen != playGen.get()) {
+                        runCatching { revalCall?.cancel() }
+                        throw CancellationException("audio_cancelled")
+                    }
                     val allowDisk = app.cachePrivacyConfig.isDiskAllowed(tag.hostId)
+                    val allowMemory = app.cachePrivacyConfig.isMemoryAllowed(tag.hostId)
                     val sensitive = CacheSensitivityGuard.isSensitivePath(remotePath)
-                    if (allowDisk && !sensitive) {
+
+                    // Immediately respect X-iFlyTerm-No-Cache / sensitive before touching disk.
+                    if (meta.noCache || sensitive) {
+                        cache.evictAllVariants(tag, remotePath)
+                        runCatching { revalCall?.cancel() }
+                        return@fetchFileConditionalWithMeta 0L
+                    }
+                    if (!allowMemory) {
+                        runCatching { revalCall?.cancel() }
+                        return@fetchFileConditionalWithMeta 0L
+                    }
+
+                    if (allowDisk) {
+                        if (meta.contentLength > MAX_AUDIO_BYTES) {
+                            runCatching { revalCall?.cancel() }
+                            throw IOException("Audio exceeds 50MB cache limit")
+                        }
+                        val guardedInput = InlineAudioCacheLogic.SizeCappedAudioInputStream(
+                            delegate = input,
+                            maxBytes = MAX_AUDIO_BYTES,
+                            onCancelCheck = {
+                                if (expectedGen != playGen.get()) {
+                                    runCatching { revalCall?.cancel() }
+                                    throw CancellationException("audio_cancelled")
+                                }
+                            },
+                            onExceeded = { runCatching { revalCall?.cancel() } }
+                        )
                         val r = cache.putStream(
                             hostTag = tag,
                             remotePath = remotePath,
-                            input = input,
-                            knownPlainSize = contentLength,
+                            input = guardedInput,
+                            knownPlainSize = meta.contentLength,
                             variant = CacheVariant.ORIG,
-                            expectedContentLength = contentLength,
+                            etag = meta.etag,
+                            remoteMtimeMs = meta.mtimeMs.coerceAtLeast(0L),
+                            contentType = meta.contentType,
+                            truncated = false,
+                            expectedContentLength = meta.contentLength,
+                            noCacheHeader = meta.noCache,
                             writeGuard = writeGuard
                         )
+                        if (expectedGen != playGen.get()) {
+                            throw CancellationException("audio_cancelled")
+                        }
+                        if (guardedInput.exceededLimit) {
+                            throw IOException("Audio exceeds 50MB cache limit")
+                        }
                         putResult = r
                         if (r is CachePutResult.Stored) r.entry.plainSize else -1L
                     } else {
                         val maxRam = InlineAudioCacheLogic.MAX_EPHEMERAL_MEMORY_AUDIO_BYTES
-                        val bytes = readCappedBytes(input, maxRam, expectedGen)
-                        if (!sensitive && app.cachePrivacyConfig.isMemoryAllowed(tag.hostId)) {
-                            putResult = cache.putBytes(
-                                hostTag = tag,
-                                remotePath = remotePath,
-                                bytes = bytes,
-                                variant = CacheVariant.ORIG,
-                                expectedContentLength = contentLength,
-                                writeGuard = writeGuard
-                            )
+                        if (meta.contentLength > maxRam) {
+                            runCatching { revalCall?.cancel() }
+                            throw IOException("Audio exceeds 24MB memory cache limit")
                         }
+                        val bytes = readCappedBytes(input, maxRam, expectedGen, revalCall)
+                        putResult = cache.putBytes(
+                            hostTag = tag,
+                            remotePath = remotePath,
+                            bytes = bytes,
+                            variant = CacheVariant.ORIG,
+                            etag = meta.etag,
+                            remoteMtimeMs = meta.mtimeMs.coerceAtLeast(0L),
+                            contentType = meta.contentType,
+                            truncated = false,
+                            expectedContentLength = meta.contentLength,
+                            noCacheHeader = false,
+                            writeGuard = writeGuard
+                        )
                         bytes.size.toLong()
                     }
                 }
@@ -631,8 +794,9 @@ class ChatInlineAudioPlayer(
             }
         }
 
-        // 3. Cache miss (or privacy disabled / sensitive): fetch conditionally and play via encrypted
-        //    MediaDataSource or in-memory ByteArrayMediaDataSource — NEVER writes plaintext to disk.
+        // 3. Cache miss (or privacy disabled / sensitive): fetch conditionally with header metadata
+        //    so `meta.noCache` is enforced BEFORE any disk write, and >50MB throws inside the stream
+        //    before `putStream` can commit a truncated ORIG blob. NEVER writes plaintext to disk.
         val allowMemory = privacy.isMemoryAllowed(tag.hostId)
         val allowDisk = privacy.isDiskAllowed(tag.hostId)
         val writeGuard = cache.captureWriteGuard(tag)
@@ -640,6 +804,7 @@ class ChatInlineAudioPlayer(
 
         var bufferedMemoryBytes: ByteArray? = null
         var streamedToEncryptedDisk = false
+        var abortErrorMessage: String? = null
         val maxCap = if (allowDisk && !sensitive) {
             MAX_AUDIO_BYTES
         } else {
@@ -647,12 +812,12 @@ class ChatInlineAudioPlayer(
         }
 
         try {
-            val res = app.api.fetchFileConditional(
+            val res = app.api.fetchFileConditionalWithMeta(
                 remotePath = remotePath,
                 hostTag = tag,
                 ifNoneMatch = null,
                 thumbPx = 0,
-                maxBytes = maxCap,
+                maxBytes = maxCap + 1L,
                 onCallCreated = { call ->
                     myCall = call
                     activeDownloadCall.set(call)
@@ -660,35 +825,95 @@ class ChatInlineAudioPlayer(
                         runCatching { call.cancel() }
                     }
                 }
-            ) { input, contentLength ->
+            ) { input: InputStream, meta: ConditionalFileResponseMeta ->
                 if (expectedGen != playGen.get()) {
                     throw CancellationException("audio_cancelled")
                 }
-                val streamDirectToEncrypted = allowDisk && !sensitive && (
-                    contentLength > InlineAudioCacheLogic.IN_MEMORY_STREAM_THRESHOLD_BYTES ||
-                        contentLength < 0L
-                    )
-                if (streamDirectToEncrypted) {
-                    val guardedInput = CancelAwareInputStream(input, expectedGen)
-                    val putRes = cache.putStream(
-                        hostTag = tag,
-                        remotePath = remotePath,
-                        input = guardedInput,
-                        knownPlainSize = contentLength,
-                        variant = CacheVariant.ORIG,
-                        expectedContentLength = contentLength,
-                        writeGuard = writeGuard
-                    )
-                    if (putRes is CachePutResult.Stored && putRes.source == CacheHitSource.DISK) {
-                        streamedToEncryptedDisk = true
-                        putRes.entry.plainSize
-                    } else {
-                        throw IOException("音频写入加密缓存失败")
+                if (meta.noCache || sensitive) {
+                    cache.evictAllVariants(tag, remotePath)
+                }
+
+                when (InlineAudioCacheLogic.decideStreamSinkPlan(
+                    allowDisk = allowDisk,
+                    allowMemory = allowMemory,
+                    isSensitive = sensitive,
+                    metaNoCache = meta.noCache,
+                    contentLength = meta.contentLength
+                )) {
+                    InlineAudioCacheLogic.StreamSinkPlan.REJECT_EXCEEDS_LIMIT -> {
+                        runCatching { myCall?.cancel() }
+                        val msg = if (meta.noCache || sensitive || !allowDisk) {
+                            "该音频禁止本地缓存且体积超过 24 MB，请下载后收听"
+                        } else {
+                            "音频超过 50 MB 上限，请下载后收听"
+                        }
+                        abortErrorMessage = msg
+                        throw IOException(
+                            if (meta.noCache || sensitive || !allowDisk) msg else "Audio exceeds 50MB cache limit"
+                        )
                     }
-                } else {
-                    val bytes = readCappedBytes(input, maxCap, expectedGen)
-                    bufferedMemoryBytes = bytes
-                    bytes.size.toLong()
+                    InlineAudioCacheLogic.StreamSinkPlan.STREAM_TO_ENCRYPTED_DISK -> {
+                        val guardedInput = InlineAudioCacheLogic.SizeCappedAudioInputStream(
+                            delegate = input,
+                            maxBytes = MAX_AUDIO_BYTES,
+                            onCancelCheck = {
+                                if (expectedGen != playGen.get()) {
+                                    runCatching { myCall?.cancel() }
+                                    throw CancellationException("audio_cancelled")
+                                }
+                            },
+                            onExceeded = { runCatching { myCall?.cancel() } }
+                        )
+                        val putRes = cache.putStream(
+                            hostTag = tag,
+                            remotePath = remotePath,
+                            input = guardedInput,
+                            knownPlainSize = meta.contentLength,
+                            variant = CacheVariant.ORIG,
+                            etag = meta.etag,
+                            remoteMtimeMs = meta.mtimeMs.coerceAtLeast(0L),
+                            contentType = meta.contentType,
+                            truncated = false,
+                            expectedContentLength = meta.contentLength,
+                            noCacheHeader = meta.noCache,
+                            writeGuard = writeGuard
+                        )
+                        if (expectedGen != playGen.get()) {
+                            throw CancellationException("audio_cancelled")
+                        }
+                        if (guardedInput.exceededLimit) {
+                            abortErrorMessage = "音频超过 50 MB 上限，请下载后收听"
+                            throw IOException("Audio exceeds 50MB cache limit")
+                        }
+                        if (putRes is CachePutResult.Stored && putRes.source == CacheHitSource.DISK) {
+                            streamedToEncryptedDisk = true
+                            putRes.entry.plainSize
+                        } else {
+                            throw IOException("音频写入加密缓存失败")
+                        }
+                    }
+                    InlineAudioCacheLogic.StreamSinkPlan.BUFFER_IN_MEMORY_AND_CACHE,
+                    InlineAudioCacheLogic.StreamSinkPlan.BUFFER_IN_EPHEMERAL_MEMORY_NO_DISK -> {
+                        val memCap = if (meta.noCache || sensitive || !allowDisk) {
+                            InlineAudioCacheLogic.MAX_EPHEMERAL_MEMORY_AUDIO_BYTES
+                        } else {
+                            MAX_AUDIO_BYTES
+                        }
+                        val bytes = try {
+                            readCappedBytes(input, memCap, expectedGen, myCall)
+                        } catch (ioe: IOException) {
+                            if (abortErrorMessage == null && ioe.message?.contains("上限") == true) {
+                                abortErrorMessage = if (meta.noCache || sensitive || !allowDisk) {
+                                    "该音频禁止本地缓存且体积超过 24 MB，请下载后收听"
+                                } else {
+                                    "音频超过 50 MB 上限，请下载后收听"
+                                }
+                            }
+                            throw ioe
+                        }
+                        bufferedMemoryBytes = bytes
+                        bytes.size.toLong()
+                    }
                 }
             }
 
@@ -708,7 +933,7 @@ class ChatInlineAudioPlayer(
                     if (streamedToEncryptedDisk) {
                         cache.evictAllVariants(tag, remotePath)
                     }
-                    throw IOException(res.message.ifBlank { "音频加载失败" })
+                    throw IOException(abortErrorMessage ?: res.message.ifBlank { "音频加载失败" })
                 }
                 is ConditionalFileResult.NotModified -> {
                     throw IOException("音频响应异常，请重试")
@@ -719,7 +944,7 @@ class ChatInlineAudioPlayer(
                             cache.evictAllVariants(tag, remotePath)
                         }
                         val capMb = (maxCap / (1024L * 1024L)).coerceAtLeast(1L)
-                        throw IOException("音频超过 ${capMb} MB 上限，请下载后收听")
+                        throw IOException(abortErrorMessage ?: "音频超过 ${capMb} MB 上限，请下载后收听")
                     }
 
                     if (streamedToEncryptedDisk) {
@@ -727,13 +952,6 @@ class ChatInlineAudioPlayer(
                             cache.evictAllVariants(tag, remotePath)
                             throw IOException("该音频禁止本地缓存且体积较大，请下载后收听")
                         }
-                        cache.markVerifiedNotModified(
-                            hostTag = tag,
-                            remotePath = remotePath,
-                            variant = CacheVariant.ORIG,
-                            newRemoteMtimeMs = res.mtimeMs,
-                            newEtag = res.etag
-                        )
                         val encDs = cache.openEncryptedMediaDataSource(tag, remotePath, CacheVariant.ORIG)
                             ?: throw IOException("无法打开加密音频流")
                         return ResolvedAudioSource.EncryptedOrRamDataSource(encDs) to null
@@ -786,13 +1004,18 @@ class ChatInlineAudioPlayer(
         }
     }
 
-    private fun readCappedBytes(input: InputStream, maxBytes: Long, expectedGen: Long): ByteArray {
+    private fun readCappedBytes(
+        input: InputStream,
+        maxBytes: Long,
+        expectedGen: Long,
+        activeCall: Call? = null
+    ): ByteArray {
         val baos = ByteArrayOutputStream(32 * 1024)
         val buf = ByteArray(32 * 1024)
         var total = 0L
         while (true) {
             if (expectedGen != playGen.get()) {
-                activeDownloadCall.get()?.cancel()
+                runCatching { (activeCall ?: activeDownloadCall.get())?.cancel() }
                 throw CancellationException("audio_cancelled")
             }
             val n = input.read(buf)
@@ -800,35 +1023,11 @@ class ChatInlineAudioPlayer(
             if (n == 0) continue
             total += n
             if (total > maxBytes) {
-                activeDownloadCall.get()?.cancel()
+                runCatching { (activeCall ?: activeDownloadCall.get())?.cancel() }
                 throw IOException("音频超过上限，请下载后收听")
             }
             baos.write(buf, 0, n)
         }
         return baos.toByteArray()
-    }
-
-    private inner class CancelAwareInputStream(
-        private val delegate: InputStream,
-        private val expectedGen: Long
-    ) : InputStream() {
-        override fun read(): Int {
-            checkActive()
-            return delegate.read()
-        }
-
-        override fun read(b: ByteArray, off: Int, len: Int): Int {
-            checkActive()
-            return delegate.read(b, off, len)
-        }
-
-        override fun close() = delegate.close()
-
-        private fun checkActive() {
-            if (expectedGen != playGen.get()) {
-                activeDownloadCall.get()?.cancel()
-                throw CancellationException("audio_cancelled")
-            }
-        }
     }
 }

@@ -495,7 +495,7 @@ class LocalContentCache(
         expectedContentLength: Long = bytes.size.toLong(),
         noCacheHeader: Boolean = false,
         responseThumbPx: Int? = null,
-        requireThumbHeaderForThumbVariant: Boolean = false,
+        requireThumbHeaderForThumbVariant: Boolean = true,
         writeGuard: CacheWriteGuard? = null
     ): CachePutResult {
         return putStream(
@@ -533,7 +533,7 @@ class LocalContentCache(
         expectedContentLength: Long = knownPlainSize,
         noCacheHeader: Boolean = false,
         responseThumbPx: Int? = null,
-        requireThumbHeaderForThumbVariant: Boolean = false,
+        requireThumbHeaderForThumbVariant: Boolean = true,
         writeGuard: CacheWriteGuard? = null
     ): CachePutResult {
         val hostId = hostTag.hostId
@@ -605,9 +605,11 @@ class LocalContentCache(
             return CachePutResult.Rejected("exceeds_max_disk_entry_size")
         }
 
-        // Ensure host directory index is loaded (and any pre-existing crash orphans swept) BEFORE
-        // creating/writing destFile so loadHostIndexFromDirLocked cannot delete our brand-new blob.
+        // Ensure all known host directory indices are loaded (and any pre-existing crash orphans
+        // swept) BEFORE creating/writing destFile so loadHostIndexFromDirLocked cannot delete our
+        // brand-new blob and cross-host quota enforcement sees every host's existing entries.
         synchronized(cacheLock) {
+            loadAllKnownHostDirsLocked()
             ensureHostLoadedLocked(hostId)
         }
 
@@ -677,6 +679,7 @@ class LocalContentCache(
             if (gateFail != null) {
                 gateFail
             } else {
+                loadAllKnownHostDirsLocked()
                 ensureHostLoadedLocked(hostId)
                 val mapKey = entryMapKey(hostId, cacheKey, variant)
                 val prev = diskIndex[mapKey]
@@ -686,8 +689,10 @@ class LocalContentCache(
                 diskIndex[mapKey] = newEntry
                 // Also remove any stale RAM copy for this key so disk version is authoritative.
                 removeRamEntryLocked(mapKey)
-                evictExpiredAndOverBudgetLocked(now)
-                persistHostIndexLocked(hostId)
+                val dirtyHosts = evictExpiredAndOverBudgetLocked(now)
+                for (dirtyHostId in (dirtyHosts + hostId)) {
+                    persistHostIndexLocked(dirtyHostId)
+                }
                 // Check if our brand-new entry was immediately evicted because budget < single blob.
                 if (diskIndex[mapKey]?.blobId != blobId) {
                     "evicted_immediately_over_budget"

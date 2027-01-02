@@ -33,6 +33,15 @@ data class DownloadedFileInfo(
     val totalBytes: Long
 )
 
+data class ConditionalFileResponseMeta(
+    val etag: String,
+    val mtimeMs: Long,
+    val noCache: Boolean,
+    val thumbPx: Int,
+    val contentType: String,
+    val contentLength: Long,
+)
+
 sealed class ConditionalFileResult {
     data class NotModified(
         val etag: String = "",
@@ -739,6 +748,33 @@ class AgyApiClient(
         onCallCreated: ((Call) -> Unit)? = null,
         sink: (input: InputStream, contentLength: Long) -> Long
     ): ConditionalFileResult {
+        return fetchFileConditionalWithMeta(
+            remotePath = remotePath,
+            hostTag = hostTag,
+            ifNoneMatch = ifNoneMatch,
+            thumbPx = thumbPx,
+            maxBytes = maxBytes,
+            onCallCreated = onCallCreated
+        ) { input, meta ->
+            sink(input, meta.contentLength)
+        }
+    }
+
+    /**
+     * Conditional file fetch exposing parsed response headers ([ConditionalFileResponseMeta]) to
+     * [sink] BEFORE reading the first response body byte so streaming callers can inspect
+     * `X-iFlyTerm-No-Cache` / `X-iFlyTerm-Thumb` / `ETag` / `Content-Length` fail-closed before
+     * touching encrypted disk cache.
+     */
+    fun fetchFileConditionalWithMeta(
+        remotePath: String,
+        hostTag: HostTag,
+        ifNoneMatch: String? = null,
+        thumbPx: Int = 0,
+        maxBytes: Long = Long.MAX_VALUE,
+        onCallCreated: ((Call) -> Unit)? = null,
+        sink: (input: InputStream, meta: ConditionalFileResponseMeta) -> Long,
+    ): ConditionalFileResult {
         val base = try {
             requireBaseUrl()
         } catch (t: Throwable) {
@@ -800,6 +836,14 @@ class AgyApiClient(
                             ?.trim()
                             ?.toIntOrNull()
                             ?.takeIf { it > 0 } ?: 0
+                        val meta = ConditionalFileResponseMeta(
+                            etag = respEtag,
+                            mtimeMs = respMtimeMs,
+                            noCache = noCache,
+                            thumbPx = respThumbPx,
+                            contentType = contentType,
+                            contentLength = contentLength,
+                        )
                         val effectiveMaxBytes = if (maxBytes <= 0L) Long.MAX_VALUE else maxBytes
 
                         val counting = BoundedCountingInputStream(
@@ -812,7 +856,7 @@ class AgyApiClient(
                         var earlyConsumerStop = false
                         try {
                             counting.use { stream ->
-                                val sinkWritten = sink(stream, contentLength)
+                                val sinkWritten = sink(stream, meta)
                                 writtenBytes = if (sinkWritten >= 0L) sinkWritten else stream.bytesRead
                                 if (!stream.hitMaxCap && contentLength < 0L && !stream.sawEof) {
                                     earlyConsumerStop = stream.hasUnreadData()

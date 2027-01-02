@@ -624,7 +624,7 @@ object CacheSensitivityGuard {
     )
 
     private val SENSITIVE_PREFIXES = listOf(
-        ".env.",
+        ".env",
         "id_rsa",
         "id_ed25519",
         "id_ecdsa",

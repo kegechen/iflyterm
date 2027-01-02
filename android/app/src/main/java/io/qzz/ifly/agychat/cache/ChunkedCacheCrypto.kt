@@ -895,12 +895,16 @@ class ChunkedCacheCrypto(
         val dekBytes = ByteArray(DEK_BYTES).also { rng.nextBytes(it) }
         try {
             val wrapCipher = Cipher.getInstance(AES_GCM)
-            try {
-                // Android Keystore with setRandomizedEncryptionRequired(true) supplies IV itself.
+            if (kek is SecretKeySpec) {
+                // Pure-JVM software KEK (unit tests): supply explicit 12-byte GCM IV.
+                val explicitIv = ByteArray(GCM_IV_BYTES).also { rng.nextBytes(it) }
+                wrapCipher.init(Cipher.ENCRYPT_MODE, kek, GCMParameterSpec(GCM_TAG_BITS, explicitIv))
+            } else {
+                // Android Keystore KEK with setRandomizedEncryptionRequired(true) supplies IV itself.
+                // Never catch-and-fallback with an explicit IV here: doing so would mask
+                // KeyPermanentlyInvalidatedException / InvalidKeyException / ProviderException
+                // behind InvalidAlgorithmParameterException and block Fail-Closed recovery.
                 wrapCipher.init(Cipher.ENCRYPT_MODE, kek)
-            } catch (_: Throwable) {
-                val fallbackIv = ByteArray(GCM_IV_BYTES).also { rng.nextBytes(it) }
-                wrapCipher.init(Cipher.ENCRYPT_MODE, kek, GCMParameterSpec(GCM_TAG_BITS, fallbackIv))
             }
             val kekIv = wrapCipher.iv ?: throw IOException("KEK wrap IV unavailable")
             if (kekIv.size != GCM_IV_BYTES) {
