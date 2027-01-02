@@ -141,7 +141,8 @@ data class VoiceMainReplyEvent(
     val fromVoiceDispatch: Boolean,
     val hasDecision: Boolean,
     val hasMoreDetails: Boolean,
-    val spokenSummary: String
+    val spokenSummary: String,
+    val source: String = ""
 )
 
 data class VoiceAuthOption(
@@ -3670,7 +3671,8 @@ class AgyApiClient(
                                                     fromVoiceDispatch = obj.optBoolean("from_voice_dispatch", false),
                                                     hasDecision = obj.optBoolean("has_decision", false),
                                                     hasMoreDetails = obj.optBoolean("has_more_details", false),
-                                                    spokenSummary = summary
+                                                    spokenSummary = summary,
+                                                    source = obj.optString("source", "").trim()
                                                 )
                                             )
                                         }

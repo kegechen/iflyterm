@@ -248,6 +248,7 @@ class VoiceSessionService : Service() {
         const val EXTRA_FOCUS_TITLE = "focus_title"
         const val EXTRA_ENQUEUE_IF_BUSY = "enqueue_if_busy"
         const val EXTRA_ANNOUNCE_TEXT = "announce_text"
+        const val EXTRA_ANNOUNCE_EVENT_TYPE = "announce_event_type"
         const val EXTRA_AUDIO_ROUTE = "audio_route"
         const val ROUTE_BLUETOOTH = "bluetooth"
         const val ROUTE_WIRED = "wired"
@@ -318,6 +319,9 @@ class VoiceSessionService : Service() {
             }
             sendCommand(context, ACTION_ANNOUNCE_EVENT) {
                 putExtra(EXTRA_ANNOUNCE_TEXT, spoken)
+                putExtra(EXTRA_FOCUS_WT_PID, wtPid)
+                putExtra(EXTRA_FOCUS_CONV_ID, conversationId)
+                putExtra(EXTRA_ANNOUNCE_EVENT_TYPE, event)
             }
         }
 
@@ -1172,6 +1176,7 @@ class VoiceSessionService : Service() {
                 // and stop current TTS playback so phone calls are never disrupted.
                 audioFocusLost = true
                 stopPlaybackOnly()
+                recoverStuckSpeakingPhaseIfIdle("audio_focus_loss")
                 audioManager?.let { am ->
                     runCatching {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -1185,10 +1190,25 @@ class VoiceSessionService : Service() {
                 audioFocusLost = false
                 if (_state.value.running && !stopping.get() && !hangingUp.get()) {
                     applyAudioOutputRoute()
-                    drainNextPendingPushIfIdle()
+                    recoverStuckSpeakingPhaseIfIdle("audio_focus_gain")
+                    tryDrainOrScheduleProactivePush()
                 }
             }
         }
+    }
+
+    private fun monotonicNowMs(): Long = android.os.SystemClock.elapsedRealtime()
+
+    private fun Phase.toGatePhase(): ProactivePushIdleGate.GatePhase = when (this) {
+        Phase.IDLE -> ProactivePushIdleGate.GatePhase.IDLE
+        Phase.INITIALIZING -> ProactivePushIdleGate.GatePhase.INITIALIZING
+        Phase.LISTENING -> ProactivePushIdleGate.GatePhase.LISTENING
+        Phase.BUFFERING_SEND -> ProactivePushIdleGate.GatePhase.BUFFERING_SEND
+        Phase.THINKING -> ProactivePushIdleGate.GatePhase.THINKING
+        Phase.SPEAKING -> ProactivePushIdleGate.GatePhase.SPEAKING
+        Phase.HANGING_UP -> ProactivePushIdleGate.GatePhase.HANGING_UP
+        Phase.PAUSED -> ProactivePushIdleGate.GatePhase.PAUSED
+        Phase.ERROR -> ProactivePushIdleGate.GatePhase.ERROR
     }
 
     @Volatile
@@ -1202,8 +1222,25 @@ class VoiceSessionService : Service() {
     private var pushStreamConnected: Boolean = false
     private val pushQueueLock = Any()
     private var pushBroadcastInFlight: Boolean = false
-    private val announcedPushKeys = LinkedHashSet<String>()
-    private val pendingPushQueue = ArrayDeque<VoiceMainReplyEvent>()
+    private val pushSlotGen = AtomicLong(0L)
+    private val sessionBindGen = AtomicLong(0L)
+    private var proactivePushTimerJob: Job? = null
+    private val proactivePushGate = ProactivePushIdleGate(
+        nowMs = { android.os.SystemClock.elapsedRealtime() }
+    )
+
+    internal fun updateProactivePushConfig(
+        idleGateMs: Long = proactivePushGate.idleGateMs,
+        proactivePushEnabled: Boolean = proactivePushGate.proactivePushEnabled
+    ) {
+        synchronized(pushQueueLock) {
+            proactivePushGate.updateBehaviorConfig(
+                idleGateMs = idleGateMs,
+                proactivePushEnabled = proactivePushEnabled
+            )
+        }
+        tryDrainOrScheduleProactivePush()
+    }
     private var revokeCountdownJob: Job? = null
     private var hotwordsRefreshJob: Job? = null
     @Volatile
@@ -1477,14 +1514,17 @@ class VoiceSessionService : Service() {
             }
             ACTION_CANCEL_DISPATCH -> {
                 cancelPendingDispatch("已取消派发草稿")
-                drainNextPendingPushIfIdle()
+                tryDrainOrScheduleProactivePush()
             }
             ACTION_RETRY_FAILED_TURN -> retryLastFailedTurn()
             ACTION_HARDWARE_DOUBLE_TAP -> handleHardwareDoubleTap()
             ACTION_ANNOUNCE_EVENT -> {
                 val spoken = intent.getStringExtra(EXTRA_ANNOUNCE_TEXT).orEmpty().trim()
                 if (spoken.isNotEmpty()) {
-                    handleAnnounceEvent(spoken)
+                    val evWtPid = intent.getLongExtra(EXTRA_FOCUS_WT_PID, 0L).let { if (it > 0L) it else focusWtPid }
+                    val evConvId = intent.getStringExtra(EXTRA_FOCUS_CONV_ID).orEmpty().ifBlank { focusConvId }
+                    val evType = intent.getStringExtra(EXTRA_ANNOUNCE_EVENT_TYPE).orEmpty().ifBlank { "event" }
+                    handleAnnounceEvent(spoken, evWtPid, evConvId, evType)
                 }
             }
         }
@@ -1594,9 +1634,12 @@ class VoiceSessionService : Service() {
                 pendingPushPerfByTrace.clear()
                 resetUtterancePerfCounters()
                 synchronized(pushQueueLock) {
+                    sessionBindGen.incrementAndGet()
+                    proactivePushTimerJob?.cancel()
+                    proactivePushTimerJob = null
+                    pushSlotGen.incrementAndGet()
                     pushBroadcastInFlight = false
-                    announcedPushKeys.clear()
-                    pendingPushQueue.clear()
+                    proactivePushGate.resetForSessionSwitch(monotonicNowMs())
                 }
                 listeningFilter.clearConsecutiveIgnores()
                 svResetPending.set(true)
@@ -1655,6 +1698,14 @@ class VoiceSessionService : Service() {
         }
         stopping.set(false)
         micMutedFlag = false
+        synchronized(pushQueueLock) {
+            sessionBindGen.incrementAndGet()
+            proactivePushTimerJob?.cancel()
+            proactivePushTimerJob = null
+            pushSlotGen.incrementAndGet()
+            pushBroadcastInFlight = false
+            proactivePushGate.resetForSessionSwitch(monotonicNowMs())
+        }
         resetAssistantTurnTracking(clearPendingInterrupted = true)
         listeningFilter.onCallEnded()
         ignoreTonePlayer.resetForNewCall()
@@ -1794,7 +1845,7 @@ class VoiceSessionService : Service() {
                 updateNotification("聆听中 · 麦克风收音中")
                 startVoicePushStream()
                 val curSt = _state.value
-                val pushInFlight = synchronized(pushQueueLock) { pushBroadcastInFlight || pendingPushQueue.isNotEmpty() }
+                val pushInFlight = synchronized(pushQueueLock) { pushBroadcastInFlight || proactivePushGate.hasPendingItems() }
                 if (curSt.running && curSt.phase == Phase.LISTENING &&
                     !micMutedFlag && !audioFocusLost && !stopping.get() && !hangingUp.get() &&
                     latestPartial.isBlank() && !pushInFlight
@@ -1812,17 +1863,17 @@ class VoiceSessionService : Service() {
                                 st
                             }
                         }
-                        if (!speakQuickPrompt(greeting)) {
+                        if (!speakQuickPrompt(greeting, ProactivePushIdleGate.ActiveSpeechOrigin.GREETING)) {
                             if (!stopping.get() && !hangingUp.get() && _state.value.phase == Phase.SPEAKING) {
                                 updateState { it.copy(phase = Phase.LISTENING, statusHint = statusHint) }
                             }
-                            drainNextPendingPushIfIdle()
+                            tryDrainOrScheduleProactivePush()
                         }
                     } else {
-                        drainNextPendingPushIfIdle()
+                        tryDrainOrScheduleProactivePush()
                     }
                 } else {
-                    drainNextPendingPushIfIdle()
+                    tryDrainOrScheduleProactivePush()
                 }
             } catch (t: Throwable) {
                 if (!isActive || stopping.get()) {
@@ -1991,7 +2042,7 @@ class VoiceSessionService : Service() {
             }
             updateNotification(notifHint)
             if (settledListening) {
-                drainNextPendingPushIfIdle()
+                tryDrainOrScheduleProactivePush()
             }
         } else {
             // Strict unmute ordering (P1-2): stop any active reminder TTS + arm 250ms echo guard.
@@ -2041,7 +2092,7 @@ class VoiceSessionService : Service() {
             micMutedFlag = false
             updateNotification(notifText)
             if (interruptedMutedReminder && !preserveSpeechFlush && settledListening) {
-                drainNextPendingPushIfIdle()
+                tryDrainOrScheduleProactivePush()
             }
         }
     }
@@ -2126,7 +2177,7 @@ class VoiceSessionService : Service() {
                 if (cur.running && micMutedFlag && mutedSpeechReminderEnabled &&
                     !stopping.get() && !hangingUp.get() && !audioFocusLost &&
                     cur.phase == Phase.LISTENING &&
-                    !pushBroadcastInFlight && pendingPushQueue.isEmpty() &&
+                    !pushBroadcastInFlight && !proactivePushGate.hasPendingItems() &&
                     nowCheck >= echoGuardUntilMs &&
                     c < MUTED_SPEECH_MAX_VOICE_REMINDERS_PER_MUTE &&
                     nowCheck - lv >= MUTED_SPEECH_VOICE_COOLDOWN_MS
@@ -2153,7 +2204,10 @@ class VoiceSessionService : Service() {
                 }
             }
             if (!transitioned) return@launch
-            val queued = speakQuickPrompt(MUTED_SPEECH_PROMPT_TEXT)
+            val queued = speakQuickPrompt(
+                MUTED_SPEECH_PROMPT_TEXT,
+                ProactivePushIdleGate.ActiveSpeechOrigin.SYSTEM_REMINDER
+            )
             DiagLogStore.log(
                 "Voice",
                 "muted speech reminder spoken=#${mutedSpeechVoiceCount.get()} queued=$queued"
@@ -2168,33 +2222,37 @@ class VoiceSessionService : Service() {
                             statusHint = if (it.micMuted) MUTED_SPEECH_BANNER_HINT else "聆听中..."
                         )
                     }
-                    drainNextPendingPushIfIdle()
+                    tryDrainOrScheduleProactivePush()
                 }
             }
         }
     }
 
-    private fun handleAnnounceEvent(spoken: String) {
+    private fun handleAnnounceEvent(
+        spoken: String,
+        wtPid: Long,
+        conversationId: String,
+        eventType: String
+    ) {
         if (hangingUp.get() || stopping.get() || !_state.value.running || audioFocusLost) return
         // When the PC server's active /api/voice/events push channel is connected, it delivers
         // rich 2-3 sentence spoken summaries directly; skip generic canned SessionNotifier lines to avoid double-speaking.
         if (pushStreamConnected) return
-        val cur = _state.value.phase
-        // Never interrupt an active dialogue turn OR cut off the user mid-utterance;
-        // proactively speak when idle/listening (including when uplink mic is muted!).
-        if (cur != Phase.LISTENING && cur != Phase.PAUSED) return
-        if (hasPendingMuteFlush()) return
-        if (!micMutedFlag && latestPartial.isNotBlank()) return
-        lastVoiceActivityAtMs = System.currentTimeMillis()
-        appendEntry("assistant", spoken)
-        updateState {
-            it.copy(
-                phase = Phase.SPEAKING,
-                statusHint = if (micMutedFlag) "主动汇报（麦已静音）" else "主动汇报中..."
-            )
-        }
-        updateNotification(if (micMutedFlag) "主动汇报（麦已静音）" else "主动汇报中...")
-        speakQuickPrompt(spoken)
+        val bucket = monotonicNowMs() / 15_000L
+        val fallbackEvent = VoiceMainReplyEvent(
+            messageKey = "notifier:$wtPid:$conversationId:$eventType:$bucket",
+            traceId = "",
+            wtPid = wtPid,
+            conversationId = conversationId,
+            runState = eventType,
+            stateReason = "",
+            fromVoiceDispatch = false,
+            hasDecision = eventType == "needs_review",
+            hasMoreDetails = false,
+            spokenSummary = spoken,
+            source = ProactivePushIdleGate.SOURCE_MAIN_SESSION_FALLBACK
+        )
+        handleIncomingMainReplyPush(fallbackEvent)
     }
 
     private fun startVoicePushStream(backoffMs: Long = 0L) {
@@ -2227,6 +2285,15 @@ class VoiceSessionService : Service() {
                             if (gen != pushStreamGen.get() || stopping.get() || hangingUp.get() || voiceSessionId != sid) return
                             everConnected.set(true)
                             pushStreamConnected = true
+                            val clearedFallback = synchronized(pushQueueLock) {
+                                proactivePushGate.onPushStreamReconnected()
+                            }
+                            if (clearedFallback > 0) {
+                                DiagLogStore.log(
+                                    "Voice",
+                                    "push SSE onReady cleared $clearedFallback stale fallback announcements"
+                                )
+                            }
                             sse404RebuildAttempts.set(0)
                             val hadOfflineDraft = hasOfflineRecordedDraft.getAndSet(false)
                             updateState {
@@ -2546,6 +2613,7 @@ class VoiceSessionService : Service() {
 
     private fun handlePttHoldStart() {
         lastVoiceActivityAtMs = System.currentTimeMillis()
+        proactivePushGate.markDialogActivity(monotonicNowMs())
         if (!_state.value.running || stopping.get()) return
         if (micMutedFlag) {
             handleUnmuteMicOnly()
@@ -2591,6 +2659,7 @@ class VoiceSessionService : Service() {
 
     private fun handlePttHoldEnd() {
         lastVoiceActivityAtMs = System.currentTimeMillis()
+        proactivePushGate.markDialogActivity(monotonicNowMs())
         pttWatchdogJob?.cancel()
         pttWatchdogJob = null
         if (!pttHoldingFlag) return
@@ -2706,88 +2775,244 @@ class VoiceSessionService : Service() {
         }
     }
 
-    private fun handleIncomingMainReplyPush(event: VoiceMainReplyEvent) {
-        val shouldSpeakNow = synchronized(pushQueueLock) {
-            if (event.messageKey in announcedPushKeys) {
-                return
-            }
-            while (announcedPushKeys.size >= 64) {
-                val oldest = announcedPushKeys.iterator()
-                if (oldest.hasNext()) {
-                    oldest.next()
-                    oldest.remove()
-                } else {
-                    break
-                }
-            }
-            announcedPushKeys.add(event.messageKey)
-            val st = _state.value
-            val idle = st.running &&
-                !stopping.get() &&
-                !hangingUp.get() &&
-                !audioFocusLost &&
-                !pushBroadcastInFlight &&
-                !hasPendingMuteFlush() &&
-                (st.phase == Phase.LISTENING || st.phase == Phase.PAUSED) &&
-                (micMutedFlag || latestPartial.isBlank())
-            if (!idle) {
-                if (pendingPushQueue.size >= 4) pendingPushQueue.removeFirst()
-                pendingPushQueue.addLast(event)
-                false
-            } else {
-                // Atomically reserve playback slot under pushQueueLock to prevent TOCTOU double-broadcast.
-                pushBroadcastInFlight = true
-                true
-            }
-        }
-        if (shouldSpeakNow) {
-            speakMainReplyPush(event)
-        }
+    private fun buildProactiveGateSnapshotLocked(
+        isDirectMainSyncReply: Boolean
+    ): ProactivePushIdleGate.DialogActivitySnapshot {
+        val st = _state.value
+        return ProactivePushIdleGate.DialogActivitySnapshot(
+            running = st.running,
+            stopping = stopping.get(),
+            hangingUp = hangingUp.get(),
+            audioFocusLost = audioFocusLost,
+            pushBroadcastInFlight = pushBroadcastInFlight,
+            phase = st.phase.toGatePhase(),
+            pttHolding = pttHoldingFlag,
+            hasPendingMuteFlush = hasPendingMuteFlush(),
+            micMuted = micMutedFlag,
+            latestPartial = latestPartial,
+            lastVadSpeechAtMs = proactivePushGate.lastVadSpeechAtMs,
+            hasActiveDialogTurn = !sseTurnDone.get() || activeSseCall != null,
+            ttsPendingUtterances = ttsPendingUtterances.get(),
+            revokeCountdownMs = st.revokeCountdownMs,
+            confirmingDispatch = confirmingDispatchId.get() != null,
+            lastDialogActivityAtMs = proactivePushGate.lastDialogActivityAtMs,
+            lastProactivePushEndedAtMs = proactivePushGate.lastProactivePushEndedAtMs,
+            isDirectMainSyncReply = isDirectMainSyncReply
+        )
     }
 
-    private fun drainNextPendingPushIfIdle(): Boolean {
-        val next = synchronized(pushQueueLock) {
-            val st = _state.value
-            val idle = st.running &&
-                !stopping.get() &&
-                !hangingUp.get() &&
-                !audioFocusLost &&
-                !pushBroadcastInFlight &&
-                !hasPendingMuteFlush() &&
-                (st.phase == Phase.LISTENING || st.phase == Phase.PAUSED) &&
-                (micMutedFlag || latestPartial.isBlank())
-            if (!idle || pendingPushQueue.isEmpty()) {
-                null
-            } else {
-                pushBroadcastInFlight = true
-                pendingPushQueue.removeFirst()
+    private fun handleIncomingMainReplyPush(event: VoiceMainReplyEvent) {
+        val enqueueResult = synchronized(pushQueueLock) {
+            proactivePushGate.enqueue(
+                event = event,
+                sessionGen = sessionBindGen.get(),
+                currentEngineMode = VoiceModelPluginStore.getEngineMode(this),
+                pushStreamConnected = pushStreamConnected,
+                now = monotonicNowMs()
+            )
+        }
+        if (enqueueResult.expiredDroppedCount > 0) {
+            DiagLogStore.log(
+                "Voice",
+                "proactive push expired on enqueue count=${enqueueResult.expiredDroppedCount}"
+            )
+        }
+        if (enqueueResult.duplicate ||
+            enqueueResult.droppedForDisabled ||
+            enqueueResult.droppedFallbackWhileConnected
+        ) {
+            if (event.traceId.isNotBlank()) {
+                pendingPushPerfByTrace.remove(event.traceId)?.discardWithoutReporting()
             }
-        } ?: return false
-        speakMainReplyPush(next)
+            return
+        }
+        tryDrainOrScheduleProactivePush()
+    }
+
+    private fun tryDrainOrScheduleProactivePush(): Boolean {
+        var itemToSpeak: ProactivePushIdleGate.QueuedProactivePush? = null
+        var reservedSlotGen = 0L
+        var expiredDropped = 0
+        var staleDropped = 0
+
+        synchronized(pushQueueLock) {
+            val nowMono = monotonicNowMs()
+            val curSessionGen = sessionBindGen.get()
+            val curEngineMode = VoiceModelPluginStore.getEngineMode(this)
+            val peekRes = proactivePushGate.pruneAndPeekNext(
+                currentSessionGen = curSessionGen,
+                focusWtPid = focusWtPid,
+                currentEngineMode = curEngineMode,
+                pushStreamConnected = pushStreamConnected,
+                now = nowMono
+            )
+            expiredDropped = peekRes.expiredCount
+            staleDropped = peekRes.staleOrFallbackDroppedCount
+            val candidate = peekRes.candidate
+            if (candidate == null) {
+                proactivePushTimerJob?.cancel()
+                proactivePushTimerJob = null
+            } else {
+                val isDirectMain = ProactivePushIdleGate.isDirectMainSyncReply(candidate.event, curEngineMode)
+                val snapshot = buildProactiveGateSnapshotLocked(isDirectMainSyncReply = isDirectMain)
+                when (val decision = proactivePushGate.evaluateGate(snapshot, nowMono)) {
+                    is ProactivePushIdleGate.GateDecision.AllowNow -> {
+                        // Atomically claim playback slot under pushQueueLock to prevent TOCTOU double-broadcast.
+                        proactivePushGate.removeQueued(candidate)
+                        proactivePushTimerJob?.cancel()
+                        proactivePushTimerJob = null
+                        reservedSlotGen = pushSlotGen.incrementAndGet()
+                        pushBroadcastInFlight = true
+                        proactivePushGate.setActiveSpeechOrigin(ProactivePushIdleGate.ActiveSpeechOrigin.PROACTIVE_PUSH)
+                        updateState { cur ->
+                            if (cur.phase == Phase.LISTENING || cur.phase == Phase.PAUSED) {
+                                cur.copy(phase = Phase.SPEAKING)
+                            } else {
+                                cur
+                            }
+                        }
+                        itemToSpeak = candidate
+                    }
+                    is ProactivePushIdleGate.GateDecision.Suppress -> {
+                        val delayMs = decision.retryAfterMs.coerceAtLeast(50L)
+                        proactivePushTimerJob?.cancel()
+                        proactivePushTimerJob = serviceScope.launch(Dispatchers.IO) {
+                            delay(delayMs)
+                            if (!isActive || stopping.get() || hangingUp.get() || !_state.value.running) {
+                                return@launch
+                            }
+                            if (curSessionGen != sessionBindGen.get()) {
+                                return@launch
+                            }
+                            tryDrainOrScheduleProactivePush()
+                        }
+                    }
+                    is ProactivePushIdleGate.GateDecision.DropDisabled -> {
+                        proactivePushGate.removeQueued(candidate)
+                        proactivePushTimerJob?.cancel()
+                        proactivePushTimerJob = null
+                    }
+                }
+            }
+        }
+
+        if (expiredDropped > 0 || staleDropped > 0) {
+            DiagLogStore.log(
+                "Voice",
+                "proactive push pruned expired=$expiredDropped stale=$staleDropped"
+            )
+        }
+
+        val ready = itemToSpeak ?: return false
+        speakMainReplyPush(ready, reservedSlotGen)
         return true
     }
 
     private fun clearPushBroadcastInFlight() {
         synchronized(pushQueueLock) {
             pushBroadcastInFlight = false
+            pushSlotGen.incrementAndGet()
+            if (proactivePushGate.activeSpeechOrigin == ProactivePushIdleGate.ActiveSpeechOrigin.PROACTIVE_PUSH) {
+                proactivePushGate.setActiveSpeechOrigin(ProactivePushIdleGate.ActiveSpeechOrigin.NONE)
+            }
         }
     }
 
-    private fun speakMainReplyPush(event: VoiceMainReplyEvent) {
+    private fun releasePushSlotIfOwned(slotGen: Long) {
+        synchronized(pushQueueLock) {
+            if (pushSlotGen.get() == slotGen) {
+                pushBroadcastInFlight = false
+                pushSlotGen.incrementAndGet()
+                if (proactivePushGate.activeSpeechOrigin == ProactivePushIdleGate.ActiveSpeechOrigin.PROACTIVE_PUSH) {
+                    proactivePushGate.setActiveSpeechOrigin(ProactivePushIdleGate.ActiveSpeechOrigin.NONE)
+                }
+            }
+        }
+    }
+
+    /**
+     * Safely recovers from a stranded [Phase.SPEAKING] / [Phase.THINKING] state (e.g. when
+     * `AUDIOFOCUS_LOSS` or a generation race aborts [speakMainReplyPush] or an in-flight SSE turn
+     * before any TTS drains) strictly when no dialog turn, proactive push slot, or pending TTS
+     * utterance remains active.
+     */
+    private fun recoverStuckSpeakingPhaseIfIdle(reason: String) {
+        var recovered = false
+        var prevPhase = Phase.SPEAKING
+        var targetPhase = Phase.LISTENING
+        synchronized(pushQueueLock) {
+            val curPhase = _state.value.phase
+            val isStuckActivePhase = curPhase == Phase.SPEAKING || curPhase == Phase.THINKING
+            if (!stopping.get() &&
+                !hangingUp.get() &&
+                _state.value.running &&
+                isStuckActivePhase &&
+                !pushBroadcastInFlight &&
+                sseTurnDone.get() &&
+                activeSseCall == null &&
+                ttsPendingUtterances.get() == 0
+            ) {
+                val muted = micMutedFlag
+                targetPhase = if (muted) Phase.PAUSED else Phase.LISTENING
+                val fallbackHint = if (muted) "麦已静音 · 持续播报主会话新回复" else "聆听中..."
+                proactivePushGate.setActiveSpeechOrigin(ProactivePushIdleGate.ActiveSpeechOrigin.NONE)
+                updateState { cur ->
+                    val stillStuck = cur.phase == Phase.SPEAKING || cur.phase == Phase.THINKING
+                    if (!stillStuck || !cur.running || stopping.get() || hangingUp.get()) {
+                        cur
+                    } else {
+                        prevPhase = cur.phase
+                        recovered = true
+                        cur.copy(
+                            phase = targetPhase,
+                            livePartialText = "",
+                            commitBufferProgress = 0f,
+                            statusHint = fallbackHint
+                        )
+                    }
+                }
+            }
+        }
+        if (recovered) {
+            DiagLogStore.log(
+                "Voice",
+                "recovered stuck $prevPhase phase -> $targetPhase reason=$reason micMuted=$micMutedFlag"
+            )
+            updateNotification(
+                if (micMutedFlag) "麦已静音 · 持续播报主会话新回复" else "聆听中 · 麦克风收音中"
+            )
+        }
+    }
+
+    private fun speakMainReplyPush(
+        queued: ProactivePushIdleGate.QueuedProactivePush,
+        slotGen: Long
+    ) {
+        val event = queued.event
         val removedPushPerf = if (event.traceId.isNotBlank()) {
             pendingPushPerfByTrace.remove(event.traceId)
         } else {
             null
         }
-        if (hangingUp.get() || stopping.get() || !_state.value.running || audioFocusLost) {
+        if (slotGen != pushSlotGen.get() ||
+            queued.sessionGen != sessionBindGen.get() ||
+            hangingUp.get() || stopping.get() || !_state.value.running || audioFocusLost
+        ) {
             removedPushPerf?.finishAndReport("cancelled")
-            clearPushBroadcastInFlight()
+            releasePushSlotIfOwned(slotGen)
+            recoverStuckSpeakingPhaseIfIdle("push_entry_abort")
             return
         }
-        val summary = event.spokenSummary.trim()
+        val summary = proactivePushGate.formatSpokenSummary(
+            item = queued,
+            currentEngineMode = VoiceModelPluginStore.getEngineMode(this)
+        )
         if (summary.isEmpty()) {
             removedPushPerf?.finishAndReport("cancelled")
-            clearPushBroadcastInFlight()
+            releasePushSlotIfOwned(slotGen)
+            if (_state.value.phase == Phase.SPEAKING) {
+                enterListeningAfterTurn()
+            }
             return
         }
         lastVoiceActivityAtMs = System.currentTimeMillis()
@@ -2803,13 +3028,31 @@ class VoiceSessionService : Service() {
         }
         DiagLogStore.log(
             "Voice",
-            "broadcasting main_reply key=${event.messageKey} pid=${event.wtPid} fromDispatch=${event.fromVoiceDispatch} decision=${event.hasDecision} chars=${summary.length}"
+            "broadcasting main_reply key=${event.messageKey} src=${event.source} merged=${queued.mergedCount} pid=${event.wtPid} fromDispatch=${event.fromVoiceDispatch} decision=${event.hasDecision} chars=${summary.length}"
         )
+        // Re-verify slotGen immediately before stopping playback (TOCTOU guard #1).
+        if (slotGen != pushSlotGen.get() || queued.sessionGen != sessionBindGen.get()) {
+            pushPerf?.finishAndReport("cancelled")
+            releasePushSlotIfOwned(slotGen)
+            recoverStuckSpeakingPhaseIfIdle("push_pre_stop_stale")
+            return
+        }
         stopPlaybackOnly(preservePushSlot = true)
+        var abortedInBargeIn = false
         synchronized(bargeInLock) {
-            currentAssistantEntryId = entryId
-            currentAssistantTurnId = "" // Do not overwrite previous user-initiated turn_id on barge-in.
-            currentAssistantPlayedText = ""
+            if (slotGen != pushSlotGen.get() || queued.sessionGen != sessionBindGen.get()) {
+                abortedInBargeIn = true
+            } else {
+                currentAssistantEntryId = entryId
+                currentAssistantTurnId = "" // Do not overwrite previous user-initiated turn_id on barge-in.
+                currentAssistantPlayedText = ""
+            }
+        }
+        if (abortedInBargeIn) {
+            pushPerf?.finishAndReport("cancelled")
+            releasePushSlotIfOwned(slotGen)
+            recoverStuckSpeakingPhaseIfIdle("push_bargein_stale")
+            return
         }
         upsertAssistantEntry(entryId, "[播报] $summary")
         val assistantName = _state.value.assistantName.ifBlank { VoiceModelPluginStore.getAssistantName(this) }
@@ -2819,16 +3062,35 @@ class VoiceSessionService : Service() {
             else -> "$assistantName 汇报主会话进展（开口可打断）"
         }
         updateState {
-            it.copy(
-                phase = Phase.SPEAKING,
-                statusHint = speakHint
-            )
+            if (slotGen != pushSlotGen.get()) {
+                it
+            } else {
+                it.copy(
+                    phase = Phase.SPEAKING,
+                    statusHint = speakHint
+                )
+            }
         }
         updateNotification(if (micMutedFlag) "汇报中（麦已静音）" else "$assistantName 汇报主会话进展...")
 
+        // Re-verify slotGen under ttsLock right before enqueueTtsSentence (TOCTOU guard #2).
         val gen = synchronized(ttsLock) {
-            sseTurnDone.set(true)
-            ttsGeneration.get()
+            if (slotGen != pushSlotGen.get() ||
+                queued.sessionGen != sessionBindGen.get() ||
+                stopping.get() ||
+                hangingUp.get()
+            ) {
+                -1L
+            } else {
+                sseTurnDone.set(true)
+                ttsGeneration.get()
+            }
+        }
+        if (gen < 0L) {
+            pushPerf?.finishAndReport("cancelled")
+            releasePushSlotIfOwned(slotGen)
+            recoverStuckSpeakingPhaseIfIdle("push_pre_enqueue_stale")
+            return
         }
         val chunker = SpokenSentenceChunker()
         val chunks = ArrayList<String>()
@@ -2837,11 +3099,18 @@ class VoiceSessionService : Service() {
         if (tail.isNotEmpty()) chunks.add(tail)
         var enqueuedAny = false
         for (c in chunks) {
+            if (slotGen != pushSlotGen.get()) break
             if (enqueueTtsSentence(c, gen, perf = pushPerf)) enqueuedAny = true
         }
         if (!enqueuedAny) {
-            pushPerf?.finishAndReport("ok")
-            enterListeningAfterTurn()
+            if (slotGen == pushSlotGen.get()) {
+                pushPerf?.finishAndReport("ok")
+                enterListeningAfterTurn()
+            } else {
+                pushPerf?.finishAndReport("cancelled")
+                releasePushSlotIfOwned(slotGen)
+                recoverStuckSpeakingPhaseIfIdle("push_enqueue_stale")
+            }
         }
     }
 
@@ -2879,7 +3148,7 @@ class VoiceSessionService : Service() {
                                 statusHint = "提醒待确认需求..."
                             )
                         }
-                        if (!speakQuickPrompt(reminder)) {
+                        if (!speakQuickPrompt(reminder, ProactivePushIdleGate.ActiveSpeechOrigin.SYSTEM_REMINDER)) {
                             updateState {
                                 it.copy(
                                     phase = Phase.LISTENING,
@@ -3385,6 +3654,7 @@ class VoiceSessionService : Service() {
                 echoGuardUntilMs = if (!isManual && resolvedEchoGuardMs > 0L) nowMs + resolvedEchoGuardMs else 0L
                 lastSpeechAtMs = if (!micMutedFlag && preRoll.isNotEmpty()) nowMs else 0L
                 lastVoiceActivityAtMs = nowMs
+                proactivePushGate.markBargeIn(monotonicNowMs())
             }
 
             // Replay short clean pre-roll frames (headset or hardware-AEC active) only if uplink mic is active.
@@ -3568,7 +3838,7 @@ class VoiceSessionService : Service() {
                             continue
                         }
                         val pushBusy = synchronized(pushQueueLock) {
-                            pushBroadcastInFlight || pendingPushQueue.isNotEmpty()
+                            pushBroadcastInFlight || proactivePushGate.hasPendingItems()
                         }
                         if (pushBusy) {
                             mutedSpeechFrames = 0
@@ -3821,6 +4091,11 @@ class VoiceSessionService : Service() {
                     if (feed.speechDetected || feed.partialText.isNotBlank()) {
                         lastVoiceActivityAtMs = now
                     }
+                    if (feed.speechDetected) {
+                        proactivePushGate.markVadSpeech(monotonicNowMs())
+                    } else if (textChanged) {
+                        proactivePushGate.markDialogActivity(monotonicNowMs())
+                    }
 
                     // During 3s dispatch revoke countdown (ONLY after prompt TTS finishes so echo cannot self-cancel).
                     if (revokeListeningArmed && _state.value.revokeCountdownMs > 0L) {
@@ -3835,7 +4110,7 @@ class VoiceSessionService : Service() {
                             eng.resetUtterance()
                             latestPartial = ""
                             cancelPendingDispatch("已语音中止派发")
-                            speakQuickPrompt("已中止派发。")
+                            speakQuickPrompt("已中止派发。", ProactivePushIdleGate.ActiveSpeechOrigin.DIALOG_TURN)
                             continue
                         }
                     }
@@ -4018,7 +4293,7 @@ class VoiceSessionService : Service() {
         }
         if (!settled) return
         updateNotification(if (curMuted) "麦已静音 · 持续播报主会话新回复" else "聆听中 · 麦克风收音中")
-        drainNextPendingPushIfIdle()
+        tryDrainOrScheduleProactivePush()
     }
 
     private fun commitCurrentUtterance(
@@ -4114,6 +4389,7 @@ class VoiceSessionService : Service() {
             // Immediate stop-broadcast fast path (F4): ("打断" / "别念了" / "停")
             // Stop playback & in-flight SSE cleanly without sending noise to LLM.
             if (VoiceTurnController.matchesStopSpeakingCommand(finalText, assistantName)) {
+                proactivePushGate.markBargeIn(monotonicNowMs())
                 activeTurnPerfRef.getAndSet(null)?.finishAndReport("barge_in")
                 interruptPlaybackAndUpstream()
                 resetAssistantTurnTracking(clearPendingInterrupted = false)
@@ -4124,6 +4400,7 @@ class VoiceSessionService : Service() {
                     )
                 }
                 updateNotification(if (micMutedFlag) "麦已静音 · 播报正常" else "聆听中 · 已停止播报")
+                tryDrainOrScheduleProactivePush()
                 return
             }
 
@@ -4197,7 +4474,7 @@ class VoiceSessionService : Service() {
                 if (VoiceTurnController.matchesCancelCommand(finalText)) {
                     appendEntry("user", finalText)
                     cancelPendingDispatch("已语音取消派发")
-                    speakQuickPrompt("好的，已经取消了。")
+                    speakQuickPrompt("好的，已经取消了。", ProactivePushIdleGate.ActiveSpeechOrigin.DIALOG_TURN)
                     return
                 }
                 if (VoiceTurnController.matchesNaturalVoiceDispatchConfirm(finalText)) {
@@ -4221,7 +4498,7 @@ class VoiceSessionService : Service() {
                     )
                 }
                 updateNotification(if (micMutedFlag) "麦已静音 · 持续播报主会话新回复" else "聆听中 · 麦克风收音中")
-                drainNextPendingPushIfIdle()
+                tryDrainOrScheduleProactivePush()
                 return
             }
 
@@ -4239,7 +4516,7 @@ class VoiceSessionService : Service() {
                     )
                 }
                 updateNotification(if (micMutedFlag) "麦已静音 · 持续播报主会话新回复" else "聆听中 · 麦克风收音中")
-                drainNextPendingPushIfIdle()
+                tryDrainOrScheduleProactivePush()
                 return
             }
             if (navMode == VoiceModelPluginStore.NAV_FILTER_WAKE_WORD &&
@@ -4254,11 +4531,12 @@ class VoiceSessionService : Service() {
                     )
                 }
                 updateNotification(if (micMutedFlag) "麦已静音 · 持续播报主会话新回复" else "聆听中 · 麦克风收音中")
-                drainNextPendingPushIfIdle()
+                tryDrainOrScheduleProactivePush()
                 return
             }
 
             bargeInGate.clearPendingFalseTriggerWindow()
+            proactivePushGate.markDialogActivity(monotonicNowMs())
             val turnId = "t_" + UUID.randomUUID().toString().replace("-", "").take(10)
             appendEntry("user", finalText)
             if (_state.value.offlineFallbackActive) {
@@ -4453,7 +4731,11 @@ class VoiceSessionService : Service() {
         val explicitSendByUser = (hasPriorAssistantContext && VoiceTurnController.hasExplicitVoiceSendCommand(text)) ||
             (askedToSend && VoiceTurnController.matchesNaturalVoiceDispatchConfirm(text))
         val autoConfirmedThisTurn = AtomicBoolean(false)
+        val turnCallRef = AtomicReference<Call?>(null)
+        val turnStreamEnded = AtomicBoolean(false)
         lastVoiceActivityAtMs = System.currentTimeMillis()
+        proactivePushGate.markDialogActivity(monotonicNowMs())
+        proactivePushGate.setActiveSpeechOrigin(ProactivePushIdleGate.ActiveSpeechOrigin.DIALOG_TURN)
         val speakingHint = when {
             !autoBargeInEnabled -> "$assistantName 播报中（点「打断」可插话）"
             hasPrivateHeadsetConnected() || !_state.value.speakerOn || isHardwareAecActive() ->
@@ -4658,7 +4940,30 @@ class VoiceSessionService : Service() {
                 }
 
                 override fun onDone(fullText: String, deferredToPush: Boolean) {
-                    if (turnGen != ttsGeneration.get() || stopping.get() || autoConfirmedThisTurn.get()) return
+                    var clearedOwnCall = false
+                    synchronized(ttsLock) {
+                        turnStreamEnded.set(true)
+                        val myCall = turnCallRef.get()
+                        val ownsActive = (myCall != null && activeSseCall === myCall) ||
+                            (myCall == null && turnGen == ttsGeneration.get())
+                        if (ownsActive) {
+                            activeSseCall = null
+                            clearedOwnCall = true
+                            if (turnGen != ttsGeneration.get()) {
+                                sseTurnDone.set(true)
+                            }
+                        }
+                    }
+                    if (turnGen != ttsGeneration.get() || stopping.get() || autoConfirmedThisTurn.get()) {
+                        if (clearedOwnCall && !stopping.get() && !hangingUp.get()) {
+                            recoverStuckSpeakingPhaseIfIdle("sse_stale_done")
+                            if (!audioFocusLost) {
+                                tryDrainOrScheduleProactivePush()
+                            }
+                        }
+                        return
+                    }
+                    proactivePushGate.markDialogActivity(monotonicNowMs())
                     turnPerf?.markNetDone(deferredToPush, fullText.length)
                     val isHangingUp = hangingUp.get() || hangupRequestedByServer
                     val tail = sentenceChunker.flush()
@@ -4716,7 +5021,30 @@ class VoiceSessionService : Service() {
                 }
 
                 override fun onError(message: String, errorCode: String) {
-                    if (turnGen != ttsGeneration.get() || stopping.get() || autoConfirmedThisTurn.get()) return
+                    var clearedOwnCall = false
+                    synchronized(ttsLock) {
+                        turnStreamEnded.set(true)
+                        val myCall = turnCallRef.get()
+                        val ownsActive = (myCall != null && activeSseCall === myCall) ||
+                            (myCall == null && turnGen == ttsGeneration.get())
+                        if (ownsActive) {
+                            activeSseCall = null
+                            clearedOwnCall = true
+                            if (turnGen != ttsGeneration.get()) {
+                                sseTurnDone.set(true)
+                            }
+                        }
+                    }
+                    if (turnGen != ttsGeneration.get() || stopping.get() || autoConfirmedThisTurn.get()) {
+                        if (clearedOwnCall && !stopping.get() && !hangingUp.get()) {
+                            recoverStuckSpeakingPhaseIfIdle("sse_stale_error")
+                            if (!audioFocusLost) {
+                                tryDrainOrScheduleProactivePush()
+                            }
+                        }
+                        return
+                    }
+                    proactivePushGate.markDialogActivity(monotonicNowMs())
                     pendingFocusSwitch = null
                     if (hangingUp.get()) {
                         turnPerf?.finishAndReport("hangup")
@@ -4759,7 +5087,7 @@ class VoiceSessionService : Service() {
                             lastFailedTurnId = turnId
                         )
                     }
-                    speakQuickPrompt(presentation.spokenPrompt)
+                    speakQuickPrompt(presentation.spokenPrompt, ProactivePushIdleGate.ActiveSpeechOrigin.DIALOG_TURN)
                 }
             }
             )
@@ -4771,11 +5099,14 @@ class VoiceSessionService : Service() {
             }
             if (!canStart) return
             val createdCall = startStreamCall()
+            turnCallRef.set(createdCall)
             val stale = synchronized(ttsLock) {
                 if (turnGen != ttsGeneration.get() || stopping.get() || hangingUp.get()) {
                     true
                 } else {
-                    activeSseCall = createdCall
+                    if (!turnStreamEnded.get()) {
+                        activeSseCall = createdCall
+                    }
                     false
                 }
             }
@@ -4808,7 +5139,7 @@ class VoiceSessionService : Service() {
         cancelRevokeCountdown()
         revokeListeningArmed = false
         // Avoid speaking any cancel keyword in TTS AND wait 450ms tail guard before arming mic cancel.
-        speakQuickPrompt("好的，三秒后发给电脑执行。")
+        speakQuickPrompt("好的，三秒后发给电脑执行。", ProactivePushIdleGate.ActiveSpeechOrigin.DIALOG_TURN)
         revokeCountdownJob = serviceScope.launch {
             var waited = 0L
             while (ttsPendingUtterances.get() > 0 && waited < 4500L) {
@@ -4837,6 +5168,7 @@ class VoiceSessionService : Service() {
     private fun confirmPendingDispatchNow(enqueueIfBusy: Boolean): Boolean {
         if (hangingUp.get() || stopping.get()) return false
         lastVoiceActivityAtMs = System.currentTimeMillis()
+        proactivePushGate.markDialogActivity(monotonicNowMs())
         cancelRevokeCountdown()
         val draft = _state.value.pendingDispatch ?: return false
         if (VoiceWave2Logic.isForbiddenResetCommand(draft.prompt)) {
@@ -4881,7 +5213,7 @@ class VoiceSessionService : Service() {
                         statusHint = msg
                     )
                 }
-                speakQuickPrompt(spokenReceipt)
+                speakQuickPrompt(spokenReceipt, ProactivePushIdleGate.ActiveSpeechOrigin.DIALOG_TURN)
             } catch (t: Throwable) {
                 if (hangingUp.get() || stopping.get()) return@launch
                 val err = t.message ?: "派发失败"
@@ -4894,7 +5226,7 @@ class VoiceSessionService : Service() {
                         statusHint = "派发失败：$err"
                     )
                 }
-                speakQuickPrompt("派发失败，请稍后查看。")
+                speakQuickPrompt("派发失败，请稍后查看。", ProactivePushIdleGate.ActiveSpeechOrigin.DIALOG_TURN)
             } finally {
                 confirmingDispatchId.compareAndSet(draft.dispatchId, null)
             }
@@ -4904,18 +5236,25 @@ class VoiceSessionService : Service() {
 
     private fun cancelPendingDispatch(reason: String) {
         lastVoiceActivityAtMs = System.currentTimeMillis()
+        proactivePushGate.markDialogActivity(monotonicNowMs())
         cancelRevokeCountdown()
         // Atomically claim pendingDispatch once so concurrent cancel paths cannot double-sync (P1-2b).
-        val cancelledDraft = _state.getAndUpdate {
-            it.copy(
+        // Never overwrite Phase.SPEAKING -> LISTENING here so an active proactive push never leaks
+        // pushBroadcastInFlight = true (P0-3).
+        val prevState = _state.getAndUpdate { cur ->
+            val keepSpeaking = cur.phase == Phase.SPEAKING
+            cur.copy(
                 pendingDispatch = null,
                 revokeCountdownMs = 0L,
-                phase = Phase.LISTENING,
-                statusHint = reason
+                phase = if (keepSpeaking) Phase.SPEAKING else Phase.LISTENING,
+                statusHint = if (keepSpeaking) cur.statusHint else reason
             )
-        }.pendingDispatch
+        }
+        val cancelledDraft = prevState.pendingDispatch
         appendEntry("system", reason)
-        updateNotification(if (micMutedFlag) "麦已静音 · 持续播报主会话新回复" else "聆听中 · 麦克风收音中")
+        if (prevState.phase != Phase.SPEAKING) {
+            updateNotification(if (micMutedFlag) "麦已静音 · 持续播报主会话新回复" else "聆听中 · 麦克风收音中")
+        }
         if (cancelledDraft != null) {
             val sid = cancelledDraft.voiceSessionId.ifBlank { voiceSessionId }
             val did = cancelledDraft.dispatchId
@@ -5014,6 +5353,7 @@ class VoiceSessionService : Service() {
                         releaseAudioFocus()
                         if (hangingUp.get() || _state.value.phase == Phase.HANGING_UP) {
                             pendingFocusSwitch = null
+                            clearPushBroadcastInFlight()
                             if (sseTurnDone.get() && !stopping.get()) {
                                 item.perf?.finishAndReport("hangup")
                                 stopSessionAndSelf()
@@ -5031,8 +5371,26 @@ class VoiceSessionService : Service() {
                             if (!consumeAndTriggerPendingFocusSwitchIfReady()) {
                                 enterListeningAfterTurn()
                             }
-                        } else if (sseTurnDone.get() && !stopping.get() && pendingFocusSwitch != null) {
-                            consumeAndTriggerPendingFocusSwitchIfReady()
+                        } else if (sseTurnDone.get() && !stopping.get()) {
+                            // Defensive slot cleanup (P0-3): even if phase diverged from SPEAKING when TTS
+                            // drained, clear pushBroadcastInFlight and reschedule proactive push draining.
+                            val clearedPush = synchronized(pushQueueLock) {
+                                if (pushBroadcastInFlight) {
+                                    pushBroadcastInFlight = false
+                                    pushSlotGen.incrementAndGet()
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            if (clearedPush) {
+                                proactivePushGate.onSpeechTurnEnded(now = monotonicNowMs())
+                            }
+                            if (pendingFocusSwitch != null) {
+                                consumeAndTriggerPendingFocusSwitchIfReady()
+                            } else if (clearedPush) {
+                                tryDrainOrScheduleProactivePush()
+                            }
                         }
                     }
                 }
@@ -5449,6 +5807,11 @@ class VoiceSessionService : Service() {
             return
         }
         val wasMutedReminder = mutedReminderPlaying.getAndSet(false)
+        synchronized(ttsLock) {
+            if (sseTurnDone.get()) {
+                activeSseCall = null
+            }
+        }
         publishLivePlaybackLevel(0f)
         pendingMuteFlushEpoch.set(-1L)
         utteranceResetPending.set(false)
@@ -5468,6 +5831,12 @@ class VoiceSessionService : Service() {
             lastVoiceActivityAtMs = System.currentTimeMillis()
         }
         echoGuardUntilMs = System.currentTimeMillis() + 450L
+        val originBeforeEnd = if (wasMutedReminder) {
+            ProactivePushIdleGate.ActiveSpeechOrigin.SYSTEM_REMINDER
+        } else {
+            proactivePushGate.activeSpeechOrigin
+        }
+        proactivePushGate.onSpeechTurnEnded(origin = originBeforeEnd, now = monotonicNowMs())
         clearPushBroadcastInFlight()
         val keepMutedBanner = micMutedFlag && _state.value.mutedSpeechHintVisible
         val resolvedHint = when {
@@ -5484,7 +5853,7 @@ class VoiceSessionService : Service() {
                 statusHint = resolvedHint
             )
         }
-        if (drainNextPendingPushIfIdle()) {
+        if (tryDrainOrScheduleProactivePush()) {
             return
         }
         DiagLogStore.log("Voice", "enterListeningAfterTurn micMuted=$micMutedFlag")
@@ -5635,16 +6004,24 @@ class VoiceSessionService : Service() {
         }
     }
 
-    private fun speakQuickPrompt(text: String): Boolean {
+    private fun speakQuickPrompt(
+        text: String,
+        origin: ProactivePushIdleGate.ActiveSpeechOrigin = ProactivePushIdleGate.ActiveSpeechOrigin.DIALOG_TURN
+    ): Boolean {
         val clean = text.trim()
         if (clean.isEmpty() || stopping.get()) return false
         resetAssistantTurnTracking(clearPendingInterrupted = false)
         stopPlaybackOnly()
+        proactivePushGate.setActiveSpeechOrigin(origin)
         val gen = synchronized(ttsLock) {
             sseTurnDone.set(true)
             ttsGeneration.get()
         }
-        return enqueueTtsSentence(clean, gen)
+        val queued = enqueueTtsSentence(clean, gen)
+        if (!queued) {
+            proactivePushGate.setActiveSpeechOrigin(ProactivePushIdleGate.ActiveSpeechOrigin.NONE)
+        }
+        return queued
     }
 
     private fun stopPlaybackOnly(preservePushSlot: Boolean = false) {
@@ -5654,6 +6031,7 @@ class VoiceSessionService : Service() {
         val staleItems = ArrayList<TtsQueueItem>()
         synchronized(ttsLock) {
             ttsGeneration.incrementAndGet()
+            sseTurnDone.set(true)
             ttsPendingUtterances.set(0)
             while (true) {
                 val stale = ttsChannel.tryReceive().getOrNull() ?: break
@@ -5768,9 +6146,12 @@ class VoiceSessionService : Service() {
         pendingPushPerfByTrace.clear()
         resetUtterancePerfCounters()
         synchronized(pushQueueLock) {
+            sessionBindGen.incrementAndGet()
+            proactivePushTimerJob?.cancel()
+            proactivePushTimerJob = null
+            pushSlotGen.incrementAndGet()
             pushBroadcastInFlight = false
-            announcedPushKeys.clear()
-            pendingPushQueue.clear()
+            proactivePushGate.resetForSessionSwitch(monotonicNowMs())
         }
         listeningFilter.clearConsecutiveIgnores()
         svResetPending.set(true)
@@ -6125,8 +6506,12 @@ class VoiceSessionService : Service() {
         releaseMediaSession()
         stopVoicePushStream()
         synchronized(pushQueueLock) {
-            announcedPushKeys.clear()
-            pendingPushQueue.clear()
+            sessionBindGen.incrementAndGet()
+            proactivePushTimerJob?.cancel()
+            proactivePushTimerJob = null
+            pushSlotGen.incrementAndGet()
+            pushBroadcastInFlight = false
+            proactivePushGate.resetForSessionSwitch(monotonicNowMs())
         }
         initJob?.cancel()
         initJob = null
@@ -6273,6 +6658,10 @@ class VoiceSessionService : Service() {
 
     override fun onDestroy() {
         stopSessionAndSelf()
+        synchronized(pushQueueLock) {
+            proactivePushTimerJob?.cancel()
+            proactivePushTimerJob = null
+        }
         ignoreTonePlayer.release()
         releaseMediaSession()
         ttsWorkerJob?.cancel()
