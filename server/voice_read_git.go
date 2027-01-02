@@ -398,6 +398,9 @@ func readGitHeadBranchFast(cwd string) string {
 				if !info.Mode().IsRegular() {
 					return ""
 				}
+				if isBlockedDownloadFile(dotGit) {
+					return ""
+				}
 				// Git worktree or submodule pointer file: "gitdir: <path>"
 				rawPtr, rerr := readFileBounded(dotGit, 1024)
 				if rerr != nil {

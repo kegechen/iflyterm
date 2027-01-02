@@ -2076,6 +2076,12 @@ func (vc *voiceConciergeManager) registerRoutes(
 				Provider:         fc.Provider,
 				APIKey:           fc.APIKey,
 				NoKey:            fc.NoKey,
+				STTMode:          fc.STTMode,
+				STTAPIBase:       fc.STTAPIBase,
+				STTModel:         fc.STTModel,
+				STTAPIKey:        fc.STTAPIKey,
+				ToolMode:         fc.ToolMode,
+				ThinkingOffMode:  fc.ThinkingOffMode,
 			})
 			vc.configMu.Unlock()
 			_, gwReachable := probeLoopbackVoiceGateway(fc.APIBase)
@@ -3520,6 +3526,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			}
 			ensurePendingUIHintSpoken()
 			spoken := strings.TrimSpace(finalSpoken.String())
+			turnFinished = true
 			vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
 			if req.TurnID != "" {
 				vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, spoken, nil, nil, nil, turnActions.pendingUIAction)
@@ -3584,6 +3591,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			}
 			ensurePendingUIHintSpoken()
 			spoken := strings.TrimSpace(finalSpoken.String())
+			turnFinished = true
 			vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
 			if req.TurnID != "" {
 				vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, spoken, nil, nil, nil, turnActions.pendingUIAction)
@@ -3633,9 +3641,10 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			}
 			ensurePendingUIHintSpoken()
 			spoken := strings.TrimSpace(finalSpoken.String())
+			turnFinished = true
 			vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
 			if req.TurnID != "" {
-				vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, spoken, nil, nil, nil, turnActions.pendingUIAction)
+				vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, autoDispatchedEv, nil, turnActions.pendingUIAction)
 			}
 			emitUIActionOnce()
 			span.MarkStreamDone(utf8.RuneCountInString(spoken))
@@ -3701,6 +3710,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			}
 			ensurePendingUIHintSpoken()
 			spoken := strings.TrimSpace(finalSpoken.String())
+			turnFinished = true
 			vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
 			if req.TurnID != "" {
 				vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, autoDispatchedEv, pendingHangup, turnActions.pendingUIAction)
@@ -3793,6 +3803,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			}
 			ensurePendingUIHintSpoken()
 			spoken := dedupSpokenRepeats(strings.TrimSpace(finalSpoken.String()))
+			turnFinished = true
 			vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
 			if req.TurnID != "" {
 				vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, autoDispatchedEv, pendingHangup, turnActions.pendingUIAction)
@@ -3833,14 +3844,20 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 				}
 				if pendingCriticalReceipt.Status == "need_voice_confirm" || pendingCriticalReceipt.CancelHangup {
 					pendingHangup = nil
-					if pendingCriticalReceipt.ToolName == voiceToolNameNavigateAppUI {
+					if pendingCriticalReceipt.ToolName == voiceToolNameNavigateAppUI && pendingCriticalReceipt.Status != "limit_reached" {
 						turnActions.pendingUIAction = nil
+					}
+					if turnActions.pendingUIAction != nil {
+						ensurePendingUIHintSpoken()
 					}
 					spoken := strings.TrimSpace(finalSpoken.String())
 					turnFinished = true
 					vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
 					if req.TurnID != "" {
-						vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, spoken, nil, nil, nil, nil)
+						vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, autoDispatchedEv, nil, turnActions.pendingUIAction)
+					}
+					if turnActions.pendingUIAction != nil {
+						emitUIActionOnce()
 					}
 					span.MarkStreamDone(utf8.RuneCountInString(spoken))
 					sw.writeEvent("done", map[string]any{

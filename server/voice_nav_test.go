@@ -982,3 +982,251 @@ func TestVoiceNav_SingleTurnLimitAndWave2RegistryParity(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestVoiceNav_MixedToolTurnCacheAndLimitReachedCancelHangup(t *testing.T) {
+	// Case A: Same-turn dispatch success (auto_dispatched or pending_dispatch) + navigate_app_ui failure
+	// MUST preserve autoDispatchedEv / pendingDraft in turnCache and replay cleanly, AND mark turnFinished=true.
+	t.Run("dispatch_auto_success_plus_nav_failure_preserves_turn_cache", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"好的，我来处理。\"}}]}\n\n")
+			tcPayload := `[{"index":0,"id":"c_disp","type":"function","function":{"name":"propose_dispatch_to_agent","arguments":"{\"wt_pid\":52001,\"structured_prompt\":\"查询最近构建状态\",\"summary\":\"查询最近构建状态\",\"read_only_query\":true}"}},{"index":1,"id":"c_nav","type":"function","function":{"name":"navigate_app_ui","arguments":"{\"action\":\"open_settings\",\"target_id\":\"ghost_missing_page\"}"}}]`
+			fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":%s},\"finish_reason\":\"tool_calls\"}]}\n\n", tcPayload)
+			fmt.Fprint(w, "data: [DONE]\n\n")
+		}))
+		defer srv.Close()
+
+		now := time.Date(2027, 1, 2, 13, 0, 0, 0, time.UTC)
+		vc := newVoiceConciergeManager(VoiceConfig{
+			Enabled:   true,
+			APIBase:   srv.URL,
+			Model:     "vendor/test-fast",
+			APIFormat: "openai",
+			NoKey:     true,
+		}, nil, nil)
+		vc.skipIPCheckForTest = true
+		vc.tts.disablePrewarm = true
+		vc.httpClient = srv.Client()
+		vc.nowFn = func() time.Time { return now }
+		vc.listTabsFn = func() []AgyTabSummary {
+			return []AgyTabSummary{
+				{
+					WTPID:          52001,
+					HasAgy:         true,
+					Provider:       "agy",
+					ConversationID: "52001aaa-0000-0000-0000-000000000001",
+					Title:          "主会话",
+					Cwd:            "/workspace/app",
+				},
+			}
+		}
+		vc.dispatchFn = func(ctx context.Context, targetCID string, targetPID uint32, text string, enqueueIfBusy bool, targetState string) (string, error) {
+			return "sent", nil
+		}
+		// Seed a prior heavy tool chain to verify stepActionReceipt fast-path sets turnFinished=true and clears it.
+		vc.setSessionRecentHeavyTools("vs-mixed-auto", []string{"read_project_context"})
+
+		mux := http.NewServeMux()
+		vc.registerRoutes(mux, func(w http.ResponseWriter, r *http.Request) bool { return true })
+
+		bodyStr := `{"voice_session_id":"vs-mixed-auto","turn_id":"turn_mixed_auto_1","focus_wt_pid":52001,"client_platform":"android","client_flavor":"voiceBeta","text":"帮我查构建状态顺便打开不存在的设置"}`
+		rr := httptest.NewRecorder()
+		mux.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/voice/chat", strings.NewReader(bodyStr)))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d %s", rr.Code, rr.Body.String())
+		}
+		body := rr.Body.String()
+		if !strings.Contains(body, "event: auto_dispatched") {
+			t.Fatalf("expected live auto_dispatched event, got: %s", body)
+		}
+		if strings.Contains(body, "event: ui_action") {
+			t.Fatalf("failed navigate_app_ui must not emit ui_action, got: %s", body)
+		}
+		if !strings.Contains(body, "未找到对应的设置入口") {
+			t.Fatalf("expected deterministic nav failure receipt in SSE delta, got: %s", body)
+		}
+
+		cached := vc.getTurnCache("vs-mixed-auto", "turn_mixed_auto_1")
+		if cached == nil || cached.AutoDispatched == nil || cached.AutoDispatched.TargetWTPID != 52001 {
+			t.Fatalf("turnCache MUST preserve autoDispatchedEv on stepActionReceipt fast-path, got: %+v", cached)
+		}
+		if cached.UIAction != nil {
+			t.Fatalf("failed nav must not populate cached UIAction, got: %+v", cached.UIAction)
+		}
+		if prevHeavy := vc.getSessionRecentHeavyTools("vs-mixed-auto"); len(prevHeavy) != 0 {
+			t.Fatalf("stepActionReceipt fast-path must mark turnFinished=true and clear prior heavy tools, got: %v", prevHeavy)
+		}
+
+		rrReplay := httptest.NewRecorder()
+		mux.ServeHTTP(rrReplay, httptest.NewRequest(http.MethodPost, "/api/voice/chat", strings.NewReader(bodyStr)))
+		if !strings.Contains(rrReplay.Body.String(), "event: auto_dispatched") || !strings.Contains(rrReplay.Body.String(), `"replayed":true`) {
+			t.Fatalf("turnCache replay must re-emit preserved auto_dispatched, got: %s", rrReplay.Body.String())
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("expected single upstream call including replay, got %d", calls.Load())
+		}
+	})
+
+	t.Run("dispatch_pending_draft_plus_nav_failure_preserves_turn_cache", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"收到，我来整理。\"}}]}\n\n")
+			tcPayload := `[{"index":0,"id":"c_draft","type":"function","function":{"name":"propose_dispatch_to_agent","arguments":"{\"wt_pid\":52002,\"structured_prompt\":\"给登录接口补充限流测试\",\"summary\":\"给登录接口补充限流测试\",\"read_only_query\":false}"}},{"index":1,"id":"c_nav","type":"function","function":{"name":"navigate_app_ui","arguments":"{\"action\":\"open_settings\",\"target_id\":\"ghost_missing_page\"}"}}]`
+			fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":%s},\"finish_reason\":\"tool_calls\"}]}\n\n", tcPayload)
+			fmt.Fprint(w, "data: [DONE]\n\n")
+		}))
+		defer srv.Close()
+
+		now := time.Date(2027, 1, 2, 13, 5, 0, 0, time.UTC)
+		vc := newVoiceConciergeManager(VoiceConfig{
+			Enabled:   true,
+			APIBase:   srv.URL,
+			Model:     "vendor/test-fast",
+			APIFormat: "openai",
+			NoKey:     true,
+		}, nil, nil)
+		vc.skipIPCheckForTest = true
+		vc.tts.disablePrewarm = true
+		vc.httpClient = srv.Client()
+		vc.nowFn = func() time.Time { return now }
+		vc.listTabsFn = func() []AgyTabSummary {
+			return []AgyTabSummary{
+				{
+					WTPID:          52002,
+					HasAgy:         true,
+					Provider:       "agy",
+					ConversationID: "52002bbb-0000-0000-0000-000000000002",
+					Title:          "主会话",
+					Cwd:            "/workspace/app",
+				},
+			}
+		}
+
+		mux := http.NewServeMux()
+		vc.registerRoutes(mux, func(w http.ResponseWriter, r *http.Request) bool { return true })
+
+		bodyStr := `{"voice_session_id":"vs-mixed-draft","turn_id":"turn_mixed_draft_1","focus_wt_pid":52002,"client_platform":"android","client_flavor":"voiceBeta","text":"帮我改登录限流顺便打开不存在的设置"}`
+		rr := httptest.NewRecorder()
+		mux.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/voice/chat", strings.NewReader(bodyStr)))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d %s", rr.Code, rr.Body.String())
+		}
+		if !strings.Contains(rr.Body.String(), "event: pending_dispatch") {
+			t.Fatalf("expected live pending_dispatch event, got: %s", rr.Body.String())
+		}
+
+		cached := vc.getTurnCache("vs-mixed-draft", "turn_mixed_draft_1")
+		if cached == nil || cached.Pending == nil || cached.Pending.TargetWTPID != 52002 {
+			t.Fatalf("turnCache MUST preserve pendingDraft on stepActionReceipt fast-path, got: %+v", cached)
+		}
+
+		rrReplay := httptest.NewRecorder()
+		mux.ServeHTTP(rrReplay, httptest.NewRequest(http.MethodPost, "/api/voice/chat", strings.NewReader(bodyStr)))
+		if !strings.Contains(rrReplay.Body.String(), "event: pending_dispatch") || !strings.Contains(rrReplay.Body.String(), `"replayed":true`) {
+			t.Fatalf("turnCache replay must re-emit preserved pending_dispatch, got: %s", rrReplay.Body.String())
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("expected single upstream call including replay, got %d", calls.Load())
+		}
+	})
+
+	// Case B: Same-step 1st navigate_app_ui succeeds + 2nd navigate_app_ui hits limit_reached + end_voice_call:
+	// CancelHangup MUST cancel hangup WITHOUT clearing the 1st pendingUIAction, MUST emit 1st ui_action
+	// before done, and MUST preserve it in turnCache for replay.
+	t.Run("first_nav_success_second_limit_reached_with_hangup_preserves_first_ui_action", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"好的，帮您打开声纹设置和下载管理，再见。\"}}]}\n\n")
+			tcPayload := `[{"index":0,"id":"c_nav1","type":"function","function":{"name":"navigate_app_ui","arguments":"{\"action\":\"open_settings\",\"target_id\":\"voice_voiceprint\"}"}},{"index":1,"id":"c_nav2","type":"function","function":{"name":"navigate_app_ui","arguments":"{\"action\":\"open_settings\",\"target_id\":\"downloads\"}"}},{"index":2,"id":"c_hang","type":"function","function":{"name":"end_voice_call","arguments":"{\"reason\":\"user_requested\",\"farewell_text\":\"再见。\"}"}}]`
+			fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":%s},\"finish_reason\":\"tool_calls\"}]}\n\n", tcPayload)
+			fmt.Fprint(w, "data: [DONE]\n\n")
+		}))
+		defer srv.Close()
+
+		now := time.Date(2027, 1, 2, 13, 10, 0, 0, time.UTC)
+		vc := newVoiceConciergeManager(VoiceConfig{
+			Enabled:   true,
+			APIBase:   srv.URL,
+			Model:     "vendor/test-fast",
+			APIFormat: "openai",
+			NoKey:     true,
+		}, nil, nil)
+		vc.skipIPCheckForTest = true
+		vc.tts.disablePrewarm = true
+		vc.httpClient = srv.Client()
+		vc.nowFn = func() time.Time { return now }
+
+		mux := http.NewServeMux()
+		vc.registerRoutes(mux, func(w http.ResponseWriter, r *http.Request) bool { return true })
+
+		bodyStr := `{"voice_session_id":"vs-limit-hang","turn_id":"turn_lim_hang_1","client_platform":"android","client_flavor":"voiceBeta","text":"打开声纹设置再打开下载管理然后挂断"}`
+		rr := httptest.NewRecorder()
+		mux.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/voice/chat", strings.NewReader(bodyStr)))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d %s", rr.Code, rr.Body.String())
+		}
+		events := parseSSEEventsForNavTest(rr.Body.String())
+		uiIdx, doneIdx := -1, -1
+		uiCount := 0
+		var uiEv voiceUIActionEvent
+		var deltaText strings.Builder
+		for i, ev := range events {
+			switch ev.Event {
+			case "delta":
+				var d struct{ Text string }
+				_ = json.Unmarshal([]byte(ev.Data), &d)
+				deltaText.WriteString(d.Text)
+			case "ui_action":
+				uiCount++
+				uiIdx = i
+				_ = json.Unmarshal([]byte(ev.Data), &uiEv)
+			case "hangup":
+				t.Fatalf("limit_reached CancelHangup MUST cancel same-turn hangup, got body=%s", rr.Body.String())
+			case "done":
+				doneIdx = i
+			}
+		}
+		if uiCount != 1 {
+			t.Fatalf("expected 1st successful ui_action to be emitted once, got %d (body=%s)", uiCount, rr.Body.String())
+		}
+		if uiIdx < 0 || doneIdx < 0 || !(uiIdx < doneIdx) {
+			t.Fatalf("expected ui_action(%d) < done(%d)", uiIdx, doneIdx)
+		}
+		if uiEv.TargetID != "voice_voiceprint" || uiEv.Section != "voiceprint" {
+			t.Fatalf("expected 1st ui_action voice_voiceprint to be preserved, got %+v", uiEv)
+		}
+		if !strings.Contains(deltaText.String(), "单轮至多执行一次界面跳转操作") {
+			t.Fatalf("expected limit_reached correction prompt in delta, got %q", deltaText.String())
+		}
+		if !strings.Contains(deltaText.String(), "挂断当前通话后点击开始录入") {
+			t.Fatalf("expected voiceprint spoken_hint preserved in delta, got %q", deltaText.String())
+		}
+
+		cached := vc.getTurnCache("vs-limit-hang", "turn_lim_hang_1")
+		if cached == nil || cached.UIAction == nil || cached.UIAction.TargetID != "voice_voiceprint" {
+			t.Fatalf("turnCache MUST preserve 1st UIAction on limit_reached CancelHangup, got %+v", cached)
+		}
+		if cached.Hangup != nil {
+			t.Fatalf("cancelled hangup must not be cached, got %+v", cached.Hangup)
+		}
+
+		rrReplay := httptest.NewRecorder()
+		mux.ServeHTTP(rrReplay, httptest.NewRequest(http.MethodPost, "/api/voice/chat", strings.NewReader(bodyStr)))
+		replayBody := rrReplay.Body.String()
+		if !strings.Contains(replayBody, "event: ui_action") || !strings.Contains(replayBody, `"target_id":"voice_voiceprint"`) || !strings.Contains(replayBody, `"replayed":true`) {
+			t.Fatalf("turnCache replay must re-emit preserved 1st ui_action, got: %s", replayBody)
+		}
+		if strings.Contains(replayBody, "event: hangup") {
+			t.Fatalf("turnCache replay must NOT emit cancelled hangup, got: %s", replayBody)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("expected single upstream call including replay, got %d", calls.Load())
+		}
+	})
+}
