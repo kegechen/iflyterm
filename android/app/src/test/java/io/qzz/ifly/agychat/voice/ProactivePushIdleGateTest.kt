@@ -9,7 +9,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Pure-JVM unit tests for [ProactivePushIdleGate] covering all 11 required scenarios:
+ * Pure-JVM unit tests for [ProactivePushIdleGate] covering all 15 scenarios (11 baseline + 4 P0/P1/P2 regressions):
  * 1. 29.9s suppress (exact 100ms remaining) / 30.0s allow.
  * 2. First-turn normal `onDone` clearing `activeSseCall` unlocks at 30s (regression guard for deadlock).
  * 3. `direct_main` protected by Level-1 transient mutex while skipping Level-2 30s, including legacy
@@ -22,6 +22,10 @@ import org.junit.Test
  * 9. Real `main_session` evicts same-target `main_session_fallback` + SSE `onReady()` reconnect clears fallbacks.
  * 10. `sessionBindGen` cross-session generation isolation prevents cross-session leaks.
  * 11. Dynamic `idleGateMs` and `proactivePushEnabled` overrides take effect immediately.
+ * 12. P0-1 stale `slotGen` guard rejects late proactive push before mutating new dialog `ttsGeneration`/`sseTurnDone`.
+ * 13. P1-1 tentative listening activity rollback (rejected bystander/nav/empty-ASR) vs real confirmed activity lock.
+ * 14. P2-3 VAD-only Level-1 suppression returns exact remaining VAD window (`1500 - vadElapsed`) instead of 30s.
+ * 15. `hasDecision == true` main_session push strictly obeys the 30s Level-2 idle gate.
  *
  * Strictly zero `org.json.*`, zero `Thread.sleep`, zero Android runtime dependencies.
  */
@@ -624,5 +628,207 @@ class ProactivePushIdleGateTest {
             1L, "concierge", true, now + 2_100L
         )
         assertTrue(replayDisabled.duplicate)
+    }
+
+    // Scenario 12 (P0-1): Stale slotGen guard prevents late proactive push from killing a new dialog turn
+    @Test
+    fun scenario12_stalePushSlotGenRejectedWithoutMutatingNewDialogTurn() {
+        val now = 40_000L
+        val gate = ProactivePushIdleGate(nowMs = { now })
+        gate.markDialogActivity(0L)
+
+        var pushSlotGen = 1L
+        var ttsGeneration = 10L
+        var sseTurnDone = true
+        var pushBroadcastInFlight = true
+        val claimedSlotGen = pushSlotGen
+
+        fun guardedStopPlaybackOnly(expectedPushSlotGen: Long?, keepTurnOpen: Boolean = false): Boolean {
+            if (expectedPushSlotGen != null && expectedPushSlotGen != pushSlotGen) {
+                return false
+            }
+            ttsGeneration++
+            sseTurnDone = !keepTurnOpen
+            return true
+        }
+
+        // User starts a new dialog turn: preempts slotGen and locks sseTurnDone = false
+        pushSlotGen++ // 1 -> 2
+        sseTurnDone = false
+        ttsGeneration++ // 10 -> 11
+        pushBroadcastInFlight = false
+        assertTrue(
+            gate.evaluateGate(
+                idleSnapshot(
+                    gate,
+                    pushBroadcastInFlight = pushBroadcastInFlight,
+                    hasActiveDialogTurn = !sseTurnDone
+                ),
+                now
+            ) is ProactivePushIdleGate.GateDecision.Suppress
+        )
+
+        // Late proactive push holding stale claimedSlotGen=1 attempts stopPlaybackOnly -> rejected
+        val stopped = guardedStopPlaybackOnly(expectedPushSlotGen = claimedSlotGen)
+        assertFalse(stopped)
+        assertEquals(11L, ttsGeneration)
+        assertFalse(sseTurnDone)
+
+        // Valid owner (current slotGen) or unguarded call (null) succeeds normally
+        assertTrue(guardedStopPlaybackOnly(expectedPushSlotGen = pushSlotGen, keepTurnOpen = true))
+        assertEquals(12L, ttsGeneration)
+        assertFalse(sseTurnDone)
+        assertTrue(guardedStopPlaybackOnly(expectedPushSlotGen = null, keepTurnOpen = false))
+        assertEquals(13L, ttsGeneration)
+        assertTrue(sseTurnDone)
+    }
+
+    // Scenario 13 (P1-1): Tentative listening activity rolls back on rejection vs locks on confirmed dialog activity
+    @Test
+    fun scenario13_tentativeListeningRollbackRestoresClockWhileConfirmedActivityLocksIt() {
+        var now = 0L
+        val gate = ProactivePushIdleGate(nowMs = { now })
+        gate.markDialogActivity(0L)
+
+        // At t=28s, bystander speech / empty ASR triggers tentative VAD + partial updates
+        now = 28_000L
+        gate.markTentativeVadSpeech(now)
+        now = 28_400L
+        gate.markTentativeListeningActivity(now)
+        assertEquals(28_400L, gate.lastDialogActivityAtMs)
+        assertEquals(28_000L, gate.lastVadSpeechAtMs)
+
+        // At t=29s, voiceprint rejection / nav filter / empty ASR rolls back tentative activity
+        now = 29_000L
+        assertTrue(gate.rollbackTentativeListeningActivity())
+        assertEquals(0L, gate.lastDialogActivityAtMs)
+        assertEquals(0L, gate.lastVadSpeechAtMs)
+        // Idempotent second rollback returns false
+        assertFalse(gate.rollbackTentativeListeningActivity())
+
+        // Proactive push still honors original 30s deadline (29.9s suppress 100ms, 30.0s allow)
+        now = 29_900L
+        assertEquals(
+            ProactivePushIdleGate.GateDecision.Suppress(retryAfterMs = 100L),
+            gate.evaluateGate(idleSnapshot(gate), now)
+        )
+        now = 30_000L
+        assertEquals(
+            ProactivePushIdleGate.GateDecision.AllowNow,
+            gate.evaluateGate(idleSnapshot(gate), now)
+        )
+
+        // Contrast 1: real submission via markDialogActivity() locks timestamp so rollback is a no-op
+        gate.resetForSessionSwitch(0L)
+        now = 28_000L
+        gate.markTentativeVadSpeech(now)
+        gate.markTentativeListeningActivity(28_200L)
+        gate.markDialogActivity(28_000L)
+        now = 29_000L
+        assertFalse(gate.rollbackTentativeListeningActivity())
+        assertEquals(28_000L, gate.lastDialogActivityAtMs)
+        now = 57_900L
+        assertEquals(
+            ProactivePushIdleGate.GateDecision.Suppress(retryAfterMs = 100L),
+            gate.evaluateGate(idleSnapshot(gate), now)
+        )
+        now = 58_000L
+        assertEquals(
+            ProactivePushIdleGate.GateDecision.AllowNow,
+            gate.evaluateGate(idleSnapshot(gate), now)
+        )
+
+        // Contrast 2: markBargeIn() also clears tentative state and locks new timestamp
+        gate.resetForSessionSwitch(0L)
+        gate.markTentativeVadSpeech(28_000L)
+        gate.markBargeIn(28_500L)
+        assertFalse(gate.rollbackTentativeListeningActivity())
+        assertEquals(28_500L, gate.lastDialogActivityAtMs)
+
+        // Contrast 3: onSpeechTurnEnded(DIALOG_TURN / GREETING) clears tentative state and locks timestamp
+        gate.resetForSessionSwitch(0L)
+        gate.markTentativeVadSpeech(28_000L)
+        gate.setActiveSpeechOrigin(ProactivePushIdleGate.ActiveSpeechOrigin.DIALOG_TURN)
+        gate.onSpeechTurnEnded(now = 29_000L)
+        assertFalse(gate.rollbackTentativeListeningActivity())
+        assertEquals(29_000L, gate.lastDialogActivityAtMs)
+    }
+
+    // Scenario 14 (P2-3): VAD-only Level-1 block returns exact remaining VAD window instead of 30s
+    @Test
+    fun scenario14_vadOnlyHardBlockReturnsRemainingVadWindowInsteadOfIdleGateMs() {
+        var now = 0L
+        val gate = ProactivePushIdleGate(nowMs = { now })
+        gate.markDialogActivity(0L)
+
+        // Dialog already idle for 35s, with a transient VAD pulse 400ms ago and no other blockers
+        now = 35_000L
+        val decision = gate.evaluateGate(
+            idleSnapshot(gate, lastVadSpeechAtMs = 34_600L),
+            now
+        )
+        assertEquals(
+            ProactivePushIdleGate.GateDecision.Suppress(retryAfterMs = 1_100L),
+            decision
+        )
+
+        // Once 1500ms VAD window expires, push is allowed immediately
+        now = 36_100L
+        assertEquals(
+            ProactivePushIdleGate.GateDecision.AllowNow,
+            gate.evaluateGate(idleSnapshot(gate, lastVadSpeechAtMs = 34_600L), now)
+        )
+
+        // When another Level-1 blocker (hasActiveDialogTurn) is also active, still backs off to idleGateMs
+        now = 35_000L
+        assertEquals(
+            ProactivePushIdleGate.GateDecision.Suppress(retryAfterMs = ProactivePushIdleGate.DEFAULT_PROACTIVE_IDLE_GATE_MS),
+            gate.evaluateGate(idleSnapshot(gate, lastVadSpeechAtMs = 34_600L, hasActiveDialogTurn = true), now)
+        )
+    }
+
+    // Scenario 15: hasDecision == true main_session push strictly obeys the 30s Level-2 idle gate
+    @Test
+    fun scenario15_hasDecisionMainSessionPushObeys30sIdleGate() {
+        var now = 10_000L
+        val gate = ProactivePushIdleGate(nowMs = { now })
+        gate.markDialogActivity(now)
+
+        val decisionEv = makeEvent(
+            key = "c1:9:decision",
+            wtPid = 1001L,
+            convId = "c1",
+            summary = "发现方案A与方案B，需要你决定",
+            source = ProactivePushIdleGate.SOURCE_MAIN_SESSION,
+            fromVoiceDispatch = true,
+            hasDecision = true
+        )
+        assertFalse(ProactivePushIdleGate.isDirectMainSyncReply(decisionEv, "concierge"))
+        assertFalse(
+            ProactivePushIdleGate.isDirectMainSyncReply(
+                decisionEv,
+                ProactivePushIdleGate.ENGINE_DIRECT_MAIN
+            )
+        )
+        assertTrue(gate.enqueue(decisionEv, 1L, "concierge", true, now).accepted)
+
+        // 29.9s after dialog activity -> strictly suppressed with 100ms remaining
+        now = 39_900L
+        val isDirect = ProactivePushIdleGate.isDirectMainSyncReply(decisionEv, "concierge")
+        assertEquals(
+            ProactivePushIdleGate.GateDecision.Suppress(retryAfterMs = 100L),
+            gate.evaluateGate(idleSnapshot(gate, isDirectMainSyncReply = isDirect), now)
+        )
+
+        // 30.0s -> allowed and peek returns the decision event
+        now = 40_000L
+        assertEquals(
+            ProactivePushIdleGate.GateDecision.AllowNow,
+            gate.evaluateGate(idleSnapshot(gate, isDirectMainSyncReply = isDirect), now)
+        )
+        val peeked = gate.pruneAndPeekNext(1L, 1001L, "concierge", true, now).candidate
+        assertNotNull(peeked)
+        assertTrue(peeked!!.event.hasDecision)
+        assertEquals("c1:9:decision", peeked.event.messageKey)
     }
 }

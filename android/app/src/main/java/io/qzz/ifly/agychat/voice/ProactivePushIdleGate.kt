@@ -179,10 +179,13 @@ class ProactivePushIdleGate(
 
             // Level 1 (0 exemptions, including direct_main): system readiness + transient mutual exclusion.
             val phaseReady = snapshot.phase == GatePhase.LISTENING || snapshot.phase == GatePhase.PAUSED
-            val vadRecentlyActive = !snapshot.micMuted &&
-                snapshot.lastVadSpeechAtMs > 0L &&
-                (nowMs - snapshot.lastVadSpeechAtMs) < VAD_SPEECH_HARD_BLOCK_MS
-            val hardBlocked = !snapshot.running ||
+            val vadElapsedMs = if (!snapshot.micMuted && snapshot.lastVadSpeechAtMs > 0L) {
+                (nowMs - snapshot.lastVadSpeechAtMs).coerceAtLeast(0L)
+            } else {
+                Long.MAX_VALUE
+            }
+            val vadRecentlyActive = vadElapsedMs < VAD_SPEECH_HARD_BLOCK_MS
+            val otherHardBlocked = !snapshot.running ||
                 snapshot.stopping ||
                 snapshot.hangingUp ||
                 snapshot.audioFocusLost ||
@@ -191,12 +194,11 @@ class ProactivePushIdleGate(
                 snapshot.pttHolding ||
                 snapshot.hasPendingMuteFlush ||
                 (!snapshot.micMuted && snapshot.latestPartial.isNotBlank()) ||
-                vadRecentlyActive ||
                 snapshot.hasActiveDialogTurn ||
                 snapshot.ttsPendingUtterances > 0 ||
                 snapshot.revokeCountdownMs > 0L ||
                 snapshot.confirmingDispatch
-            if (hardBlocked) {
+            if (otherHardBlocked) {
                 return GateDecision.Suppress(
                     retryAfterMs = if (snapshot.isDirectMainSyncReply) {
                         DIRECT_MAIN_RETRY_MS
@@ -204,6 +206,23 @@ class ProactivePushIdleGate(
                         idleGateMs.coerceAtLeast(1_000L)
                     }
                 )
+            }
+
+            if (vadRecentlyActive) {
+                if (snapshot.isDirectMainSyncReply) {
+                    return GateDecision.Suppress(retryAfterMs = DIRECT_MAIN_RETRY_MS)
+                }
+                val vadRemainingMs = (VAD_SPEECH_HARD_BLOCK_MS - vadElapsedMs).coerceAtLeast(1L)
+                val effectiveGateMs = idleGateMs.coerceAtLeast(0L)
+                val dialogIdleMs = (nowMs - snapshot.lastDialogActivityAtMs).coerceAtLeast(0L)
+                val chainIdleMs = if (snapshot.lastProactivePushEndedAtMs > 0L) {
+                    (nowMs - snapshot.lastProactivePushEndedAtMs).coerceAtLeast(0L)
+                } else {
+                    Long.MAX_VALUE
+                }
+                val waitDialog = (effectiveGateMs - dialogIdleMs).coerceAtLeast(0L)
+                val waitChain = (PROACTIVE_CHAIN_GAP_MS - chainIdleMs).coerceAtLeast(0L)
+                return GateDecision.Suppress(retryAfterMs = maxOf(vadRemainingMs, waitDialog, waitChain))
             }
 
             // Level 2: only direct_main synchronous replies skip idle gate & chain breathing gap.
@@ -254,6 +273,10 @@ class ProactivePushIdleGate(
     var activeSpeechOrigin: ActiveSpeechOrigin = ActiveSpeechOrigin.NONE
         private set
 
+    private val clockLock = Any()
+    private var tentativeListeningActive: Boolean = false
+    private var preUtteranceDialogActivityAtMs: Long = 0L
+
     private val announcedKeys = LinkedHashSet<String>()
     private val queue = ArrayList<QueuedProactivePush>()
 
@@ -276,17 +299,76 @@ class ProactivePushIdleGate(
         updateBehaviorConfig(idleGateMs = this.idleGateMs, proactivePushEnabled = enabled)
     }
 
+    /**
+     * Records tentative listening-phase partial/ASR activity before the utterance is verified and
+     * committed. Captures a one-shot snapshot of [lastDialogActivityAtMs] so rejected bystander,
+     * navigation, or empty-ASR utterances can roll the clock back without starving proactive pushes.
+     */
+    fun markTentativeListeningActivity(now: Long = nowMs()) {
+        synchronized(clockLock) {
+            if (!tentativeListeningActive) {
+                preUtteranceDialogActivityAtMs = lastDialogActivityAtMs
+                tentativeListeningActive = true
+            }
+            lastDialogActivityAtMs = maxOf(lastDialogActivityAtMs, now)
+        }
+    }
+
+    /**
+     * Records tentative listening-phase VAD speech activity before the utterance is verified and
+     * committed, advancing both [lastVadSpeechAtMs] and [lastDialogActivityAtMs] reversibly.
+     */
+    fun markTentativeVadSpeech(now: Long = nowMs()) {
+        synchronized(clockLock) {
+            if (!tentativeListeningActive) {
+                preUtteranceDialogActivityAtMs = lastDialogActivityAtMs
+                tentativeListeningActive = true
+            }
+            lastVadSpeechAtMs = maxOf(lastVadSpeechAtMs, now)
+            lastDialogActivityAtMs = maxOf(lastDialogActivityAtMs, now)
+        }
+    }
+
+    /**
+     * Rolls back an uncommitted tentative listening utterance (empty ASR, voiceprint rejection,
+     * navigation filter, or wake-word miss), restoring [lastDialogActivityAtMs] to the pre-utterance
+     * snapshot and clearing [lastVadSpeechAtMs].
+     *
+     * Returns `true` if a tentative window was active and rolled back; returns `false` without
+     * touching clocks if real confirmed dialog activity already locked the timestamp.
+     */
+    fun rollbackTentativeListeningActivity(): Boolean {
+        synchronized(clockLock) {
+            if (!tentativeListeningActive) {
+                return false
+            }
+            lastDialogActivityAtMs = preUtteranceDialogActivityAtMs
+            lastVadSpeechAtMs = 0L
+            tentativeListeningActive = false
+            return true
+        }
+    }
+
     fun markDialogActivity(now: Long = nowMs()) {
-        lastDialogActivityAtMs = now
+        synchronized(clockLock) {
+            tentativeListeningActive = false
+            lastDialogActivityAtMs = now
+        }
     }
 
     fun markVadSpeech(now: Long = nowMs()) {
-        lastVadSpeechAtMs = now
-        lastDialogActivityAtMs = now
+        synchronized(clockLock) {
+            tentativeListeningActive = false
+            lastVadSpeechAtMs = now
+            lastDialogActivityAtMs = now
+        }
     }
 
     fun markBargeIn(now: Long = nowMs()) {
-        lastDialogActivityAtMs = now
+        synchronized(clockLock) {
+            tentativeListeningActive = false
+            lastDialogActivityAtMs = now
+        }
     }
 
     fun setActiveSpeechOrigin(origin: ActiveSpeechOrigin) {
@@ -306,7 +388,10 @@ class ProactivePushIdleGate(
         when (origin) {
             ActiveSpeechOrigin.DIALOG_TURN,
             ActiveSpeechOrigin.GREETING -> {
-                lastDialogActivityAtMs = now
+                synchronized(clockLock) {
+                    tentativeListeningActive = false
+                    lastDialogActivityAtMs = now
+                }
             }
             ActiveSpeechOrigin.PROACTIVE_PUSH -> {
                 lastProactivePushEndedAtMs = now
@@ -322,8 +407,12 @@ class ProactivePushIdleGate(
         announcedKeys.clear()
         activeSpeechOrigin = ActiveSpeechOrigin.NONE
         lastProactivePushEndedAtMs = 0L
-        lastVadSpeechAtMs = 0L
-        lastDialogActivityAtMs = now
+        synchronized(clockLock) {
+            tentativeListeningActive = false
+            preUtteranceDialogActivityAtMs = now
+            lastVadSpeechAtMs = 0L
+            lastDialogActivityAtMs = now
+        }
     }
 
     fun hasPendingItems(): Boolean = queue.isNotEmpty()

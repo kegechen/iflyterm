@@ -24,6 +24,7 @@ import java.io.OutputStream
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -3863,132 +3864,156 @@ class AgyApiClient(
             .build()
         val call = voiceSseClient.newCall(req)
         call.enqueue(object : Callback {
+            private val terminalDelivered = AtomicBoolean(false)
+
+            private fun deliverDone(fullText: String, deferredToPush: Boolean) {
+                if (terminalDelivered.compareAndSet(false, true)) {
+                    listener.onDone(fullText, deferredToPush)
+                }
+            }
+
+            private fun deliverError(message: String, errorCode: String) {
+                if (terminalDelivered.compareAndSet(false, true)) {
+                    listener.onError(message, errorCode)
+                }
+            }
+
             override fun onFailure(call: Call, e: IOException) {
                 if (!call.isCanceled()) {
-                    listener.onError(e.message ?: "网络连接错误", "transport_error")
+                    deliverError(e.message ?: "网络连接错误", "transport_error")
                 }
             }
 
             override fun onResponse(call: Call, response: Response) {
-                listener.onFirstResponseByte()
-                response.use { resp ->
-                    if (!resp.isSuccessful) {
-                        val errBody = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
-                        listener.onError("HTTP ${resp.code}: ${errBody.take(160)}", "http_${resp.code}")
-                        return
-                    }
-                    val source = resp.body?.source()
-                    if (source == null) {
-                        listener.onError("空响应流", "transport_error")
-                        return
-                    }
-                    var currentEvent = ""
-                    var sawDone = false
-                    var sawError = false
-                    try {
-                        while (!call.isCanceled() && !source.exhausted()) {
-                            val line = source.readUtf8Line() ?: break
-                            if (line.isEmpty()) {
-                                currentEvent = ""
-                                continue
-                            }
-                            if (line.startsWith(":")) {
-                                // SSE heartbeat (: ping)
-                                continue
-                            }
-                            if (line.startsWith("event:")) {
-                                currentEvent = line.removePrefix("event:").trim()
-                                continue
-                            }
-                            if (line.startsWith("data:")) {
-                                val data = line.removePrefix("data:").trim()
-                                if (currentEvent == "ui_action") {
-                                    val parsedAction = io.qzz.ifly.agychat.voice.VoiceUiActionLogic
-                                        .parseVoiceUiActionJson(data)
-                                    if (parsedAction != null) {
-                                        listener.onUiAction(parsedAction)
-                                    }
+                try {
+                    listener.onFirstResponseByte()
+                    response.use { resp ->
+                        if (!resp.isSuccessful) {
+                            val errBody = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
+                            deliverError("HTTP ${resp.code}: ${errBody.take(160)}", "http_${resp.code}")
+                            return
+                        }
+                        val source = resp.body?.source()
+                        if (source == null) {
+                            deliverError("空响应流", "transport_error")
+                            return
+                        }
+                        var currentEvent = ""
+                        try {
+                            while (!call.isCanceled() && !source.exhausted()) {
+                                val line = source.readUtf8Line() ?: break
+                                if (line.isEmpty()) {
+                                    currentEvent = ""
                                     continue
                                 }
-                                val obj = runCatching { JSONObject(data) }.getOrNull() ?: continue
-                                when (currentEvent) {
-                                    "meta" -> {
-                                        listener.onMeta(
-                                            obj.optString("voice_session_id", voiceSessionId),
-                                            obj.optString("turn_id", turnId),
-                                            obj.optBoolean("replayed", false)
-                                        )
-                                        val eng = obj.optString("engine_mode", "")
-                                        val mod = obj.optString("model", "")
-                                        val src = obj.optString("route_source", "")
-                                        if (eng.isNotEmpty() || mod.isNotEmpty()) {
-                                            listener.onEngineInfo(eng, mod, src)
+                                if (line.startsWith(":")) {
+                                    // SSE heartbeat (: ping)
+                                    continue
+                                }
+                                if (line.startsWith("event:")) {
+                                    currentEvent = line.removePrefix("event:").trim()
+                                    continue
+                                }
+                                if (line.startsWith("data:")) {
+                                    val data = line.removePrefix("data:").trim()
+                                    if (currentEvent == "ui_action") {
+                                        val parsedAction = io.qzz.ifly.agychat.voice.VoiceUiActionLogic
+                                            .parseVoiceUiActionJson(data)
+                                        if (parsedAction != null) {
+                                            listener.onUiAction(parsedAction)
                                         }
+                                        continue
                                     }
-                                    "tool_status" -> listener.onToolStatus(
-                                        obj.optString("tool", ""),
-                                        obj.optString("message", "")
-                                    )
-                                    "delta" -> {
-                                        val delta = obj.optString("text", "")
-                                        if (delta.isNotEmpty()) listener.onDelta(delta)
-                                    }
-                                    "pending_dispatch" -> {
-                                        listener.onPendingDispatch(
-                                            VoicePendingDispatch(
-                                                dispatchId = obj.optString("dispatch_id", ""),
-                                                voiceSessionId = obj.optString("voice_session_id", voiceSessionId),
-                                                targetWtPid = obj.optLong("target_wt_pid", 0L),
-                                                targetShortCode = obj.optString("target_short_code", ""),
-                                                targetConvId = obj.optString("target_conv_id", ""),
-                                                targetTitle = obj.optString("target_title", ""),
-                                                targetCwd = obj.optString("target_cwd", ""),
-                                                targetState = obj.optString("target_state", ""),
-                                                targetStateReason = obj.optString("target_state_reason", ""),
-                                                prompt = obj.optString("prompt", ""),
-                                                summary = obj.optString("summary", ""),
-                                                expectedHash = obj.optString("expected_hash", ""),
-                                                expiresAtMs = obj.optLong("expires_at_ms", 0L)
+                                    val obj = runCatching { JSONObject(data) }.getOrNull() ?: continue
+                                    when (currentEvent) {
+                                        "meta" -> {
+                                            listener.onMeta(
+                                                obj.optString("voice_session_id", voiceSessionId),
+                                                obj.optString("turn_id", turnId),
+                                                obj.optBoolean("replayed", false)
                                             )
+                                            val eng = obj.optString("engine_mode", "")
+                                            val mod = obj.optString("model", "")
+                                            val src = obj.optString("route_source", "")
+                                            if (eng.isNotEmpty() || mod.isNotEmpty()) {
+                                                listener.onEngineInfo(eng, mod, src)
+                                            }
+                                        }
+                                        "tool_status" -> listener.onToolStatus(
+                                            obj.optString("tool", ""),
+                                            obj.optString("message", "")
                                         )
-                                    }
-                                    "auto_dispatched" -> {
-                                        listener.onAutoDispatched(
-                                            obj.optString("delivery_mode", "direct"),
-                                            obj.optString("summary", ""),
-                                            obj.optString("reason", "")
-                                        )
-                                    }
-                                    "hangup" -> {
-                                        listener.onHangup(
-                                            obj.optString("reason", "user_requested"),
-                                            obj.optString("farewell", "")
-                                        )
-                                    }
-                                    "done" -> {
-                                        sawDone = true
-                                        listener.onDone(
-                                            obj.optString("full_text", ""),
-                                            obj.optBoolean("deferred_to_push", false)
-                                        )
-                                    }
-                                    "error" -> {
-                                        sawError = true
-                                        listener.onError(
-                                            obj.optString("message", "语音助手返回错误"),
-                                            obj.optString("code", "")
-                                        )
+                                        "delta" -> {
+                                            val delta = obj.optString("text", "")
+                                            if (delta.isNotEmpty()) listener.onDelta(delta)
+                                        }
+                                        "pending_dispatch" -> {
+                                            listener.onPendingDispatch(
+                                                VoicePendingDispatch(
+                                                    dispatchId = obj.optString("dispatch_id", ""),
+                                                    voiceSessionId = obj.optString("voice_session_id", voiceSessionId),
+                                                    targetWtPid = obj.optLong("target_wt_pid", 0L),
+                                                    targetShortCode = obj.optString("target_short_code", ""),
+                                                    targetConvId = obj.optString("target_conv_id", ""),
+                                                    targetTitle = obj.optString("target_title", ""),
+                                                    targetCwd = obj.optString("target_cwd", ""),
+                                                    targetState = obj.optString("target_state", ""),
+                                                    targetStateReason = obj.optString("target_state_reason", ""),
+                                                    prompt = obj.optString("prompt", ""),
+                                                    summary = obj.optString("summary", ""),
+                                                    expectedHash = obj.optString("expected_hash", ""),
+                                                    expiresAtMs = obj.optLong("expires_at_ms", 0L)
+                                                )
+                                            )
+                                        }
+                                        "auto_dispatched" -> {
+                                            listener.onAutoDispatched(
+                                                obj.optString("delivery_mode", "direct"),
+                                                obj.optString("summary", ""),
+                                                obj.optString("reason", "")
+                                            )
+                                        }
+                                        "hangup" -> {
+                                            listener.onHangup(
+                                                obj.optString("reason", "user_requested"),
+                                                obj.optString("farewell", "")
+                                            )
+                                        }
+                                        "done" -> {
+                                            deliverDone(
+                                                obj.optString("full_text", ""),
+                                                obj.optBoolean("deferred_to_push", false)
+                                            )
+                                        }
+                                        "error" -> {
+                                            deliverError(
+                                                obj.optString("message", "语音助手返回错误"),
+                                                obj.optString("code", "")
+                                            )
+                                        }
                                     }
                                 }
                             }
+                            if (!call.isCanceled() && !terminalDelivered.get()) {
+                                deliverError("实时连接意外中断（发生网络错误），可重试当前轮", "transport_error")
+                            }
+                        } catch (e: IOException) {
+                            if (!call.isCanceled() && !terminalDelivered.get()) {
+                                deliverError("SSE 连接中断: ${e.message ?: "网络错误"}", "transport_error")
+                            }
                         }
-                        if (!call.isCanceled() && !sawDone && !sawError) {
-                            listener.onError("实时连接意外中断（发生网络错误），可重试当前轮", "transport_error")
+                    }
+                } catch (t: Throwable) {
+                    if (!call.isCanceled() && !terminalDelivered.get()) {
+                        runCatching {
+                            deliverError(
+                                "SSE 解析异常: ${t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName}",
+                                "stream_exception"
+                            )
                         }
-                    } catch (e: IOException) {
-                        if (!call.isCanceled() && !sawDone && !sawError) {
-                            listener.onError("SSE 连接中断: ${e.message ?: "网络错误"}", "transport_error")
-                        }
+                    }
+                    if (t is Error) {
+                        throw t
                     }
                 }
             }
