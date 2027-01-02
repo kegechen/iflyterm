@@ -802,10 +802,10 @@ class ComposerVoiceController(
         // Update 9-bar waveform colors for the active stage
         val waveListen = Color.parseColor(if (night) "#60A5FA" else "#2563EB")
         val waveThink = when (stage) {
-            DictationUiStage.TRANSCRIBING -> Color.parseColor(if (night) "#B360A5FA" else "#B32563EB") // 70% brand blue
-            else -> Color.parseColor(if (night) "#8094A3B8" else "#8064748B") // 50% soft slate blue
+            DictationUiStage.TRANSCRIBING -> Color.parseColor(if (night) "#B360A5FA" else "#CC2563EB") // 70% dark / 80% light brand blue
+            else -> Color.parseColor(if (night) "#B394A3B8" else "#D964748B") // 70% dark / 85% light soft slate blue
         }
-        val waveMuted = Color.parseColor(if (night) "#73FCA5A5" else "#73DC2626") // 45% coral red
+        val waveMuted = Color.parseColor(if (night) "#99FCA5A5" else "#CCDC2626") // 60% dark / 80% light coral red
         dictWaveView.setModeColors(
             listening = waveListen,
             speaking = waveListen,
@@ -821,7 +821,7 @@ class ComposerVoiceController(
                     shape = GradientDrawable.RECTANGLE
                     cornerRadius = 18f * dp
                     setColor(baseInputFill)
-                    setStroke((1f * dp).toInt().coerceAtLeast(1), Color.parseColor(if (night) "#475569" else "#94A3B8"))
+                    setStroke((1f * dp).toInt().coerceAtLeast(1), Color.parseColor("#64748B"))
                 }
                 etMessage.maxLines = 3
                 etMessage.minHeight = (34 * dp).toInt()
@@ -899,6 +899,9 @@ class ComposerVoiceController(
     private fun handleHoldTouchEvent(v: View, event: MotionEvent, isBottomBlankZone: Boolean): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                v.animate().cancel()
+                v.scaleX = 1f
+                v.scaleY = 1f
                 clearHoldPendingRunnable()
                 holdStartRawX = event.rawX
                 holdStartRawY = event.rawY
@@ -1516,7 +1519,7 @@ class ComposerVoiceController(
         }
         tvPolishOriginal.text = "整理前原文：$currentPolishRaw"
         tvPolishOriginal.visibility = if (showingOriginalInPreview) View.VISIBLE else View.GONE
-        btnToggleOriginal.text = if (showingOriginalInPreview) "收起原文 ▴" else "查看原文 ▾"
+        btnToggleOriginal.text = if (showingOriginalInPreview) "收起原文 ▴\uFE0E" else "查看原文 ▾\uFE0E"
         tvPolishError.visibility = View.GONE
         tvPolishBody.visibility = View.VISIBLE
         tvPolishBody.text = currentPolishText
@@ -1880,7 +1883,7 @@ class ComposerVoiceController(
             }
         }
         btnToggleOriginal = TextView(activity).apply {
-            text = "查看原文 ▾"
+            text = "查看原文 ▾\uFE0E"
             textSize = 11.5f
             setTextColor(metaFg)
             gravity = Gravity.CENTER
@@ -1898,7 +1901,7 @@ class ComposerVoiceController(
             setOnClickListener {
                 showingOriginalInPreview = !showingOriginalInPreview
                 tvPolishOriginal.visibility = if (showingOriginalInPreview) View.VISIBLE else View.GONE
-                text = if (showingOriginalInPreview) "收起原文 ▴" else "查看原文 ▾"
+                text = if (showingOriginalInPreview) "收起原文 ▴\uFE0E" else "查看原文 ▾\uFE0E"
             }
         }
         btnPolishClose = TextView(activity).apply {
