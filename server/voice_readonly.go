@@ -323,19 +323,25 @@ func (vc *voiceConciergeManager) pendingQueueCountReadOnly(convID string, wtPID 
 }
 
 // marshalFocusSnapshotWithBudget serializes the focus snapshot JSON while strictly enforcing
-// len(out) <= maxBytes (2200B UTF-8) by progressively trimming lower-priority sections:
-// other_active_sessions -> recent_turns -> pending_items -> brief arrays/summary strings.
+// len(out) <= maxBytes (2200B UTF-8) by progressively compacting and trimming lower-priority
+// sections while preserving truncation metadata so the LLM never assumes omitted sessions are inactive:
+// compact other_active_sessions -> trim recent_turns(80r) -> trim other_active_sessions (with
+// other_active_sessions_total/truncated) -> recent_turns -> pending_items -> brief arrays.
 func marshalFocusSnapshotWithBudget(
 	sessionObj map[string]any,
 	queueObj map[string]any,
 	recent []map[string]any,
 	others []map[string]any,
+	totalOthers int,
 	maxBytes int,
 ) string {
 	if maxBytes <= 0 {
 		maxBytes = voiceFocusSnapshotMaxBytes
 	}
-	build := func(r []map[string]any, o []map[string]any) string {
+	if totalOthers < len(others) {
+		totalOthers = len(others)
+	}
+	build := func(r []map[string]any, o []map[string]any, includeTruncMeta bool) string {
 		payload := map[string]any{
 			"session":      sessionObj,
 			"queue_status": queueObj,
@@ -346,20 +352,76 @@ func marshalFocusSnapshotWithBudget(
 		if len(o) > 0 {
 			payload["other_active_sessions"] = o
 		}
+		if includeTruncMeta && totalOthers > len(o) {
+			payload["other_active_sessions_total"] = totalOthers
+			payload["other_active_sessions_truncated"] = true
+		}
 		return marshalToolJSON(payload)
 	}
 
-	out := build(recent, others)
+	out := build(recent, others, true)
 	if len(out) <= maxBytes {
 		return out
 	}
 
-	// 1. Progressively trim other_active_sessions (keep urgent/busy ones first, drop tail).
-	curOthers := others
-	for _, capN := range []int{6, 3, 1, 0} {
+	// 1a. Compact other_active_sessions entries (keep core identity & state) before dropping any tab.
+	compactOthers := make([]map[string]any, 0, len(others))
+	for _, it := range others {
+		cp := map[string]any{
+			"wt_pid":     it["wt_pid"],
+			"short_code": it["short_code"],
+			"run_state":  it["run_state"],
+		}
+		aliasStr, _ := it["alias"].(string)
+		titleStr, _ := it["title"].(string)
+		if aliasStr != "" {
+			cp["alias"] = truncateRunes(aliasStr, 16)
+		}
+		if titleStr != "" {
+			cp["title"] = truncateRunes(titleStr, 20)
+		}
+		if aliasStr == "" && titleStr == "" {
+			if roleStr, _ := it["role"].(string); roleStr != "" {
+				cp["role"] = truncateRunes(roleStr, 12)
+			}
+		}
+		if bk, _ := it["busy_kind"].(string); bk != "" && bk != stateIdle && bk != "main_busy" {
+			cp["busy_kind"] = bk
+		}
+		compactOthers = append(compactOthers, cp)
+	}
+	if len(compactOthers) > 0 {
+		out = build(recent, compactOthers, true)
+		if len(out) <= maxBytes {
+			return out
+		}
+	}
+
+	// 1b. Lightly trim recent_turns to 80 runes before dropping other_active_sessions so multi-tab hosts stay visible.
+	curRecent := make([]map[string]any, len(recent))
+	for i := range recent {
+		cp := make(map[string]any, len(recent[i]))
+		for k, v := range recent[i] {
+			cp[k] = v
+		}
+		if c, ok := cp["content"].(string); ok {
+			cp["content"] = truncateRunes(c, 80)
+		}
+		curRecent[i] = cp
+	}
+	curOthers := compactOthers
+	if len(curRecent) > 0 {
+		out = build(curRecent, curOthers, true)
+		if len(out) <= maxBytes {
+			return out
+		}
+	}
+
+	// 1c. Progressively trim other_active_sessions while emitting total/truncated metadata.
+	for _, capN := range []int{8, 6, 3, 1, 0} {
 		if len(curOthers) > capN {
 			curOthers = curOthers[:capN]
-			out = build(recent, curOthers)
+			out = build(curRecent, curOthers, true)
 			if len(out) <= maxBytes {
 				return out
 			}
@@ -367,34 +429,24 @@ func marshalFocusSnapshotWithBudget(
 	}
 
 	// 2. Progressively trim recent_turns content runes and count.
-	curRecent := make([]map[string]any, len(recent))
-	for i := range recent {
-		cp := make(map[string]any, len(recent[i]))
-		for k, v := range recent[i] {
-			cp[k] = v
+	for i := range curRecent {
+		if c, ok := curRecent[i]["content"].(string); ok {
+			curRecent[i]["content"] = truncateRunes(c, 40)
 		}
-		curRecent[i] = cp
 	}
-	for _, maxR := range []int{80, 40} {
-		for i := range curRecent {
-			if c, ok := curRecent[i]["content"].(string); ok {
-				curRecent[i]["content"] = truncateRunes(c, maxR)
-			}
-		}
-		out = build(curRecent, curOthers)
-		if len(out) <= maxBytes {
-			return out
-		}
+	out = build(curRecent, curOthers, true)
+	if len(out) <= maxBytes {
+		return out
 	}
 	if len(curRecent) > 1 {
 		curRecent = curRecent[len(curRecent)-1:]
-		out = build(curRecent, curOthers)
+		out = build(curRecent, curOthers, true)
 		if len(out) <= maxBytes {
 			return out
 		}
 	}
 	curRecent = nil
-	out = build(curRecent, curOthers)
+	out = build(curRecent, curOthers, true)
 	if len(out) <= maxBytes {
 		return out
 	}
@@ -404,7 +456,7 @@ func marshalFocusSnapshotWithBudget(
 		for _, capN := range []int{2, 0} {
 			if len(items) > capN {
 				queueObj["pending_items"] = items[:capN]
-				out = build(nil, nil)
+				out = build(nil, nil, true)
 				if len(out) <= maxBytes {
 					return out
 				}
@@ -416,13 +468,17 @@ func marshalFocusSnapshotWithBudget(
 	if t, ok := sessionObj["title"].(string); ok {
 		sessionObj["title"] = truncateRunes(t, 28)
 	}
-	out = build(nil, nil)
+	out = build(nil, nil, true)
 	if len(out) <= maxBytes {
 		return out
 	}
 	// Final safeguard: drop in_progress summary if extraordinarily verbose.
 	delete(queueObj, "in_progress")
-	return build(nil, nil)
+	out = build(nil, nil, true)
+	if len(out) <= maxBytes {
+		return out
+	}
+	return build(nil, nil, false)
 }
 
 // patchFocusSnapshotLiveFields overlays live O(1) volatile fields (has_pending_auth_prompt,
@@ -460,13 +516,52 @@ func patchFocusSnapshotLiveFields(
 	if len(out) <= voiceFocusSnapshotMaxBytes {
 		return out
 	}
-	// Trim other_active_sessions / recent_turns if live patch pushed bytes over 2200.
+	// Trim lower-priority sections if live patch pushed bytes over 2200,
+	// following the same progressive degradation chain as marshalFocusSnapshotWithBudget
+	// so truncation metadata survives wherever possible and len(out) stays <= maxBytes.
+	if rawOthers, ok := doc["other_active_sessions"].([]any); ok && len(rawOthers) > 0 {
+		if _, hasTotal := doc["other_active_sessions_total"]; !hasTotal {
+			doc["other_active_sessions_total"] = len(rawOthers)
+		}
+		doc["other_active_sessions_truncated"] = true
+	}
 	delete(doc, "other_active_sessions")
 	out = marshalToolJSON(doc)
 	if len(out) <= voiceFocusSnapshotMaxBytes {
 		return out
 	}
 	delete(doc, "recent_turns")
+	out = marshalToolJSON(doc)
+	if len(out) <= voiceFocusSnapshotMaxBytes {
+		return out
+	}
+	if qs, ok := doc["queue_status"].(map[string]any); ok {
+		delete(qs, "pending_items")
+		out = marshalToolJSON(doc)
+		if len(out) <= voiceFocusSnapshotMaxBytes {
+			return out
+		}
+	}
+	if sess, ok := doc["session"].(map[string]any); ok {
+		delete(sess, "active_tasks_brief")
+		delete(sess, "active_timers_brief")
+		if tl, ok := sess["title"].(string); ok {
+			sess["title"] = truncateRunes(tl, 28)
+		}
+		out = marshalToolJSON(doc)
+		if len(out) <= voiceFocusSnapshotMaxBytes {
+			return out
+		}
+	}
+	if qs, ok := doc["queue_status"].(map[string]any); ok {
+		delete(qs, "in_progress")
+		out = marshalToolJSON(doc)
+		if len(out) <= voiceFocusSnapshotMaxBytes {
+			return out
+		}
+	}
+	delete(doc, "other_active_sessions_total")
+	delete(doc, "other_active_sessions_truncated")
 	return marshalToolJSON(doc)
 }
 

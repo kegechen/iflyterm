@@ -489,8 +489,12 @@ func hasVoiceInspectStateCue(low string) bool {
 
 func hasVoiceListSessionsCue(low string) bool {
 	return hasAnySubstring(low, []string{
-		"活跃会话", "所有会话", "全部会话", "有哪些会话", "几个会话", "会话列表", "窗口列表",
-		"谁在忙", "哪个会话", "其他会话", "别的会话", "另一个会话", "其他窗口", "别的窗口",
+		"活跃会话", "活跃状态", "哪些活跃", "谁活跃", "活跃吗", "活不活跃", "是否活跃",
+		"所有会话", "全部会话", "有哪些会话", "哪些会话", "几个会话", "会话列表",
+		"窗口列表", "哪些窗口", "几个窗口", "所有窗口", "全部窗口",
+		"谁在忙", "谁在线", "在线会话", "在不在线", "谁在跑", "谁在干活", "谁空闲", "谁闲着",
+		"各自状态", "大家的状态", "都什么状态", "都在干嘛", "都在做什么",
+		"哪个会话", "其他会话", "别的会话", "另一个会话", "其他窗口", "别的窗口",
 	})
 }
 
@@ -602,6 +606,7 @@ func detectCrossSessionReference(reqText string, focusWTPID uint32, tabs []AgyTa
 	focusRoleID := ""
 	focusShort := ""
 	focusProj := ""
+	focusTitle := ""
 	if focusTab != nil {
 		focusAlias = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(focusTab.Alias, "@")))
 		if focusTab.Role != nil {
@@ -610,6 +615,7 @@ func detectCrossSessionReference(reqText string, focusWTPID uint32, tabs []AgyTa
 		}
 		focusShort = strings.ToLower(strings.TrimSpace(voiceShortCode(focusTab.ConversationID, focusTab.WTPID)))
 		focusProj = strings.ToLower(strings.TrimSpace(filepath.Base(strings.TrimSpace(focusTab.Cwd))))
+		focusTitle = strings.ToLower(strings.TrimSpace(focusTab.Title))
 	}
 
 	// 2. Explicit @mention or #shortcode pointing to anything other than focus tab.
@@ -635,9 +641,12 @@ func detectCrossSessionReference(reqText string, focusWTPID uint32, tabs []AgyTa
 		return true
 	}
 
-	// 4. Scan other active tabs for non-focus alias / role / 4-char short code / distinct project dir.
+	// 4. Scan other active agent tabs for non-focus alias / role / short title / 4-char short code / distinct project dir.
+	lowNoSpace := strings.ReplaceAll(low, " ", "")
+	focusTitleNoSpace := strings.ReplaceAll(focusTitle, " ", "")
+	focusProjNoSpace := strings.ReplaceAll(focusProj, " ", "")
 	for _, t := range tabs {
-		if t.WTPID == focusWTPID {
+		if t.WTPID == focusWTPID || !isVoiceAgentTab(t) {
 			continue
 		}
 		if a := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(t.Alias, "@"))); a != "" && a != focusAlias && containsDistinctToken(low, a) {
@@ -654,6 +663,27 @@ func detectCrossSessionReference(reqText string, focusWTPID uint32, tabs []AgyTa
 				return true
 			}
 		}
+		if tl := strings.ToLower(strings.TrimSpace(t.Title)); tl != "" {
+			tlNoSpace := strings.ReplaceAll(tl, " ", "")
+			skipTitle := tl == focusTitle ||
+				tlNoSpace == focusTitleNoSpace ||
+				(focusProj != "" && (tl == focusProj || tlNoSpace == focusProjNoSpace))
+			if !skipTitle {
+				rLen := len([]rune(tl))
+				if rLen >= 2 && rLen <= 16 {
+					if containsNonASCII(tl) {
+						if containsTokenWithASCIIBoundaries(low, tl) {
+							return true
+						}
+						if len([]rune(tlNoSpace)) >= 2 && containsTokenWithASCIIBoundaries(lowNoSpace, tlNoSpace) {
+							return true
+						}
+					} else if containsDistinctToken(low, tl) {
+						return true
+					}
+				}
+			}
+		}
 		if sc := strings.ToLower(strings.TrimSpace(voiceShortCode(t.ConversationID, t.WTPID))); len(sc) >= 4 && sc != focusShort && containsDistinctToken(low, sc) {
 			return true
 		}
@@ -663,6 +693,38 @@ func detectCrossSessionReference(reqText string, focusWTPID uint32, tabs []AgyTa
 	}
 
 	return false
+}
+
+func containsNonASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return true
+		}
+	}
+	return false
+}
+
+func containsTokenWithASCIIBoundaries(haystack, needle string) bool {
+	if needle == "" {
+		return false
+	}
+	needLeftBoundary := isASCIIAlphaNumByte(needle[0])
+	needRightBoundary := isASCIIAlphaNumByte(needle[len(needle)-1])
+	start := 0
+	for {
+		idx := strings.Index(haystack[start:], needle)
+		if idx < 0 {
+			return false
+		}
+		abs := start + idx
+		end := abs + len(needle)
+		leftOK := !needLeftBoundary || abs == 0 || !isASCIIAlphaNumByte(haystack[abs-1])
+		rightOK := !needRightBoundary || end == len(haystack) || !isASCIIAlphaNumByte(haystack[end])
+		if leftOK && rightOK {
+			return true
+		}
+		start = abs + 1
+	}
 }
 
 // containsDistinctToken checks substring presence while enforcing ASCII word boundaries
