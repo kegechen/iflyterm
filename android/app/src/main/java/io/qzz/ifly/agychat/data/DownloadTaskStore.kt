@@ -549,6 +549,61 @@ object DownloadTaskStore {
         notifyListeners()
     }
 
+    /**
+     * Host-deletion cleanup: cancels any in-flight tasks for [hostId], removes that host's task
+     * history records, and deletes internal `.part` breakpoint temp files.
+     *
+     * RED-LINE: NEVER deletes completed files or user-exported files in public `Download/iFlyTerm/`
+     * (`publicUri` and completed `localPath` files are strictly untouched).
+     */
+    fun clearHostPendingDownloads(context: Context, hostId: String) {
+        if (hostId.isBlank()) return
+        val appCtx = context.applicationContext
+        init(appCtx)
+        val removedTasks = mutableListOf<DownloadTask>()
+        synchronized(lock) {
+            val it = tasks.iterator()
+            while (it.hasNext()) {
+                val t = it.next()
+                if (t.sourceType == DownloadTask.SOURCE_HOST_FILE && t.hostId == hostId) {
+                    removedTasks.add(t.copy())
+                    it.remove()
+                }
+            }
+            if (removedTasks.isNotEmpty()) {
+                saveToPrefsLocked(appCtx)
+            }
+        }
+        if (removedTasks.isEmpty()) return
+
+        for (r in removedTasks) {
+            deletedFlags[r.id] = true
+            pausedFlags[r.id] = true
+            activeRunTokens.remove(r.id)
+            activeCalls.remove(r.id)?.cancel()
+            cancelNotification(appCtx, r.id)
+            if (r.localPath.isNotBlank()) {
+                ApkInspector.invalidateByPath(r.localPath)
+            }
+            if (r.publicUri.isNotBlank()) {
+                ApkInspector.invalidateByPublicUri(r.publicUri)
+            }
+            // Only remove internal .part temporary files; NEVER touch completed localPath or publicUri.
+            if (r.partPath.isNotBlank()) {
+                val pf = File(r.partPath)
+                if (pf.name.endsWith(".part", ignoreCase = true) || r.status != DownloadTask.STATUS_COMPLETED) {
+                    runCatching { if (pf.exists()) pf.delete() }
+                }
+            }
+            if (r.localPath.isNotBlank()) {
+                val fallbackPart = File("${r.localPath}.part")
+                runCatching { if (fallbackPart.exists()) fallbackPart.delete() }
+            }
+            taskLocks.remove(r.id)
+        }
+        notifyListeners()
+    }
+
     internal fun isPublicUriReadable(context: Context, uriStr: String): Boolean {
         val trimmed = uriStr.trim()
         if (trimmed.isEmpty()) return false

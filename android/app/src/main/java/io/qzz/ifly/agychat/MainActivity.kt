@@ -6303,7 +6303,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun showHostEditorSheet(editingHost: HostProfile?) {
         val app = AgyChatApp.instance
-        val isEditingCurrent = editingHost != null && editingHost.id == app.getActiveHostId()
+        val latestEditingHost = editingHost?.let { HostStore.getHost(it.id) ?: it }
+        val isEditingCurrent = latestEditingHost != null && latestEditingHost.id == app.getActiveHostId()
         val st = if (isEditingCurrent) app.getActiveTunnelStatus() else null
         val dp = resources.displayMetrics.density
 
@@ -6622,6 +6623,49 @@ class MainActivity : AppCompatActivity() {
         box.addView(ThemeHelper.createFieldLabel(this, "该主机默认启动 / 恢复命令"))
         box.addView(etDefaultCmd)
 
+        val initialNoLocalCache = latestEditingHost?.noLocalCache == true
+        val swNoLocalCache = com.google.android.material.materialswitch.MaterialSwitch(this).apply {
+            isChecked = initialNoLocalCache
+            isFocusable = false
+            contentDescription = "此主机禁用本地缓存"
+        }
+        val noLocalCacheRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = (56 * dp).toInt()
+            setBackgroundResource(R.drawable.bg_settings_group)
+            setPadding((12 * dp).toInt(), (10 * dp).toInt(), (10 * dp).toInt(), (10 * dp).toInt())
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { swNoLocalCache.toggle() }
+        }
+        val noCacheTextCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        noCacheTextCol.addView(TextView(this).apply {
+            text = "此主机禁用本地缓存"
+            textSize = 14f
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
+        })
+        noCacheTextCol.addView(TextView(this).apply {
+            text = "开启后该主机预览与快照均不落盘，切换或退出即清内存"
+            textSize = 11.5f
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
+            setLineSpacing(0f, 1.25f)
+            setPadding(0, (2 * dp).toInt(), 0, 0)
+        })
+        noLocalCacheRow.addView(
+            noCacheTextCol,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = (10 * dp).toInt()
+            }
+        )
+        noLocalCacheRow.addView(swNoLocalCache)
+        box.addView(
+            noLocalCacheRow,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (12 * dp).toInt()
+            }
+        )
+
         box.setPadding(box.paddingLeft, box.paddingTop, box.paddingRight, (12 * dp).toInt())
         val maxScrollH = (resources.displayMetrics.heightPixels * 0.60f).toInt()
         val scroll = MaxHeightScrollView(this, maxScrollH).apply {
@@ -6708,7 +6752,8 @@ class MainActivity : AppCompatActivity() {
                     )
                 ) editingHost!!.relaySub else ""
 
-                val profile = (editingHost ?: HostProfile(
+                val nextNoLocalCache = swNoLocalCache.isChecked
+                val profile = (latestEditingHost ?: HostProfile(
                     id = HostStore.newHostId(),
                     name = resolvedName,
                     mode = selectedMode
@@ -6723,7 +6768,8 @@ class MainActivity : AppCompatActivity() {
                     tsTargetHost = targetHost,
                     directUrl = directUrl,
                     launchCmd = defaultCmd,
-                    lastUsedAt = System.currentTimeMillis()
+                    lastUsedAt = System.currentTimeMillis(),
+                    noLocalCache = nextNoLocalCache
                 )
                 sheet.dismiss()
                 resetConnectionTracking(clearFetchError = true)
@@ -6734,7 +6780,17 @@ class MainActivity : AppCompatActivity() {
                     switchToIt = true
                 )
                 updateHostHeaderUi()
-                Toast.makeText(this@MainActivity, "已保存「${saved.name}」，正在后台连接...", Toast.LENGTH_SHORT).show()
+                if (latestEditingHost != null && !initialNoLocalCache && nextNoLocalCache) {
+                    app.clearHostLocalCachesAsync(saved.id) {
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                Toast.makeText(this@MainActivity, "已停用并清理该主机本地缓存", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                } else {
+                    Toast.makeText(this@MainActivity, "已保存「${saved.name}」，正在后台连接...", Toast.LENGTH_SHORT).show()
+                }
                 refreshStatusUi()
             }
         }
@@ -6751,7 +6807,7 @@ class MainActivity : AppCompatActivity() {
             activity = this,
             routeKey = "host_editor",
             dialog = sheet,
-            reopenSelf = { showHostEditorSheet(editingHost) }
+            reopenSelf = { showHostEditorSheet(latestEditingHost?.let { HostStore.getHost(it.id) ?: it }) }
         )
     }
 }

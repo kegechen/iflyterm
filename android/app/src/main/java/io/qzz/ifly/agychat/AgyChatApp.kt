@@ -10,7 +10,18 @@ import android.os.Looper
 import android.system.Os
 import android.webkit.CookieManager
 import android.webkit.WebStorage
+import io.qzz.ifly.agychat.cache.AndroidKeystoreCacheKeyProvider
+import io.qzz.ifly.agychat.cache.CachePrivacyConfig
+import io.qzz.ifly.agychat.cache.CachePrivacyMode
+import io.qzz.ifly.agychat.cache.CacheStorageStats
+import io.qzz.ifly.agychat.cache.CacheWipeReport
+import io.qzz.ifly.agychat.cache.ChunkedCacheCrypto
+import io.qzz.ifly.agychat.cache.EncryptedSnapshotCache
+import io.qzz.ifly.agychat.cache.HostMetadataRamCache
+import io.qzz.ifly.agychat.cache.LocalContentCache
+import io.qzz.ifly.agychat.cache.SharedPreferencesCachePrefsStore
 import io.qzz.ifly.agychat.data.AgyApiClient
+import io.qzz.ifly.agychat.data.AppUpdateManager
 import io.qzz.ifly.agychat.data.ChatSessionStore
 import io.qzz.ifly.agychat.data.DiagLogStore
 import io.qzz.ifly.agychat.data.DiagSyncAgent
@@ -24,6 +35,7 @@ import io.qzz.ifly.agychat.data.ServerHealthInfo
 import io.qzz.ifly.agychat.data.ServerUpgradeManager
 import io.qzz.ifly.agychat.data.SessionNotifier
 import io.qzz.ifly.agychat.data.SoundEffectManager
+import io.qzz.ifly.agychat.voice.VoiceModelPluginStore
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
@@ -72,6 +84,50 @@ class AgyChatApp : Application() {
 
     lateinit var api: AgyApiClient
         private set
+
+    lateinit var cacheCrypto: ChunkedCacheCrypto
+        private set
+
+    lateinit var cachePrivacyConfig: CachePrivacyConfig
+        private set
+
+    lateinit var localContentCache: LocalContentCache
+        private set
+
+    lateinit var encryptedSnapshotCache: EncryptedSnapshotCache
+        private set
+
+    lateinit var hostMetadataRamCache: HostMetadataRamCache
+        private set
+
+    private val inlineAudioStopHooks = CopyOnWriteArraySet<(hostId: String?) -> Unit>()
+
+    /**
+     * Reserved cleanup hook for `VoicePersonalRules` per-host offline cache (coordinated with REQ-3e11-609).
+     */
+    @Volatile
+    var onDeleteHostVoicePersonalRulesHook: ((context: android.content.Context, hostId: String) -> Unit)? = null
+
+    fun registerInlineAudioStopHook(hook: (hostId: String?) -> Unit) {
+        inlineAudioStopHooks.add(hook)
+    }
+
+    fun unregisterInlineAudioStopHook(hook: (hostId: String?) -> Unit) {
+        inlineAudioStopHooks.remove(hook)
+    }
+
+    private fun notifyStopInlineAudio(hostId: String?) {
+        val task = Runnable {
+            for (hook in inlineAudioStopHooks) {
+                runCatching { hook(hostId) }
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            task.run()
+        } else {
+            appHandler.post(task)
+        }
+    }
 
     // Serialized background worker for engine start/stop/hot-swap so JNI never blocks Android UI thread.
     private val tunnelExecutor = Executors.newSingleThreadExecutor { r ->
@@ -223,6 +279,7 @@ class AgyChatApp : Application() {
         DiagLogStore.init(this)
         RelayAccountStore.init(this)
         HostStore.initAndMigrate(this, prefs)
+        initLocalCacheSubsystem()
         DownloadTaskStore.init(this)
         SoundEffectManager.init(this)
         TsnetBridge.registerNetworkWatcher(this)
@@ -252,6 +309,238 @@ class AgyChatApp : Application() {
         syncRelayDirectoryAsync(force = true)
         triggerRelayAutoRenew()
         cleanupTransientCachesAsync()
+        appIoScope.launch {
+            localContentCache.sweepLegacyAndEphemeral(cacheDir, includeSharedExports = false)
+        }
+    }
+
+    private fun initLocalCacheSubsystem() {
+        val cachePrefs = SharedPreferencesCachePrefsStore(
+            getSharedPreferences(CACHE_PREFS_NAME, MODE_PRIVATE)
+        )
+        val previewCacheRoot = File(noBackupFilesDir, DIR_PREVIEW_CACHE)
+        val structCacheRoot = File(noBackupFilesDir, DIR_STRUCT_CACHE)
+        cachePrivacyConfig = CachePrivacyConfig(
+            prefs = cachePrefs,
+            freeBytesProvider = { noBackupFilesDir.usableSpace },
+            hostNoLocalCacheProvider = { hostId -> HostStore.isHostNoLocalCache(hostId) }
+        )
+        val keyProvider = AndroidKeystoreCacheKeyProvider(epochStore = cachePrefs)
+        cacheCrypto = ChunkedCacheCrypto(
+            keyProvider = keyProvider,
+            recoveryListener = cachePrivacyConfig
+        )
+        localContentCache = LocalContentCache(
+            rootDir = previewCacheRoot,
+            crypto = cacheCrypto,
+            privacyConfig = cachePrivacyConfig,
+            currentHostEpochProvider = { currentHostEpoch() }
+        )
+        encryptedSnapshotCache = EncryptedSnapshotCache(
+            rootDir = structCacheRoot,
+            crypto = cacheCrypto,
+            privacyConfig = cachePrivacyConfig,
+            currentHostEpochProvider = { currentHostEpoch() }
+        )
+        hostMetadataRamCache = HostMetadataRamCache(
+            privacyConfig = cachePrivacyConfig,
+            currentHostEpochProvider = { currentHostEpoch() }
+        )
+        cachePrivacyConfig.onDiskShredRequested = { _, _ ->
+            localContentCache.wipeDiskOnly()
+            encryptedSnapshotCache.wipeDiskOnly()
+        }
+    }
+
+    private fun auxiliaryCacheDirs(): List<File> = listOf(
+        File(cacheDir, LocalContentCache.DIR_PREVIEW_EPHEMERAL),
+        File(cacheDir, LocalContentCache.DIR_PREVIEW_TMP),
+        File(cacheDir, LocalContentCache.DIR_LEGACY_INLINE_AUDIO),
+        File(cacheDir, LocalContentCache.DIR_SHARED_TMP),
+        File(cacheDir, DIR_SHARED_EXPORTS),
+        File(cacheDir, DIR_INLINE_IMAGES),
+        File(cacheDir, DIR_SOUND_PACKS)
+    )
+
+    private fun clearAllChatImageThumbnails() {
+        val ids = HashSet<String>()
+        HostStore.listHosts().forEach { if (it.id.isNotBlank()) ids.add(it.id) }
+        getActiveHostId().takeIf { it.isNotBlank() }?.let { ids.add(it) }
+        for (id in ids) {
+            ChatImageHelper.clearHostThumbnails(id)
+        }
+    }
+
+    /**
+     * Collects unified local cache storage stats across preview dual buckets, encrypted snapshots,
+     * private auxiliary temp/sound directories, RAM caches, and usable device storage.
+     * NEVER counts or touches user-saved exports in system `Download/iFlyTerm/`.
+     */
+    fun collectCacheStorageStats(): CacheStorageStats {
+        return cachePrivacyConfig.collectStorageStats(
+            contentCache = localContentCache,
+            snapshotCache = encryptedSnapshotCache,
+            ramCache = hostMetadataRamCache,
+            auxiliaryDirs = auxiliaryCacheDirs()
+        )
+    }
+
+    /**
+     * Switches global cache privacy mode on a background thread (immediately crypto-shredding
+     * encrypted disk caches when leaving `ENCRYPTED_DISK`, and clearing RAM caches on `DISABLED`),
+     * then invokes [onDone] on the main thread.
+     */
+    fun setCachePrivacyModeAsync(
+        newMode: CachePrivacyMode,
+        onDone: ((CacheWipeReport?) -> Unit)? = null
+    ) {
+        appIoScope.launch {
+            if (newMode != CachePrivacyMode.ENCRYPTED_DISK) {
+                notifyStopInlineAudio(null)
+            }
+            val report = cachePrivacyConfig.switchModeWithCleanup(
+                newMode = newMode,
+                crypto = cacheCrypto,
+                contentCache = localContentCache,
+                snapshotCache = encryptedSnapshotCache,
+                ramCache = hostMetadataRamCache,
+                auxiliaryDirsToClean = auxiliaryCacheDirs(),
+                extraRamCleaner = {
+                    clearAllChatImageThumbnails()
+                    SessionRoleSheetHelper.clearAllCache()
+                    api.clearInactiveHostCaches(null)
+                    SoundEffectManager.clearAllDiskCache()
+                    localContentCache.sweepLegacyAndEphemeral(cacheDir, includeSharedExports = true)
+                }
+            )
+            if (newMode == CachePrivacyMode.MEMORY_ONLY && report != null) {
+                SoundEffectManager.clearAllDiskCache()
+                localContentCache.sweepLegacyAndEphemeral(cacheDir, includeSharedExports = false)
+            }
+            DiagLogStore.log(
+                "LocalCache",
+                "privacy mode set=${newMode.prefValue} effective=${cachePrivacyConfig.getEffectiveMode().prefValue} freed=${report?.freedDiskBytes ?: 0L}"
+            )
+            if (onDone != null) {
+                appHandler.post { onDone(report) }
+            }
+        }
+    }
+
+    /**
+     * Updates the disk cache quota tier and triggers background LRU trimming to enforce the new budget.
+     */
+    fun setCacheQuotaBytes(requestedBytes: Long): Long {
+        val normalized = cachePrivacyConfig.setQuotaBytes(requestedBytes)
+        appIoScope.launch {
+            localContentCache.trimToBudget()
+        }
+        return normalized
+    }
+
+    /**
+     * Performs one-click Crypto-Shredding across all encrypted caches, RAM caches, and private
+     * auxiliary temporary/sound directories (NEVER touches `Download/iFlyTerm/`), then invokes
+     * [onDone] on the main thread.
+     */
+    fun wipeAllLocalCachesAsync(
+        reason: String = "manual_wipe",
+        onDone: ((CacheWipeReport) -> Unit)? = null
+    ) {
+        appIoScope.launch {
+            notifyStopInlineAudio(null)
+            val report = cachePrivacyConfig.orchestrateCryptoShredAll(
+                crypto = cacheCrypto,
+                contentCache = localContentCache,
+                snapshotCache = encryptedSnapshotCache,
+                ramCache = hostMetadataRamCache,
+                auxiliaryDirsToClean = auxiliaryCacheDirs(),
+                extraCleaner = {
+                    localContentCache.sweepLegacyAndEphemeral(cacheDir, includeSharedExports = true)
+                    SoundEffectManager.clearAllDiskCache()
+                    clearAllChatImageThumbnails()
+                    SessionRoleSheetHelper.clearAllCache()
+                    api.clearInactiveHostCaches(null)
+                },
+                reason = reason
+            )
+            DiagLogStore.log(
+                "LocalCache",
+                "wipeAll reason=$reason epoch=${report.newKeyEpoch} freed=${report.freedDiskBytes}B duration=${report.durationMs}ms"
+            )
+            if (onDone != null) {
+                appHandler.post { onDone(report) }
+            }
+        }
+    }
+
+    /**
+     * Clears all local disk and RAM caches scoped to a single [hostId] in the background, then
+     * invokes [onDone] on the main thread.
+     */
+    fun clearHostLocalCachesAsync(
+        hostId: String,
+        onDone: (() -> Unit)? = null
+    ) {
+        appIoScope.launch {
+            if (hostId.isNotBlank()) {
+                notifyStopInlineAudio(hostId)
+                localContentCache.invalidateHost(hostId)
+                encryptedSnapshotCache.invalidateHost(hostId)
+                hostMetadataRamCache.invalidateHost(hostId)
+                api.clearHostCaches(hostId)
+                SessionRoleSheetHelper.clearHostCache(hostId)
+                ChatImageHelper.clearHostThumbnails(hostId)
+                SoundEffectManager.clearHostCache(hostId)
+                DiagLogStore.log("LocalCache", "cleared local caches for host=$hostId")
+            }
+            if (onDone != null) {
+                appHandler.post { onDone() }
+            }
+        }
+    }
+
+    /**
+     * Updates per-host privacy mode (`HostProfile.noLocalCache`). When turned ON (`true`),
+     * immediately invalidates and wipes that host's local disk & RAM caches, then invokes [onDone]
+     * on the main thread with the persisted effective flag.
+     */
+    fun setHostNoLocalCacheAsync(
+        hostId: String,
+        noLocalCache: Boolean,
+        onDone: ((Boolean) -> Unit)? = null
+    ) {
+        if (noLocalCache && hostId.isNotBlank()) {
+            // Synchronously bump hostGen before async cleanup so any in-flight 4-way commit
+            // cannot land on disk while noLocalCache is being persisted and old files wiped.
+            if (::localContentCache.isInitialized) {
+                localContentCache.bumpHostGen(hostId)
+            }
+            if (::encryptedSnapshotCache.isInitialized) {
+                encryptedSnapshotCache.bumpHostGen(hostId)
+            }
+        }
+        appIoScope.launch {
+            val updated = HostStore.setHostNoLocalCache(hostId, noLocalCache)
+            val effective = updated?.noLocalCache == true
+            if (updated != null && effective) {
+                notifyStopInlineAudio(hostId)
+                localContentCache.invalidateHost(hostId)
+                encryptedSnapshotCache.invalidateHost(hostId)
+                hostMetadataRamCache.invalidateHost(hostId)
+                api.clearHostCaches(hostId)
+                SessionRoleSheetHelper.clearHostCache(hostId)
+                ChatImageHelper.clearHostThumbnails(hostId)
+                SoundEffectManager.clearHostCache(hostId)
+                if (getActiveHostId() == hostId) {
+                    localContentCache.sweepLegacyAndEphemeral(cacheDir, includeSharedExports = false)
+                }
+            }
+            DiagLogStore.log("LocalCache", "host=$hostId noLocalCache=$effective")
+            if (onDone != null) {
+                appHandler.post { onDone(effective) }
+            }
+        }
     }
 
     fun cleanupTransientCachesAsync(
@@ -774,6 +1063,11 @@ class AgyChatApp : Application() {
         ChatSessionStore.onHostSwitched(targetHostId)
         DownloadTaskStore.onHostSwitched(this, targetHostId)
         api.onHostSwitched()
+        api.clearInactiveHostCaches(targetHostId)
+        if (::hostMetadataRamCache.isInitialized) {
+            hostMetadataRamCache.onHostSwitched(targetHostId)
+        }
+        notifyStopInlineAudio(null)
         DiagSyncAgent.onHostSwitched(targetHostId, epoch)
         SessionNotifier.onHostSwitched(targetHostId, epoch)
         SoundEffectManager.onHostSwitched()
@@ -838,6 +1132,9 @@ class AgyChatApp : Application() {
         SoundEffectManager.clearHostCache(saved.id)
         BtwSheetHelper.clearHostCache(saved.id)
         FedUiHelper.clearHostCache(saved.id)
+        if (saved.noLocalCache) {
+            clearHostLocalCachesAsync(saved.id)
+        }
         DiagLogStore.log(
             "HostStore",
             "upsert id=${saved.id} name=${saved.name} mode=${saved.mode.prefValue} switch=$switchToIt"
@@ -848,10 +1145,45 @@ class AgyChatApp : Application() {
         return saved
     }
 
-    fun deleteHostAsync(hostId: String) {
+    /**
+     * Complete 8-item host-deletion cleanup pipeline:
+     * 1. Remove host metadata & secret dir via [HostStore.deleteHost] (+ prefs & store caches).
+     * 2. Invalidate & wipe [localContentCache] (`preview_cache/<hostId>` + RAM + hostGen bump).
+     * 3. Invalidate & wipe [encryptedSnapshotCache] (`struct_cache/<hostId>` + RAM + hostGen bump).
+     * 4. Invalidate [hostMetadataRamCache] for [hostId].
+     * 5. Clear [AgyApiClient] per-host metadata caches (`fileSizeCache`/`resumeMetaCache`) and stop
+     *    active `ChatInlineAudioPlayer` playback for [hostId].
+     * 6. Clear [SessionRoleSheetHelper] per-host preset cache.
+     * 7. Clear [VoiceModelPluginStore.clearHostHotwords] + reserved [onDeleteHostVoicePersonalRulesHook].
+     * 8. Clear [DownloadTaskStore.clearHostPendingDownloads] (ONLY cancels pending tasks, task
+     *    records & internal `.part` temp files — NEVER deletes user-saved files in `Download/iFlyTerm/`)
+     *    and clear [AppUpdateManager] per-host beta opt-out/synced records.
+     *
+     * Fast in-memory & [HostStore] deletion runs synchronously so immediate UI callers stay consistent;
+     * disk/cache cleanup runs on [appIoScope] and invokes [onDone] on the main thread when complete.
+     */
+    fun deleteHostAsync(
+        hostId: String,
+        onDone: (() -> Unit)? = null
+    ) {
+        if (hostId.isBlank()) {
+            if (onDone != null) {
+                appHandler.post { onDone() }
+            }
+            return
+        }
         val wasActive = getActiveHostId() == hostId
+        // (1) HostStore deletion + fast in-memory/prefs cleanup (synchronous for UI list consistency).
         val nextActiveId = HostStore.deleteHost(hostId)
-        io.qzz.ifly.agychat.data.ColdStartSkeletonStore.clear(this, hostId)
+        // Synchronously bump hostGen on both encrypted disk caches so any in-flight downloads
+        // targeting a deleted (including non-active) host fail the 4-way commit gate immediately.
+        if (::localContentCache.isInitialized) {
+            localContentCache.bumpHostGen(hostId)
+        }
+        if (::encryptedSnapshotCache.isInitialized) {
+            encryptedSnapshotCache.bumpHostGen(hostId)
+        }
+        notifyStopInlineAudio(hostId)
         serverHealthByHost.remove(hostId)
         val editor = prefs.edit()
             .remove("recent_cwds::$hostId")
@@ -864,24 +1196,59 @@ class AgyChatApp : Application() {
             }
         }
         editor.apply()
+        // (4) HostMetadataRamCache
+        if (::hostMetadataRamCache.isInitialized) {
+            hostMetadataRamCache.invalidateHost(hostId)
+        }
+        // (5) AgyApiClient per-host caches
+        api.clearHostCaches(hostId)
+        // (6) SessionRoleSheetHelper per-host presets
+        SessionRoleSheetHelper.clearHostCache(hostId)
         ChatSessionStore.clearHostCache(hostId)
         ChatImageHelper.clearHostThumbnails(hostId)
         SlashCompletionHelper.clearHostCache(hostId)
-        SoundEffectManager.clearHostCache(hostId)
         BtwSheetHelper.clearHostCache(hostId)
         FedUiHelper.clearHostCache(hostId)
         ServerUpgradeManager.clearHost(hostId)
         DiagLogStore.clearHostOfflineErrors(hostId)
-        cleanupTransientCachesAsync(purgePreviewTmp = wasActive)
-        DiagLogStore.log("HostStore", "deleted host=$hostId wasActive=$wasActive nextActive=$nextActiveId")
+        // (8b) AppUpdateManager per-host beta channel prefs
+        AppUpdateManager.clearHostBetaOptOut(this, hostId)
+        AppUpdateManager.unmarkHostBetaSynced(this, hostId)
+
         if (wasActive) {
             switchActiveHost(nextActiveId, forceRestart = true)
-        } else {
-            val epoch = activeHostEpoch.get()
-            appHandler.post {
-                for (l in hostSwitchListeners) {
-                    runCatching { l.onHostSwitched(getActiveHostId(), epoch) }
+        }
+
+        appIoScope.launch {
+            // (2) LocalContentCache host invalidation & encrypted blob deletion
+            if (::localContentCache.isInitialized) {
+                localContentCache.invalidateHost(hostId)
+                if (wasActive) {
+                    localContentCache.sweepLegacyAndEphemeral(cacheDir, includeSharedExports = false)
                 }
+            }
+            // (3) EncryptedSnapshotCache host invalidation & encrypted blob deletion
+            if (::encryptedSnapshotCache.isInitialized) {
+                encryptedSnapshotCache.invalidateHost(hostId)
+            }
+            io.qzz.ifly.agychat.data.ColdStartSkeletonStore.clear(this@AgyChatApp, hostId)
+            SoundEffectManager.clearHostCache(hostId)
+            // (7) VoiceModelPluginStore hotwords + reserved VoicePersonalRules cleanup hook
+            VoiceModelPluginStore.clearHostHotwords(this@AgyChatApp, hostId)
+            runCatching { onDeleteHostVoicePersonalRulesHook?.invoke(this@AgyChatApp, hostId) }
+            // (8a) DownloadTaskStore: pending tasks, task records & internal .part ONLY (NEVER Download/iFlyTerm/)
+            DownloadTaskStore.clearHostPendingDownloads(this@AgyChatApp, hostId)
+            cleanupTransientCachesAsync(purgePreviewTmp = wasActive)
+            DiagLogStore.log("HostStore", "deleted host=$hostId wasActive=$wasActive nextActive=$nextActiveId")
+
+            appHandler.post {
+                if (!wasActive) {
+                    val epoch = activeHostEpoch.get()
+                    for (l in hostSwitchListeners) {
+                        runCatching { l.onHostSwitched(getActiveHostId(), epoch) }
+                    }
+                }
+                onDone?.invoke()
             }
         }
     }
@@ -1718,5 +2085,11 @@ class AgyChatApp : Application() {
         const val DEFAULT_LAUNCH_CMD = "agy"
         const val DEFAULT_LAUNCH_CWD = ""
         private const val MAX_RECENT_ITEMS = 5
+        private const val CACHE_PREFS_NAME = "iflyterm_local_cache_prefs"
+        private const val DIR_PREVIEW_CACHE = "preview_cache"
+        private const val DIR_STRUCT_CACHE = "struct_cache"
+        private const val DIR_SHARED_EXPORTS = "shared_exports"
+        private const val DIR_INLINE_IMAGES = "inline_images"
+        private const val DIR_SOUND_PACKS = "sound_packs"
     }
 }

@@ -425,6 +425,13 @@ object GlobalMoreSheetHelper {
                                     }
                                 )
                             }
+                        },
+                        MenuItem.Action(
+                            title = StoragePrivacyCacheSheetHelper.MENU_TITLE,
+                            value = StoragePrivacyCacheSheetHelper.getMoreMenuSummary(context),
+                            subtitle = "AES-256 本地加密缓存、容量配额与单机隐私策略"
+                        ) {
+                            StoragePrivacyCacheSheetHelper.show(context)
                         }
                     )
                 )
@@ -2624,15 +2631,20 @@ object GlobalMoreSheetHelper {
         row.addView(leftCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
         if (item.value.isNotBlank()) {
-            row.addView(TextView(context).apply {
+            val tvVal = TextView(context).apply {
                 text = item.value
                 textSize = 12.5f
+                fontFeatureSettings = "tnum"
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
-                maxWidth = (130 * dp).toInt()
+                maxWidth = (140 * dp).toInt()
                 setTextColor(ContextCompat.getColor(context, R.color.text_muted))
                 setPadding((8 * dp).toInt(), 0, (4 * dp).toInt(), 0)
-            })
+            }
+            row.addView(tvVal)
+            if (item.title == StoragePrivacyCacheSheetHelper.MENU_TITLE && context is Activity) {
+                StoragePrivacyCacheSheetHelper.refreshMoreMenuSummaryAsync(context, tvVal)
+            }
         }
 
         if (item.showChevron) {

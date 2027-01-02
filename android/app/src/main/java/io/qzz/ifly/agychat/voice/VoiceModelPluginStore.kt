@@ -1946,4 +1946,24 @@ object VoiceModelPluginStore {
             dst
         }.getOrNull()
     }
+
+    /**
+     * Deletes cached per-host hotwords files (`hw_v2_<key>.txt`, `.tmp`, legacy `hw_<key>.txt`)
+     * and clears the stored hotwords hash preference for [hostId].
+     */
+    fun clearHostHotwords(context: Context, hostId: String) {
+        if (hostId.isBlank()) return
+        val appCtx = context.applicationContext
+        val key = safeHostKey(hostId)
+        val dir = File(appCtx.filesDir, "voice_hotwords")
+        runCatching { File(dir, "hw_v2_${key}.txt").takeIf { it.exists() }?.delete() }
+        runCatching { File(dir, "hw_v2_${key}.tmp").takeIf { it.exists() }?.delete() }
+        runCatching { File(dir, "hw_${key}.txt").takeIf { it.exists() }?.delete() }
+        runCatching {
+            appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .remove(KEY_HOTWORDS_HASH_PREFIX + key)
+                .apply()
+        }
+    }
 }

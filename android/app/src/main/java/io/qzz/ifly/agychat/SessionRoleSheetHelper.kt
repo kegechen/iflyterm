@@ -143,6 +143,15 @@ object SessionRoleSheetHelper {
     private const val MAX_CACHED_HOSTS = 16
     private val cachedPresetsByHost = ConcurrentHashMap<String, CachedRolePresets>()
 
+    fun clearHostCache(hostId: String) {
+        if (hostId.isBlank()) return
+        cachedPresetsByHost.remove(hostId)
+    }
+
+    fun clearAllCache() {
+        cachedPresetsByHost.clear()
+    }
+
     fun getQuickPresets(hostId: String): List<SessionRolePreset> {
         val fromCache = cachedPresetsByHost[hostId]?.payload?.presets.orEmpty()
         val source = if (fromCache.isNotEmpty()) fromCache else OFFLINE_FALLBACK_PRESETS

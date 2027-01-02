@@ -3,6 +3,7 @@ package io.qzz.ifly.agychat.data
 import io.qzz.ifly.agychat.BuildConfig
 import io.qzz.ifly.agychat.HostSwitchingException
 import io.qzz.ifly.agychat.HostTag
+import io.qzz.ifly.agychat.cache.CacheSensitivityGuard
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
@@ -18,6 +19,7 @@ import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStream
 import java.net.URLDecoder
 import java.net.URLEncoder
@@ -30,6 +32,34 @@ data class DownloadedFileInfo(
     val mimeType: String,
     val totalBytes: Long
 )
+
+sealed class ConditionalFileResult {
+    data class NotModified(
+        val etag: String = "",
+        val mtimeMs: Long = -1L
+    ) : ConditionalFileResult()
+
+    data class Ok(
+        val etag: String,
+        val mtimeMs: Long,
+        val noCache: Boolean,
+        val thumbPx: Int,
+        val contentType: String,
+        val contentLength: Long,
+        val writtenBytes: Long,
+        val truncated: Boolean
+    ) : ConditionalFileResult()
+
+    data class GoneOrForbidden(
+        val httpCode: Int,
+        val message: String = ""
+    ) : ConditionalFileResult()
+
+    data class Error(
+        val httpCode: Int,
+        val message: String
+    ) : ConditionalFileResult()
+}
 
 data class UploadedImageResult(
     val path: String,
@@ -523,6 +553,39 @@ class AgyApiClient(
         }.apply { isDaemon = true }.start()
     }
 
+    /**
+     * Clears host-scoped in-memory metadata caches (`fileSizeCache`, `inFlightFileSizes`,
+     * `resumeMetaCache`) for [hostId] without interrupting the active host's HTTP pools.
+     */
+    fun clearHostCaches(hostId: String) {
+        val clean = hostId.trim()
+        if (clean.isEmpty()) return
+        val pipePrefix = "$clean|"
+        val colonPrefix = "$clean::"
+        fileSizeCache.keys.removeIf { it.startsWith(pipePrefix) }
+        inFlightFileSizes.keys.removeIf { it.startsWith(pipePrefix) }
+        resumeMetaCache.keys.removeIf { it.startsWith(colonPrefix) }
+    }
+
+    /**
+     * Evicts all host-scoped in-memory metadata caches belonging to hosts other than
+     * [activeHostId] (or clears everything when [activeHostId] is null/blank).
+     */
+    fun clearInactiveHostCaches(activeHostId: String?) {
+        val keep = activeHostId?.trim().orEmpty()
+        if (keep.isEmpty()) {
+            fileSizeCache.clear()
+            inFlightFileSizes.clear()
+            resumeMetaCache.clear()
+            return
+        }
+        val keepPipe = "$keep|"
+        val keepColon = "$keep::"
+        fileSizeCache.keys.removeIf { !it.startsWith(keepPipe) }
+        inFlightFileSizes.keys.removeIf { !it.startsWith(keepPipe) }
+        resumeMetaCache.keys.removeIf { !it.startsWith(keepColon) }
+    }
+
     private fun newReq(url: String, tag: HostTag): Request.Builder {
         return Request.Builder()
             .url(url)
@@ -573,6 +636,272 @@ class AgyApiClient(
             }
             onProgress(written, if (total > 0) total else written)
             return DownloadedFileInfo(fileName, mimeType, written)
+        }
+    }
+
+    private class BoundedCountingInputStream(
+        private val delegate: InputStream,
+        private val maxBytes: Long,
+        private val declaredContentLength: Long
+    ) : InputStream() {
+        var bytesRead: Long = 0L
+            private set
+        var hitMaxCap: Boolean = false
+            private set
+        var sawEof: Boolean = false
+            private set
+        var ioInterrupted: Boolean = false
+            private set
+
+        private var probedAfterCap: Boolean = false
+
+        override fun read(): Int {
+            val one = ByteArray(1)
+            val n = read(one, 0, 1)
+            return if (n <= 0) -1 else (one[0].toInt() and 0xFF)
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (len == 0) return 0
+            val remaining = maxBytes - bytesRead
+            if (remaining <= 0L) {
+                if (!probedAfterCap) {
+                    probedAfterCap = true
+                    if (declaredContentLength > maxBytes) {
+                        hitMaxCap = true
+                    } else {
+                        val extra = try {
+                            delegate.read()
+                        } catch (ioe: IOException) {
+                            ioInterrupted = true
+                            throw ioe
+                        }
+                        if (extra >= 0) {
+                            hitMaxCap = true
+                        } else {
+                            sawEof = true
+                        }
+                    }
+                }
+                return -1
+            }
+            val toRead = minOf(len.toLong(), remaining).toInt()
+            val n = try {
+                delegate.read(b, off, toRead)
+            } catch (ioe: IOException) {
+                ioInterrupted = true
+                throw ioe
+            }
+            if (n < 0) {
+                sawEof = true
+                return -1
+            }
+            bytesRead += n
+            return n
+        }
+
+        override fun close() {
+            delegate.close()
+        }
+
+        fun hasUnreadData(): Boolean {
+            if (sawEof) return false
+            if (hitMaxCap) return true
+            return try {
+                val extra = delegate.read()
+                if (extra < 0) {
+                    sawEof = true
+                    false
+                } else {
+                    true
+                }
+            } catch (_: IOException) {
+                ioInterrupted = true
+                true
+            }
+        }
+    }
+
+    /**
+     * Conditional file fetch supporting ETag (`If-None-Match` -> 304), server-side thumbnails
+     * (`?thumb=144|360|480` + `X-iFlyTerm-Thumb`), `X-File-Mtime-Ms`, `X-iFlyTerm-No-Cache`,
+     * and strict truncation detection (when [maxBytes] is reached, `writtenBytes != contentLength`,
+     * or the stream suffers an I/O interruption).
+     *
+     * Existing [downloadFile] remains completely unchanged for [DownloadTaskStore].
+     */
+    fun fetchFileConditional(
+        remotePath: String,
+        hostTag: HostTag,
+        ifNoneMatch: String? = null,
+        thumbPx: Int = 0,
+        maxBytes: Long = Long.MAX_VALUE,
+        onCallCreated: ((Call) -> Unit)? = null,
+        sink: (input: InputStream, contentLength: Long) -> Long
+    ): ConditionalFileResult {
+        val base = try {
+            requireBaseUrl()
+        } catch (t: Throwable) {
+            return ConditionalFileResult.Error(0, t.message ?: "未连接主机")
+        }
+        val encoded = URLEncoder.encode(remotePath, "UTF-8")
+        val thumbSuffix = if (thumbPx > 0) "&thumb=$thumbPx" else ""
+        val reqBuilder = newReq("$base/api/agy/file?path=$encoded$thumbSuffix", hostTag)
+            .get()
+            .header("Accept-Encoding", "identity")
+        val cleanEtag = ifNoneMatch?.trim().orEmpty()
+        if (cleanEtag.isNotEmpty()) {
+            reqBuilder.header("If-None-Match", cleanEtag)
+        }
+
+        val call = downloadClient.newCall(reqBuilder.build())
+        onCallCreated?.invoke(call)
+
+        return try {
+            call.execute().use { resp ->
+                val respEtag = resp.header("ETag").orEmpty().trim()
+                val respMtimeMs = resp.header(CacheSensitivityGuard.HEADER_FILE_MTIME_MS)
+                    ?.trim()
+                    ?.toLongOrNull() ?: -1L
+                when (resp.code) {
+                    304 -> ConditionalFileResult.NotModified(
+                        etag = respEtag,
+                        mtimeMs = respMtimeMs
+                    )
+                    403, 404 -> {
+                        val errMsg = runCatching { resp.body?.string().orEmpty().trim().take(160) }
+                            .getOrDefault("")
+                        ConditionalFileResult.GoneOrForbidden(
+                            httpCode = resp.code,
+                            message = errMsg
+                        )
+                    }
+                    else -> {
+                        if (!resp.isSuccessful) {
+                            val errMsg = runCatching { resp.body?.string().orEmpty().trim().take(160) }
+                                .getOrDefault("")
+                            return ConditionalFileResult.Error(
+                                httpCode = resp.code,
+                                message = errMsg.ifBlank { "HTTP ${resp.code}" }
+                            )
+                        }
+                        val body = resp.body
+                            ?: return ConditionalFileResult.Error(resp.code, "空响应体")
+                        val contentLength = body.contentLength()
+                        val contentType = resp.header("Content-Type")
+                            ?.substringBefore(';')
+                            ?.trim()
+                            ?.ifBlank { "application/octet-stream" }
+                            ?: "application/octet-stream"
+                        val noCache = CacheSensitivityGuard.isNoCacheHeaderSet(
+                            resp.header(CacheSensitivityGuard.HEADER_NO_CACHE)
+                        )
+                        val respThumbPx = resp.header(CacheSensitivityGuard.HEADER_THUMB_PX)
+                            ?.trim()
+                            ?.toIntOrNull()
+                            ?.takeIf { it > 0 } ?: 0
+                        val effectiveMaxBytes = if (maxBytes <= 0L) Long.MAX_VALUE else maxBytes
+
+                        val counting = BoundedCountingInputStream(
+                            delegate = body.byteStream(),
+                            maxBytes = effectiveMaxBytes,
+                            declaredContentLength = contentLength
+                        )
+                        var writtenBytes = 0L
+                        var interrupted = false
+                        var earlyConsumerStop = false
+                        try {
+                            counting.use { stream ->
+                                val sinkWritten = sink(stream, contentLength)
+                                writtenBytes = if (sinkWritten >= 0L) sinkWritten else stream.bytesRead
+                                if (!stream.hitMaxCap && contentLength < 0L && !stream.sawEof) {
+                                    earlyConsumerStop = stream.hasUnreadData()
+                                    if (stream.ioInterrupted) {
+                                        interrupted = true
+                                    }
+                                }
+                            }
+                        } catch (hse: HostSwitchingException) {
+                            throw hse
+                        } catch (ioe: IOException) {
+                            if (call.isCanceled()) {
+                                return ConditionalFileResult.Error(0, ioe.message ?: "请求已取消")
+                            }
+                            if (counting.ioInterrupted) {
+                                interrupted = true
+                                writtenBytes = counting.bytesRead
+                            } else {
+                                return ConditionalFileResult.Error(0, ioe.message ?: "写入失败")
+                            }
+                        }
+
+                        val lengthMismatch = contentLength >= 0L && writtenBytes != contentLength
+                        val truncated = interrupted ||
+                            counting.ioInterrupted ||
+                            counting.hitMaxCap ||
+                            lengthMismatch ||
+                            earlyConsumerStop
+
+                        ConditionalFileResult.Ok(
+                            etag = respEtag,
+                            mtimeMs = respMtimeMs,
+                            noCache = noCache,
+                            thumbPx = respThumbPx,
+                            contentType = contentType,
+                            contentLength = contentLength,
+                            writtenBytes = writtenBytes,
+                            truncated = truncated
+                        )
+                    }
+                }
+            }
+        } catch (hse: HostSwitchingException) {
+            throw hse
+        } catch (ioe: IOException) {
+            ConditionalFileResult.Error(0, ioe.message ?: "网络异常")
+        }
+    }
+
+    /**
+     * Convenience overload of [fetchFileConditional] that streams directly into [output].
+     */
+    fun fetchFileConditional(
+        remotePath: String,
+        hostTag: HostTag,
+        output: OutputStream,
+        ifNoneMatch: String? = null,
+        thumbPx: Int = 0,
+        maxBytes: Long = Long.MAX_VALUE,
+        onProgress: ((downloaded: Long, total: Long) -> Unit)? = null,
+        onCallCreated: ((Call) -> Unit)? = null
+    ): ConditionalFileResult {
+        return fetchFileConditional(
+            remotePath = remotePath,
+            hostTag = hostTag,
+            ifNoneMatch = ifNoneMatch,
+            thumbPx = thumbPx,
+            maxBytes = maxBytes,
+            onCallCreated = onCallCreated
+        ) { input, total ->
+            val buf = ByteArray(32 * 1024)
+            var written = 0L
+            var lastNotify = 0L
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                output.write(buf, 0, n)
+                written += n
+                if (onProgress != null) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastNotify >= 120L || written == total) {
+                        lastNotify = now
+                        onProgress(written, total)
+                    }
+                }
+            }
+            output.flush()
+            onProgress?.invoke(written, if (total > 0L) total else written)
+            written
         }
     }
 

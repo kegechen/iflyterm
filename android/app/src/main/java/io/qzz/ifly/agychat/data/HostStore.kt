@@ -42,7 +42,8 @@ data class HostProfile(
     val launchCmd: String = AgyChatApp.DEFAULT_LAUNCH_CMD,
     val launchArgs: String = "",
     val launchCwd: String = "",
-    val lastUsedAt: Long = 0L
+    val lastUsedAt: Long = 0L,
+    val noLocalCache: Boolean = false
 ) {
     fun hasRelayConfigured(): Boolean =
         relayUrl.isNotBlank() && relayNodeId.length == 32 && relayPcFp.length == 64
@@ -260,6 +261,25 @@ object HostStore {
 
     fun getHost(hostId: String): HostProfile? = synchronized(lock) {
         hosts.firstOrNull { it.id == hostId }
+    }
+
+    fun isHostNoLocalCache(hostId: String): Boolean {
+        if (hostId.isBlank()) return false
+        return synchronized(lock) {
+            hosts.firstOrNull { it.id == hostId }?.noLocalCache == true
+        }
+    }
+
+    fun setHostNoLocalCache(hostId: String, noLocalCache: Boolean): HostProfile? = synchronized(lock) {
+        if (hostId.isBlank()) return null
+        val idx = hosts.indexOfFirst { it.id == hostId }
+        if (idx < 0) return null
+        val cur = hosts[idx]
+        if (cur.noLocalCache == noLocalCache) return cur
+        val updated = cur.copy(noLocalCache = noLocalCache)
+        hosts[idx] = updated
+        persistLocked()
+        updated
     }
 
     fun setActiveHostId(hostId: String): HostProfile? = synchronized(lock) {
@@ -551,6 +571,7 @@ object HostStore {
         put("launch_args", p.launchArgs)
         put("launch_cwd", p.launchCwd)
         put("last_used_at", p.lastUsedAt)
+        put("no_local_cache", p.noLocalCache)
     }
 
     private fun jsonToProfile(o: JSONObject): HostProfile {
@@ -575,7 +596,8 @@ object HostStore {
                 .ifBlank { AgyChatApp.DEFAULT_LAUNCH_CMD },
             launchArgs = o.optString("launch_args", "").trim(),
             launchCwd = o.optString("launch_cwd", "").trim(),
-            lastUsedAt = o.optLong("last_used_at", 0L)
+            lastUsedAt = o.optLong("last_used_at", 0L),
+            noLocalCache = o.optBoolean("no_local_cache", false)
         )
     }
 }
