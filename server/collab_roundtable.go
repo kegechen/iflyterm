@@ -301,6 +301,8 @@ type roundtableManager struct {
 	bgCollectInterval    time.Duration
 	bgCollectorRunning   bool
 	closeCh              chan struct{}
+	closeCtx             context.Context
+	closeCancel          context.CancelFunc
 	bgWG                 sync.WaitGroup
 	closed               bool
 
@@ -334,6 +336,7 @@ func newRoundtableManager(stateDir string, mgr *agyManager, getCachedTitle func(
 	if strings.TrimSpace(stateDir) == "" {
 		stateDir = stateRootDir()
 	}
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	m := &roundtableManager{
 		stateDir:             stateDir,
 		path:                 filepath.Join(stateDir, "roundtables.json"),
@@ -352,6 +355,8 @@ func newRoundtableManager(stateDir string, mgr *agyManager, getCachedTitle func(
 		defaultSpeakPacingMs: roundtableDefaultSpeakPacingMs,
 		bgCollectInterval:    roundtableBgCollectInterval,
 		closeCh:              make(chan struct{}),
+		closeCtx:             closeCtx,
+		closeCancel:          closeCancel,
 		nowFn:                time.Now,
 		isAliveFn:            isProcessAlive,
 		sendCtrlCFn: func(wtPID uint32) error {
@@ -397,6 +402,9 @@ func (m *roundtableManager) Close() {
 	m.closed = true
 	if !alreadyClosed && m.closeCh != nil {
 		close(m.closeCh)
+	}
+	if m.closeCancel != nil {
+		m.closeCancel()
 	}
 	for id, t := range m.deadlineTimers {
 		if t != nil {
@@ -569,7 +577,7 @@ func (m *roundtableManager) checkRoundTimeout(rtID string) {
 	if m == nil || strings.TrimSpace(rtID) == "" || m.isClosed() {
 		return
 	}
-	harvested := m.collectTranscriptReplies(map[string]bool{rtID: true})
+	_ = m.collectTranscriptReplies(map[string]bool{rtID: true})
 
 	m.mu.Lock()
 	if m.closed {
@@ -580,9 +588,6 @@ func (m *roundtableManager) checkRoundTimeout(rtID string) {
 	if rt == nil || rt.Status != roundtableStatusRunning {
 		m.clearRoundTimeoutLocked(rtID)
 		m.mu.Unlock()
-		for _, d := range harvested {
-			m.emitUpdate(d.snap, d.latestMsg, d.changedSeatID)
-		}
 		return
 	}
 	te := m.evaluateTimeoutsLocked(rt)
@@ -590,9 +595,6 @@ func (m *roundtableManager) checkRoundTimeout(rtID string) {
 		// Timer fired slightly early or round was renewed/advanced while collecting replies.
 		m.scheduleRoundTimeoutLockedWithMinDelay(rt, time.Millisecond)
 		m.mu.Unlock()
-		for _, d := range harvested {
-			m.emitUpdate(d.snap, d.latestMsg, d.changedSeatID)
-		}
 		return
 	}
 	snap := cloneRoundtable(rt)
@@ -602,9 +604,6 @@ func (m *roundtableManager) checkRoundTimeout(rtID string) {
 		m.purgeTimedOutSeatMailboxes(te.timedOutSeats)
 	}
 	m.persistOne(rtID, false)
-	for _, d := range harvested {
-		m.emitUpdate(d.snap, d.latestMsg, d.changedSeatID)
-	}
 	m.emitUpdate(snap, te.settleMsg, "")
 	switch te.action {
 	case settleAutoAdvance:
@@ -647,49 +646,67 @@ func (m *roundtableManager) loadLocked() {
 	loaded := make(map[string]*CollabRoundtable)
 	loadedBT := make(map[string]map[string]*RoundtableBufferedThought)
 	migratedFromLegacy := false
+	rebuiltIndexFromDetails := false
+
+	loadValidatedDetail := func(expectedID string) bool {
+		cleanID := strings.TrimSpace(expectedID)
+		if !isValidRoundtableID(cleanID) || loaded[cleanID] != nil {
+			return false
+		}
+		p, ok := m.detailPath(cleanID)
+		if !ok {
+			return false
+		}
+		raw, rerr := os.ReadFile(p)
+		if rerr != nil {
+			return false
+		}
+		rt, btMap, pok := parseDetailFileBytes(raw)
+		if !pok || rt == nil {
+			return false
+		}
+		actualID := strings.TrimSpace(rt.RoundtableID)
+		if !isValidRoundtableID(actualID) || actualID != cleanID {
+			log.Printf("[roundtable] skipped mismatched detail file %s: expected id=%q got id=%q", p, cleanID, actualID)
+			return false
+		}
+		rt.RoundtableID = cleanID
+		loaded[cleanID] = rt
+		if len(btMap) > 0 {
+			loadedBT[cleanID] = btMap
+		}
+		return true
+	}
+
+	scanDetailDir := func() int {
+		count := 0
+		entries, derr := os.ReadDir(m.detailDir)
+		if derr != nil {
+			return 0
+		}
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
+				continue
+			}
+			id := strings.TrimSuffix(ent.Name(), ".json")
+			if loadValidatedDetail(id) {
+				count++
+			}
+		}
+		return count
+	}
 
 	indexRaw, idxErr := os.ReadFile(m.indexPath)
 	if idxErr == nil {
 		var idxFile roundtableIndexFile
 		if json.Unmarshal(indexRaw, &idxFile) == nil {
 			for _, ov := range idxFile.Items {
-				p, ok := m.detailPath(ov.RoundtableID)
-				if !ok {
-					continue
-				}
-				raw, rerr := os.ReadFile(p)
-				if rerr != nil {
-					continue
-				}
-				if rt, btMap, pok := parseDetailFileBytes(raw); pok {
-					loaded[rt.RoundtableID] = rt
-					if len(btMap) > 0 {
-						loadedBT[rt.RoundtableID] = btMap
-					}
-				}
+				loadValidatedDetail(ov.RoundtableID)
 			}
 		}
 		// Scan roundtables/ directory for any detail file written right before a crash prior to index flush.
-		if entries, derr := os.ReadDir(m.detailDir); derr == nil {
-			for _, ent := range entries {
-				if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
-					continue
-				}
-				id := strings.TrimSuffix(ent.Name(), ".json")
-				if !isValidRoundtableID(id) || loaded[id] != nil {
-					continue
-				}
-				if p, ok := m.detailPath(id); ok {
-					if raw, rerr := os.ReadFile(p); rerr == nil {
-						if rt, btMap, pok := parseDetailFileBytes(raw); pok {
-							loaded[rt.RoundtableID] = rt
-							if len(btMap) > 0 {
-								loadedBT[rt.RoundtableID] = btMap
-							}
-						}
-					}
-				}
-			}
+		if scanDetailDir() > 0 {
+			rebuiltIndexFromDetails = true
 		}
 	} else if legacyRaw, lerr := os.ReadFile(m.path); lerr == nil {
 		// Smooth automatic migration from legacy single-file roundtables.json -> split storage.
@@ -701,10 +718,18 @@ func (m *roundtableManager) loadLocked() {
 				if rt == nil || !isValidRoundtableID(rt.RoundtableID) {
 					continue
 				}
+				rt.RoundtableID = strings.TrimSpace(rt.RoundtableID)
 				loaded[rt.RoundtableID] = rt
 			}
 			migratedFromLegacy = true
 		}
+		// Also recover any detail files already present in detailDir if index file was removed.
+		if scanDetailDir() > 0 {
+			rebuiltIndexFromDetails = true
+		}
+	} else if scanDetailDir() > 0 {
+		// Index file missing/deleted: fall back to scanning detailDir to recover persisted history.
+		rebuiltIndexFromDetails = true
 	} else {
 		return
 	}
@@ -770,6 +795,8 @@ func (m *roundtableManager) loadLocked() {
 			_ = os.Remove(migratedPath)
 			_ = os.Rename(m.path, migratedPath)
 		}
+	} else if rebuiltIndexFromDetails {
+		m.persist()
 	}
 }
 
@@ -1460,19 +1487,32 @@ func (m *roundtableManager) evaluateRoundSettlementLocked(rt *CollabRoundtable) 
 }
 
 func (m *roundtableManager) triggerAutoConvergeAsync(rtID string) {
-	if m == nil || strings.TrimSpace(rtID) == "" || m.isClosed() {
+	if m == nil || strings.TrimSpace(rtID) == "" {
 		return
 	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	closeCtx := m.closeCtx
+	if closeCtx == nil {
+		closeCtx = context.Background()
+	}
+	m.bgWG.Add(1)
+	m.mu.Unlock()
+
 	go func() {
+		defer m.bgWG.Done()
 		defer func() {
 			if r := recover(); r != nil {
 				log.Printf("[roundtable] recovered panic in auto-converge(%s): %v", rtID, r)
 			}
 		}()
-		if m.isClosed() {
+		if closeCtx.Err() != nil || m.isClosed() {
 			return
 		}
-		_, _, _, _ = m.Converge(context.Background(), rtID)
+		_, _, _, _ = m.Converge(closeCtx, rtID)
 	}()
 }
 
@@ -2359,20 +2399,17 @@ func (m *roundtableManager) collectTranscriptReplies(filterRTIDs map[string]bool
 	}
 	m.mu.Unlock()
 
-	advancedSet := make(map[string]bool, len(toAdvance))
-	for _, adv := range toAdvance {
-		if advSnap, ok := m.tryAutoAdvance(adv.rtID, adv.round); ok {
-			advancedSet[adv.rtID] = true
-			if advSnap != nil {
-				if idx, exists := updatedIndex[adv.rtID]; exists {
-					updated[idx].snap = advSnap
-				}
-			}
-		}
+	for _, u := range updated {
+		rtID := u.snap.RoundtableID
+		m.persistOne(rtID, skipIndexByRT[rtID])
+		m.emitUpdate(u.snap, u.latestMsg, u.changedSeatID)
 	}
-	for rtID := range changedIDs {
-		if !advancedSet[rtID] {
-			m.persistOne(rtID, skipIndexByRT[rtID])
+	for _, adv := range toAdvance {
+		if advSnap, ok := m.tryAutoAdvance(adv.rtID, adv.round); ok && advSnap != nil {
+			m.emitUpdate(advSnap, nil, "")
+			if idx, exists := updatedIndex[adv.rtID]; exists {
+				updated[idx].snap = advSnap
+			}
 		}
 	}
 	for _, rtID := range toConverge {
@@ -2420,9 +2457,7 @@ func (m *roundtableManager) OnSeatStopped(wtPID uint32, convID string) {
 	if len(matched) == 0 {
 		return
 	}
-	for _, d := range m.collectTranscriptReplies(matched) {
-		m.emitUpdate(d.snap, d.latestMsg, d.changedSeatID)
-	}
+	_ = m.collectTranscriptReplies(matched)
 }
 
 func (m *roundtableManager) canAutoAdvanceLocked(rt *CollabRoundtable) bool {
@@ -2554,25 +2589,17 @@ func (m *roundtableManager) RecordSeatReply(rtID string, round int, seatID, reqI
 	snap := cloneRoundtable(rt)
 	m.mu.Unlock()
 
+	m.persistOne(rtID, out.PersistSkipIx)
+	m.emitUpdate(snap, latestMsg, seatID)
+
 	switch out.Action {
 	case settleAutoAdvance:
-		if advSnap, ok := m.tryAutoAdvance(rtID, curRound); ok {
-			if advSnap != nil {
-				snap = advSnap
-			}
-		} else {
-			m.persistOne(rtID, out.PersistSkipIx)
+		if advSnap, ok := m.tryAutoAdvance(rtID, curRound); ok && advSnap != nil {
+			m.emitUpdate(advSnap, nil, "")
 		}
 	case settleAutoConverge:
-		m.persistOne(rtID, false)
-		m.emitUpdate(snap, latestMsg, seatID)
 		m.triggerAutoConvergeAsync(rtID)
-		return true
-	default:
-		m.persistOne(rtID, out.PersistSkipIx)
 	}
-
-	m.emitUpdate(snap, latestMsg, seatID)
 	return true
 }
 
@@ -2588,7 +2615,7 @@ func (m *roundtableManager) ListPaginated(statusFilter string, offset, limit int
 		normFilter = "all"
 	}
 
-	harvestedDeltas := m.collectTranscriptReplies(nil)
+	_ = m.collectTranscriptReplies(nil)
 
 	type timeoutFollowup struct {
 		rtID   string
@@ -2598,7 +2625,6 @@ func (m *roundtableManager) ListPaginated(statusFilter string, offset, limit int
 
 	m.mu.Lock()
 	var updated []collectedRoundtableDelta
-	updated = append(updated, harvestedDeltas...)
 	var timedOutSeats []RoundtableSeat
 	var followups []timeoutFollowup
 	all := make([]*CollabRoundtable, 0, len(m.items))
@@ -2707,7 +2733,7 @@ func (m *roundtableManager) List(activeOnly bool, limit int) []*CollabRoundtable
 
 func (m *roundtableManager) Get(id string) (*CollabRoundtable, bool) {
 	rtID := strings.TrimSpace(id)
-	harvested := m.collectTranscriptReplies(map[string]bool{rtID: true})
+	_ = m.collectTranscriptReplies(map[string]bool{rtID: true})
 
 	m.mu.Lock()
 	rt := m.items[rtID]
@@ -2715,11 +2741,7 @@ func (m *roundtableManager) Get(id string) (*CollabRoundtable, bool) {
 		m.mu.Unlock()
 		return nil, false
 	}
-	changed := len(harvested) > 0
 	te := m.evaluateTimeoutsLocked(rt)
-	if te.changed {
-		changed = true
-	}
 	snap := cloneRoundtable(rt)
 	m.mu.Unlock()
 
@@ -2728,17 +2750,7 @@ func (m *roundtableManager) Get(id string) (*CollabRoundtable, bool) {
 	}
 	if te.changed {
 		m.persistOne(rtID, false)
-	}
-	if changed {
-		var latestMsg *RoundtableMessage
-		var changedSeat string
-		if te.settleMsg != nil {
-			latestMsg = te.settleMsg
-		} else if len(harvested) > 0 {
-			latestMsg = harvested[len(harvested)-1].latestMsg
-			changedSeat = harvested[len(harvested)-1].changedSeatID
-		}
-		m.emitUpdate(snap, latestMsg, changedSeat)
+		m.emitUpdate(snap, te.settleMsg, "")
 	}
 	switch te.action {
 	case settleAutoAdvance:
@@ -3222,7 +3234,7 @@ func (m *roundtableManager) RetrySeat(ctx context.Context, id, seatSelector stri
 	if rt.Status == roundtableStatusStopped || rt.Status == roundtableStatusTimedOut {
 		rt.Status = roundtableStatusRunning
 	}
-	if rt.RoundPhase == "" || rt.RoundPhase == roundtablePhaseCompleted || rt.RoundPhase == roundtablePhaseConverging {
+	if rt.RoundPhase == "" || rt.RoundPhase == roundtablePhaseCompleted || rt.RoundPhase == roundtablePhaseConverging || rt.RoundPhase == roundtablePhasePreparingVote {
 		rt.RoundPhase = defaultRoundPhaseForState(roundtableStatusRunning, round)
 	}
 	rt.TTLAnchorMs = nowMs
@@ -3771,6 +3783,11 @@ func (m *roundtableManager) Converge(ctx context.Context, id string) (*CollabRou
 	_ = m.collectTranscriptReplies(map[string]bool{rtID: true})
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, http.StatusConflict, "closed", "圆桌服务已关闭"
+	}
+	closeCtx := m.closeCtx
 	rt := m.items[rtID]
 	if rt == nil {
 		m.mu.Unlock()
@@ -3830,8 +3847,15 @@ func (m *roundtableManager) Converge(ctx context.Context, id string) (*CollabRou
 			ctx = context.Background()
 		}
 		sumCtx, cancel := context.WithTimeout(ctx, roundtableConvergeLLMTimeout)
+		var stopCloseWatch func() bool
+		if closeCtx != nil && closeCtx != ctx {
+			stopCloseWatch = context.AfterFunc(closeCtx, cancel)
+		}
 		var err error
 		card, err = sumFn(sumCtx, snapForLLM)
+		if stopCloseWatch != nil {
+			stopCloseWatch()
+		}
 		cancel()
 		if err != nil || card == nil {
 			card = buildRuleFallbackSummaryCard(snapForLLM)
@@ -3848,6 +3872,10 @@ func (m *roundtableManager) Converge(ctx context.Context, id string) (*CollabRou
 	}
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, http.StatusConflict, "closed", "圆桌服务已关闭"
+	}
 	rt = m.items[rtID]
 	if rt == nil {
 		m.mu.Unlock()

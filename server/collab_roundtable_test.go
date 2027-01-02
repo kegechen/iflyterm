@@ -2930,3 +2930,699 @@ func TestRoundtableP2HardeningSuite(t *testing.T) {
 		}
 	})
 }
+
+// REQ-3e11-627 Go P0-1: Negation priority in normalizeVoteChoice, normalizeStancePosition,
+// and end-to-end R2/R3 parsers (no semantic inversion; no false-positive reserve on "不保留/无保留").
+func TestRoundtableV3P0_1_VoteAndStanceNegationSemantics(t *testing.T) {
+	cases := []struct {
+		raw        string
+		wantVote   string
+		wantStance string
+	}{
+		// Explicit Chinese negations MUST NEVER invert to approve/support.
+		{raw: "不同意", wantVote: "reject", wantStance: "oppose"},
+		{raw: "不支持", wantVote: "reject", wantStance: "oppose"},
+		{raw: "不赞成", wantVote: "reject", wantStance: "oppose"},
+		{raw: "不赞同", wantVote: "reject", wantStance: "oppose"},
+		{raw: "不认同", wantVote: "reject", wantStance: "oppose"},
+		{raw: "不通过", wantVote: "reject", wantStance: "oppose"},
+		{raw: "不采纳", wantVote: "reject", wantStance: "oppose"},
+		{raw: "反对", wantVote: "reject", wantStance: "oppose"},
+		{raw: "否决", wantVote: "reject", wantStance: "oppose"},
+		{raw: "拒绝", wantVote: "reject", wantStance: "oppose"},
+		{raw: "反驳", wantVote: "reject", wantStance: "oppose"},
+		{raw: "质疑", wantVote: "reject", wantStance: "oppose"},
+		// English negations.
+		{raw: "disagree", wantVote: "reject", wantStance: "oppose"},
+		{raw: "disapprove", wantVote: "reject", wantStance: "oppose"},
+		{raw: "oppose", wantVote: "reject", wantStance: "oppose"},
+		{raw: "reject", wantVote: "reject", wantStance: "oppose"},
+		{raw: "against", wantVote: "reject", wantStance: "oppose"},
+		{raw: "not agree", wantVote: "reject", wantStance: "oppose"},
+		{raw: "do not agree", wantVote: "reject", wantStance: "oppose"},
+		{raw: "don't agree", wantVote: "reject", wantStance: "oppose"},
+		{raw: "not support", wantVote: "reject", wantStance: "oppose"},
+		{raw: "no", wantVote: "reject", wantStance: "oppose"},
+		// Positive choices.
+		{raw: "同意", wantVote: "approve", wantStance: "support"},
+		{raw: "支持", wantVote: "approve", wantStance: "support"},
+		{raw: "赞成", wantVote: "approve", wantStance: "support"},
+		{raw: "赞同", wantVote: "approve", wantStance: "support"},
+		{raw: "认同", wantVote: "approve", wantStance: "support"},
+		{raw: "通过", wantVote: "approve", wantStance: "support"},
+		{raw: "采纳", wantVote: "approve", wantStance: "support"},
+		{raw: "approve", wantVote: "approve", wantStance: "support"},
+		{raw: "agree", wantVote: "approve", wantStance: "support"},
+		{raw: "support", wantVote: "approve", wantStance: "support"},
+		{raw: "yes", wantVote: "approve", wantStance: "support"},
+		// Reserve / abstain / conditional choices.
+		{raw: "保留", wantVote: "reserve", wantStance: "reserve"},
+		{raw: "保留意见", wantVote: "reserve", wantStance: "reserve"},
+		{raw: "弃权", wantVote: "reserve", wantStance: "reserve"},
+		{raw: "中立", wantVote: "reserve", wantStance: "reserve"},
+		{raw: "有条件", wantVote: "reserve", wantStance: "reserve"},
+		{raw: "有条件同意", wantVote: "reserve", wantStance: "reserve"},
+		{raw: "有条件支持", wantVote: "reserve", wantStance: "reserve"},
+		{raw: "reserve", wantVote: "reserve", wantStance: "reserve"},
+		{raw: "abstain", wantVote: "reserve", wantStance: "reserve"},
+		{raw: "conditional", wantVote: "reserve", wantStance: "reserve"},
+		// Boundary cases: "不保留/无保留" MUST NOT trigger reserve!
+		{raw: "不保留", wantVote: "", wantStance: ""},
+		{raw: "无保留", wantVote: "", wantStance: ""},
+		{raw: "毫无保留支持", wantVote: "approve", wantStance: "support"},
+		{raw: "无保留同意", wantVote: "approve", wantStance: "support"},
+		{raw: "不保留意见，赞成", wantVote: "approve", wantStance: "support"},
+	}
+
+	for _, tc := range cases {
+		gotVote, _ := normalizeVoteChoice(tc.raw)
+		if gotVote != tc.wantVote {
+			t.Errorf("normalizeVoteChoice(%q) = %q, want %q", tc.raw, gotVote, tc.wantVote)
+		}
+		gotStance := normalizeStancePosition(tc.raw)
+		if gotStance != tc.wantStance {
+			t.Errorf("normalizeStancePosition(%q) = %q, want %q", tc.raw, gotStance, tc.wantStance)
+		}
+	}
+
+	// End-to-end R2 stance extraction check.
+	seats := []RoundtableSeat{
+		{SeatID: "s1", Alias: "架构师"},
+		{SeatID: "s2", Alias: "小二"},
+		{SeatID: "s3", Alias: "小喽喽"},
+	}
+	r2Content := "【逐一表态】\n" +
+		"- 不同意 @小二：方案复杂度过高\n" +
+		"- 不支持 @小喽喽：不具备回滚能力\n" +
+		"- @架构师：同意，拆分边界清晰\n" +
+		"- @小二：保留，需补充压测数据\n" +
+		"【我的最终想法】按最小改动推进"
+	stances, finalThought := extractRoundtableStancesAndFinalThought(r2Content, seats)
+	if len(stances) != 4 || finalThought == "" {
+		t.Fatalf("expected 4 stances and finalThought, got stances=%+v final=%q", stances, finalThought)
+	}
+	wantPos := []string{"oppose", "oppose", "support", "reserve"}
+	for i, w := range wantPos {
+		if stances[i].Position != w {
+			t.Fatalf("R2 stance[%d] (%+v) position = %q, want %q", i, stances[i], stances[i].Position, w)
+		}
+	}
+
+	// End-to-end R3 vote line extraction check.
+	props := []RoundtableVoteProposal{
+		{ProposalID: "P1", Title: "提案一"},
+		{ProposalID: "P2", Title: "提案二"},
+		{ProposalID: "P3", Title: "提案三"},
+		{ProposalID: "P4", Title: "提案四"},
+		{ProposalID: "P5", Title: "提案五"},
+		{ProposalID: "P6", Title: "提案六"},
+		{ProposalID: "P7", Title: "提案七"},
+	}
+	r3Content := strings.Join([]string{
+		"P1: 不同意 | 理由：存在语义反转风险",
+		"P2: 不支持 | 理由：依赖过重",
+		"P3: 不通过 | 理由：缺少回归测试",
+		"P4: disagree | 理由：breaks compatibility",
+		"P5: 有条件同意 | 理由：补单测后再上",
+		"P6: 毫无保留支持 | 理由：收益明确",
+		"P7: 同意 | 理由：一致认可",
+	}, "\n")
+	votes := extractRoundtableVotes(r3Content, props, "测试")
+	wantVotes := []string{"reject", "reject", "reject", "reject", "reserve", "approve", "approve"}
+	if len(votes) != len(wantVotes) {
+		t.Fatalf("expected %d votes, got %d: %+v", len(wantVotes), len(votes), votes)
+	}
+	for i, w := range wantVotes {
+		if votes[i].Choice != w {
+			t.Fatalf("R3 vote[%d] (%+v) choice = %q, want %q", i, votes[i], votes[i].Choice, w)
+		}
+	}
+}
+
+// REQ-3e11-627 Go P1-1: R2 -> R3 WS event_seq MUST be strictly monotonic and deliver the
+// R2 last-seat message frame BEFORE preparing_vote and formal_vote on BOTH RecordSeatReply
+// and collectTranscriptReplies paths.
+func TestRoundtableV3P1_1_R2ToR3EventSeqMonotonicOrder(t *testing.T) {
+	type capturedEvent struct {
+		seq       uint64
+		round     int
+		phase     string
+		latestMsg string
+		msgRound  int
+	}
+
+	assertR2ToR3Sequence := func(t *testing.T, events []capturedEvent, lastR2Content string) {
+		t.Helper()
+		if len(events) == 0 {
+			t.Fatalf("expected non-empty roundtable_updated events")
+		}
+		lastR2Idx := -1
+		prepIdx := -1
+		formalIdx := -1
+		for i, ev := range events {
+			if i > 0 && ev.seq <= events[i-1].seq {
+				t.Fatalf("P1-1 VIOLATION: non-monotonic event_seq at idx %d: prev=%d cur=%d (all=%+v)",
+					i, events[i-1].seq, ev.seq, events)
+			}
+			if ev.round == 2 && ev.phase == roundtablePhaseCrossDebate && strings.Contains(ev.latestMsg, lastR2Content) {
+				lastR2Idx = i
+			}
+			if ev.phase == roundtablePhasePreparingVote && prepIdx < 0 {
+				prepIdx = i
+			}
+			if ev.round == 3 && ev.phase == roundtablePhaseFormalVote && formalIdx < 0 {
+				formalIdx = i
+			}
+		}
+		if lastR2Idx < 0 {
+			t.Fatalf("P1-1 VIOLATION: missing R2 last-seat cross_debate event for %q; events=%+v", lastR2Content, events)
+		}
+		if prepIdx < 0 || formalIdx < 0 {
+			t.Fatalf("P1-1 VIOLATION: missing preparing_vote(%d) or formal_vote(%d); events=%+v", prepIdx, formalIdx, events)
+		}
+		if !(lastR2Idx < prepIdx && prepIdx < formalIdx) {
+			t.Fatalf("P1-1 VIOLATION: expected R2 last-seat (%d) < preparing_vote (%d) < formal_vote (%d); events=%+v",
+				lastR2Idx, prepIdx, formalIdx, events)
+		}
+	}
+
+	captureFn := func(evMu *sync.Mutex, events *[]capturedEvent, rtID string) func(map[string]any) {
+		return func(ev map[string]any) {
+			if ev["type"] != "roundtable_updated" || ev["roundtable_id"] != rtID {
+				return
+			}
+			seq, _ := ev["event_seq"].(uint64)
+			round, _ := ev["current_round"].(int)
+			phase, _ := ev["round_phase"].(string)
+			msgText := ""
+			msgRound := 0
+			if lm, ok := ev["latest_message"].(*RoundtableMessage); ok && lm != nil {
+				msgText = lm.Content
+				msgRound = lm.Round
+			}
+			evMu.Lock()
+			*events = append(*events, capturedEvent{
+				seq:       seq,
+				round:     round,
+				phase:     phase,
+				latestMsg: msgText,
+				msgRound:  msgRound,
+			})
+			evMu.Unlock()
+		}
+	}
+
+	t.Run("RecordSeatReplyPath", func(t *testing.T) {
+		rtMgr, _, _, _ := newTestRoundtableHarness(t)
+		rtMgr.deliverSeatFn = func(ctx context.Context, seat RoundtableSeat, reqID, prompt string, env *PeerEnvelope) roundtableDeliverResult {
+			return roundtableDeliverResult{Delivered: true}
+		}
+		rtMgr.extractVoteProposalsFn = func(ctx context.Context, rt *CollabRoundtable) []RoundtableVoteProposal {
+			time.Sleep(25 * time.Millisecond)
+			return []RoundtableVoteProposal{
+				{ProposalID: "P1", Title: "方案A"},
+				{ProposalID: "P2", Title: "方案B"},
+			}
+		}
+
+		rt, st, _, _ := rtMgr.Create(context.Background(), createRoundtableRequest{
+			Topic:        "R2->R3 RecordSeatReply 顺序性测试",
+			Selectors:    []string{"@架构师", "@小二"},
+			MaxRounds:    3,
+			AutoAdvance:  boolPtr(true),
+			AutoConverge: boolPtr(false),
+		})
+		if st != http.StatusCreated {
+			t.Fatalf("create failed: %d", st)
+		}
+
+		var evMu sync.Mutex
+		var events []capturedEvent
+		rtMgr.broadcastFn = captureFn(&evMu, &events, rt.RoundtableID)
+
+		// Finish R1 -> R2.
+		rtMgr.OnPeerReply(rt.Seats[0].LastReqID, "R1 席1观点", rt.Seats[0].WTPID, rt.Seats[0].ConversationID, true)
+		rtMgr.OnPeerReply(rt.Seats[1].LastReqID, "R1 席2观点", rt.Seats[1].WTPID, rt.Seats[1].ConversationID, true)
+
+		gotR2, _ := rtMgr.Get(rt.RoundtableID)
+		if gotR2.CurrentRound != 2 {
+			t.Fatalf("expected R2, got %d", gotR2.CurrentRound)
+		}
+		// Finish R2 -> triggers preparing_vote -> formal_vote.
+		rtMgr.OnPeerReply(gotR2.Seats[0].LastReqID, "R2 席1互评", gotR2.Seats[0].WTPID, gotR2.Seats[0].ConversationID, true)
+		rtMgr.OnPeerReply(gotR2.Seats[1].LastReqID, "R2_LAST_SEAT_REPLY_RECORD", gotR2.Seats[1].WTPID, gotR2.Seats[1].ConversationID, true)
+
+		dl := time.Now().Add(3 * time.Second)
+		for time.Now().Before(dl) {
+			evMu.Lock()
+			gotFormal := false
+			for _, ev := range events {
+				if ev.round == 3 && ev.phase == roundtablePhaseFormalVote {
+					gotFormal = true
+					break
+				}
+			}
+			evMu.Unlock()
+			if gotFormal {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+
+		evMu.Lock()
+		copied := append([]capturedEvent(nil), events...)
+		evMu.Unlock()
+		assertR2ToR3Sequence(t, copied, "R2_LAST_SEAT_REPLY_RECORD")
+	})
+
+	t.Run("CollectTranscriptRepliesPath", func(t *testing.T) {
+		rtMgr, _, _, _ := newTestRoundtableHarness(t)
+		rtMgr.deliverSeatFn = func(ctx context.Context, seat RoundtableSeat, reqID, prompt string, env *PeerEnvelope) roundtableDeliverResult {
+			return roundtableDeliverResult{Delivered: true}
+		}
+		rtMgr.extractVoteProposalsFn = func(ctx context.Context, rt *CollabRoundtable) []RoundtableVoteProposal {
+			time.Sleep(25 * time.Millisecond)
+			return []RoundtableVoteProposal{
+				{ProposalID: "P1", Title: "方案A"},
+				{ProposalID: "P2", Title: "方案B"},
+			}
+		}
+		var trMu sync.Mutex
+		transcripts := map[string][]AgyChatItem{}
+		rtMgr.getTranscriptFn = func(convID string) (cachedTranscript, error) {
+			trMu.Lock()
+			defer trMu.Unlock()
+			return cachedTranscript{items: append([]AgyChatItem(nil), transcripts[convID]...), runState: stateIdle}, nil
+		}
+
+		rt, st, _, _ := rtMgr.Create(context.Background(), createRoundtableRequest{
+			Topic:        "R2->R3 collectTranscriptReplies 顺序性测试",
+			Selectors:    []string{"@架构师", "@小二"},
+			MaxRounds:    3,
+			AutoAdvance:  boolPtr(true),
+			AutoConverge: boolPtr(false),
+		})
+		if st != http.StatusCreated {
+			t.Fatalf("create failed: %d", st)
+		}
+
+		var evMu sync.Mutex
+		var events []capturedEvent
+		rtMgr.broadcastFn = captureFn(&evMu, &events, rt.RoundtableID)
+
+		// Finish R1 via transcript collection.
+		trMu.Lock()
+		transcripts[rt.Seats[0].ConversationID] = []AgyChatItem{
+			{Seq: 1, Role: "assistant", Content: "[DONE " + rt.Seats[0].LastReqID + "] R1-s1", Status: "done"},
+		}
+		transcripts[rt.Seats[1].ConversationID] = []AgyChatItem{
+			{Seq: 1, Role: "assistant", Content: "[DONE " + rt.Seats[1].LastReqID + "] R1-s2", Status: "done"},
+		}
+		trMu.Unlock()
+		rtMgr.collectTranscriptReplies(map[string]bool{rt.RoundtableID: true})
+
+		gotR2, _ := rtMgr.Get(rt.RoundtableID)
+		if gotR2.CurrentRound != 2 {
+			t.Fatalf("expected R2, got %d", gotR2.CurrentRound)
+		}
+
+		// Finish R2 via transcript collection (s1 first, then s2 triggers R2->R3).
+		trMu.Lock()
+		transcripts[gotR2.Seats[0].ConversationID] = append(transcripts[gotR2.Seats[0].ConversationID],
+			AgyChatItem{Seq: 2, Role: "assistant", Content: "[DONE " + gotR2.Seats[0].LastReqID + "] R2-s1", Status: "done"})
+		trMu.Unlock()
+		rtMgr.collectTranscriptReplies(map[string]bool{rt.RoundtableID: true})
+
+		trMu.Lock()
+		transcripts[gotR2.Seats[1].ConversationID] = append(transcripts[gotR2.Seats[1].ConversationID],
+			AgyChatItem{Seq: 2, Role: "assistant", Content: "[DONE " + gotR2.Seats[1].LastReqID + "] R2_LAST_SEAT_REPLY_COLLECT", Status: "done"})
+		trMu.Unlock()
+		rtMgr.collectTranscriptReplies(map[string]bool{rt.RoundtableID: true})
+
+		dl := time.Now().Add(3 * time.Second)
+		for time.Now().Before(dl) {
+			evMu.Lock()
+			gotFormal := false
+			for _, ev := range events {
+				if ev.round == 3 && ev.phase == roundtablePhaseFormalVote {
+					gotFormal = true
+					break
+				}
+			}
+			evMu.Unlock()
+			if gotFormal {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+
+		evMu.Lock()
+		copied := append([]capturedEvent(nil), events...)
+		evMu.Unlock()
+		assertR2ToR3Sequence(t, copied, "R2_LAST_SEAT_REPLY_COLLECT")
+	})
+}
+
+// REQ-3e11-627 Go P1-2: AgyTabSummary / AgyConversationSummary MUST explicitly emit
+// `"in_roundtable":false` (no omitempty) and zero all 8 roundtable fields for non-participants.
+func TestRoundtableV3P1_2_InRoundtableExplicitFalseAndZeroed(t *testing.T) {
+	rtMgr, _, _, _ := newTestRoundtableHarness(t)
+	nowMs := rtMgr.now().UnixMilli()
+	rtMgr.mu.Lock()
+	rtMgr.items["rt_active01"] = &CollabRoundtable{
+		RoundtableID: "rt_active01",
+		Topic:        "活跃圆桌",
+		Status:       roundtableStatusRunning,
+		CurrentRound: 2,
+		MaxRounds:    3,
+		RoundPhase:   roundtablePhaseCrossDebate,
+		UpdatedAtMs:  nowMs,
+		Seats: []RoundtableSeat{
+			{SeatID: "s1", WTPID: 1001, ConversationID: "11111111-1111-1111-1111-111111111111", Alias: "架构师", State: roundtableSeatThinking},
+		},
+	}
+	rtMgr.mu.Unlock()
+
+	makeDirtyTab := func(pid uint32, cid string) AgyTabSummary {
+		return AgyTabSummary{
+			WTPID:                 pid,
+			ConversationID:        cid,
+			InRoundtable:          true,
+			ActiveRoundtableID:    "rt_stale",
+			ActiveRoundtableCount: 2,
+			RoundtableTopic:       "过期议题",
+			RoundtableRound:       2,
+			RoundtableMaxRounds:   3,
+			RoundtablePhase:       roundtablePhaseCrossDebate,
+			RoundtableSeatState:   roundtableSeatSpeaking,
+		}
+	}
+	makeDirtyConv := func(pid uint32, cid string) AgyConversationSummary {
+		return AgyConversationSummary{
+			BoundPID:              pid,
+			ConversationID:        cid,
+			InRoundtable:          true,
+			ActiveRoundtableID:    "rt_stale",
+			ActiveRoundtableCount: 2,
+			RoundtableTopic:       "过期议题",
+			RoundtableRound:       2,
+			RoundtableMaxRounds:   3,
+			RoundtablePhase:       roundtablePhaseCrossDebate,
+			RoundtableSeatState:   roundtableSeatSpeaking,
+		}
+	}
+
+	assertZeroedTab := func(t *testing.T, tab AgyTabSummary) {
+		t.Helper()
+		if tab.InRoundtable || tab.ActiveRoundtableID != "" || tab.ActiveRoundtableCount != 0 ||
+			tab.RoundtableTopic != "" || tab.RoundtableRound != 0 || tab.RoundtableMaxRounds != 0 ||
+			tab.RoundtablePhase != "" || tab.RoundtableSeatState != "" {
+			t.Fatalf("expected all 8 roundtable fields cleared on non-participant tab, got %+v", tab)
+		}
+		raw, err := json.Marshal(tab)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), `"in_roundtable":false`) {
+			t.Fatalf("expected explicit \"in_roundtable\":false in tab JSON, got %s", string(raw))
+		}
+	}
+	assertZeroedConv := func(t *testing.T, conv AgyConversationSummary) {
+		t.Helper()
+		if conv.InRoundtable || conv.ActiveRoundtableID != "" || conv.ActiveRoundtableCount != 0 ||
+			conv.RoundtableTopic != "" || conv.RoundtableRound != 0 || conv.RoundtableMaxRounds != 0 ||
+			conv.RoundtablePhase != "" || conv.RoundtableSeatState != "" {
+			t.Fatalf("expected all 8 roundtable fields cleared on non-participant conv, got %+v", conv)
+		}
+		raw, err := json.Marshal(conv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), `"in_roundtable":false`) {
+			t.Fatalf("expected explicit \"in_roundtable\":false in conv JSON, got %s", string(raw))
+		}
+	}
+
+	// Case 1: Active roundtable exists -> participant updated, non-participant explicitly cleared.
+	tabs := []AgyTabSummary{
+		makeDirtyTab(1001, "11111111-1111-1111-1111-111111111111"),
+		makeDirtyTab(1006, "66666666-6666-6666-6666-666666666666"),
+	}
+	decorateTabsWithRoundtableState(tabs, rtMgr)
+	if !tabs[0].InRoundtable || tabs[0].ActiveRoundtableID != "rt_active01" {
+		t.Fatalf("expected tab 1001 decorated as active participant, got %+v", tabs[0])
+	}
+	assertZeroedTab(t, tabs[1])
+
+	convs := []AgyConversationSummary{
+		makeDirtyConv(1001, "11111111-1111-1111-1111-111111111111"),
+		makeDirtyConv(1006, "66666666-6666-6666-6666-666666666666"),
+	}
+	decorateConvsWithRoundtableState(convs, rtMgr)
+	if !convs[0].InRoundtable || convs[0].ActiveRoundtableID != "rt_active01" {
+		t.Fatalf("expected conv 1001 decorated as active participant, got %+v", convs[0])
+	}
+	assertZeroedConv(t, convs[1])
+
+	// Case 2: All roundtables ended (0 active) -> previously participating items MUST be cleared!
+	rtMgr.mu.Lock()
+	rtMgr.items["rt_active01"].Status = roundtableStatusDone
+	rtMgr.mu.Unlock()
+	decorateTabsWithRoundtableState(tabs, rtMgr)
+	assertZeroedTab(t, tabs[0])
+	decorateConvsWithRoundtableState(convs, rtMgr)
+	assertZeroedConv(t, convs[0])
+
+	// Case 3: nil rtMgr -> still clears stale fields.
+	dirtyTab := []AgyTabSummary{makeDirtyTab(1001, "11111111-1111-1111-1111-111111111111")}
+	decorateTabsWithRoundtableState(dirtyTab, nil)
+	assertZeroedTab(t, dirtyTab[0])
+	dirtyConv := []AgyConversationSummary{makeDirtyConv(1001, "11111111-1111-1111-1111-111111111111")}
+	decorateConvsWithRoundtableState(dirtyConv, nil)
+	assertZeroedConv(t, dirtyConv[0])
+}
+
+// REQ-3e11-627 Go P2-1..3 hardening regressions.
+func TestRoundtableV3P2HardeningRegressions(t *testing.T) {
+	// P2-1a: prepareVoteAndAdvanceToR3 panic MUST recover AND roll back RoundPhase from preparing_vote -> cross_debate.
+	t.Run("P2_1_PrepareVotePanicRollsBackPhase", func(t *testing.T) {
+		rtMgr, _, _, _ := newTestRoundtableHarness(t)
+		rtMgr.deliverSeatFn = func(ctx context.Context, seat RoundtableSeat, reqID, prompt string, env *PeerEnvelope) roundtableDeliverResult {
+			return roundtableDeliverResult{Delivered: true}
+		}
+		panickedOnce := false
+		rtMgr.extractVoteProposalsFn = func(ctx context.Context, rt *CollabRoundtable) []RoundtableVoteProposal {
+			if !panickedOnce {
+				panickedOnce = true
+				panic("simulated extractor crash")
+			}
+			return []RoundtableVoteProposal{
+				{ProposalID: "P1", Title: "恢复提案1"},
+				{ProposalID: "P2", Title: "恢复提案2"},
+			}
+		}
+
+		rt, _, _, _ := rtMgr.Create(context.Background(), createRoundtableRequest{
+			Topic:        "preparing_vote panic 回退测试",
+			Selectors:    []string{"@架构师", "@小二"},
+			MaxRounds:    3,
+			AutoAdvance:  boolPtr(true),
+			AutoConverge: boolPtr(false),
+		})
+		rtMgr.OnPeerReply(rt.Seats[0].LastReqID, "R1-s1", rt.Seats[0].WTPID, rt.Seats[0].ConversationID, true)
+		rtMgr.OnPeerReply(rt.Seats[1].LastReqID, "R1-s2", rt.Seats[1].WTPID, rt.Seats[1].ConversationID, true)
+		gotR2, _ := rtMgr.Get(rt.RoundtableID)
+		rtMgr.OnPeerReply(gotR2.Seats[0].LastReqID, "R2-s1", gotR2.Seats[0].WTPID, gotR2.Seats[0].ConversationID, true)
+		rtMgr.OnPeerReply(gotR2.Seats[1].LastReqID, "R2-s2", gotR2.Seats[1].WTPID, gotR2.Seats[1].ConversationID, true)
+
+		// Must recover and roll back RoundPhase to cross_debate (never stuck in preparing_vote!).
+		dl := time.Now().Add(2 * time.Second)
+		rolledBack := false
+		for time.Now().Before(dl) {
+			cur, _ := rtMgr.Get(rt.RoundtableID)
+			if cur != nil && cur.CurrentRound == 2 && cur.RoundPhase == roundtablePhaseCrossDebate && panickedOnce {
+				rolledBack = true
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if !rolledBack {
+			cur, _ := rtMgr.Get(rt.RoundtableID)
+			t.Fatalf("P2-1 VIOLATION: roundtable stuck in phase=%q after extractor panic", cur.RoundPhase)
+		}
+
+		// Subsequent manual NextRound MUST succeed now that preparing_vote was rolled back!
+		r3, st, code, _ := rtMgr.NextRound(context.Background(), rt.RoundtableID)
+		if st != http.StatusOK || code != "" || r3.CurrentRound != 3 || r3.RoundPhase != roundtablePhaseFormalVote {
+			t.Fatalf("expected NextRound recovery to R3 formal_vote, got st=%d code=%s rt=%+v", st, code, r3)
+		}
+	})
+
+	// P2-1b: RetrySeat resuming a STOPPED/TIMED_OUT roundtable with stale preparing_vote phase resets phase cleanly.
+	t.Run("P2_1_RetrySeatResetsStalePreparingVotePhase", func(t *testing.T) {
+		rtMgr, _, _, _ := newTestRoundtableHarness(t)
+		rtMgr.deliverSeatFn = func(ctx context.Context, seat RoundtableSeat, reqID, prompt string, env *PeerEnvelope) roundtableDeliverResult {
+			return roundtableDeliverResult{Delivered: true}
+		}
+		rt, _, _, _ := rtMgr.Create(context.Background(), createRoundtableRequest{
+			Topic:        "RetrySeat 清理残留 preparing_vote",
+			Selectors:    []string{"@架构师", "@小二"},
+			MaxRounds:    3,
+			AutoAdvance:  boolPtr(false),
+			AutoConverge: boolPtr(false),
+		})
+		rtMgr.mu.Lock()
+		cur := rtMgr.items[rt.RoundtableID]
+		cur.CurrentRound = 2
+		cur.Status = roundtableStatusStopped
+		cur.RoundPhase = roundtablePhasePreparingVote
+		cur.Seats[0].State = roundtableSeatFailed
+		rtMgr.mu.Unlock()
+
+		retried, _, _, st, code, _ := rtMgr.RetrySeat(context.Background(), rt.RoundtableID, "s1")
+		if st != http.StatusOK || code != "" {
+			t.Fatalf("RetrySeat failed: st=%d code=%s", st, code)
+		}
+		if retried.RoundPhase == roundtablePhasePreparingVote || retried.RoundPhase != roundtablePhaseCrossDebate {
+			t.Fatalf("P2-1 VIOLATION: RetrySeat left stale RoundPhase=%q, want cross_debate", retried.RoundPhase)
+		}
+	})
+
+	// P2-2: triggerAutoConvergeAsync & Converge join bgWG and respect closeCtx cancellation on Close().
+	t.Run("P2_2_AutoConvergeBgWGAndCloseCtxCancel", func(t *testing.T) {
+		dir := t.TempDir()
+		rtMgr := newRoundtableManager(dir, nil, nil)
+		rtMgr.defaultSpeakPacingMs = 0
+		rtMgr.isAliveFn = func(uint32) bool { return true }
+		rtMgr.listTabsFn = func() []AgyTabSummary {
+			return []AgyTabSummary{
+				{WTPID: 1001, ConversationID: "11111111-1111-1111-1111-111111111111", Alias: "架构师", Provider: "agy"},
+				{WTPID: 1002, ConversationID: "22222222-2222-2222-2222-222222222222", Alias: "小二", Provider: "agy"},
+			}
+		}
+		rtMgr.deliverSeatFn = func(ctx context.Context, seat RoundtableSeat, reqID, prompt string, env *PeerEnvelope) roundtableDeliverResult {
+			return roundtableDeliverResult{Delivered: true}
+		}
+
+		sumEntered := make(chan struct{}, 1)
+		sumCanceled := make(chan struct{}, 1)
+		rtMgr.summarizeFn = func(ctx context.Context, rt *CollabRoundtable) (*RoundtableSummaryCard, error) {
+			select {
+			case sumEntered <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			select {
+			case sumCanceled <- struct{}{}:
+			default:
+			}
+			return nil, ctx.Err()
+		}
+
+		rt, st, _, _ := rtMgr.Create(context.Background(), createRoundtableRequest{
+			Topic:        "AutoConverge bgWG & closeCtx 测试",
+			Selectors:    []string{"@架构师", "@小二"},
+			MaxRounds:    1,
+			AutoAdvance:  boolPtr(false),
+			AutoConverge: boolPtr(true),
+		})
+		if st != http.StatusCreated {
+			t.Fatalf("create failed: %d", st)
+		}
+		rtMgr.OnPeerReply(rt.Seats[0].LastReqID, "R1-s1", rt.Seats[0].WTPID, rt.Seats[0].ConversationID, true)
+		rtMgr.OnPeerReply(rt.Seats[1].LastReqID, "R1-s2", rt.Seats[1].WTPID, rt.Seats[1].ConversationID, true)
+
+		select {
+		case <-sumEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("auto-converge did not enter summarizeFn")
+		}
+
+		closeStart := time.Now()
+		rtMgr.Close()
+		elapsed := time.Since(closeStart)
+		if elapsed > 2*time.Second {
+			t.Fatalf("P2-2 VIOLATION: Close() waited too long (%v) instead of canceling Converge via closeCtx", elapsed)
+		}
+		select {
+		case <-sumCanceled:
+		default:
+			t.Fatalf("P2-2 VIOLATION: summarizeFn ctx was not canceled by Close()")
+		}
+		// Triggering after Close() MUST be a safe no-op.
+		rtMgr.triggerAutoConvergeAsync(rt.RoundtableID)
+		if _, stAfter, codeAfter, _ := rtMgr.Converge(context.Background(), rt.RoundtableID); stAfter != http.StatusConflict || codeAfter != "closed" {
+			t.Fatalf("expected 409 closed after Close(), got st=%d code=%s", stAfter, codeAfter)
+		}
+	})
+
+	// P2-3: detailPath trims rtID; loadLocked validates rt.RoundtableID == expectedID AND recovers from detailDir when index is missing.
+	t.Run("P2_3_DetailPathTrimIDValidationAndMissingIndexRecovery", func(t *testing.T) {
+		dir := t.TempDir()
+		rtMgr := newRoundtableManager(dir, nil, nil)
+
+		pTrim, okTrim := rtMgr.detailPath("  rt_trim01  ")
+		if !okTrim || filepath.Base(pTrim) != "rt_trim01.json" {
+			t.Fatalf("P2-3 VIOLATION: detailPath did not trim valid ID: ok=%v path=%q", okTrim, pTrim)
+		}
+		if _, okBad := rtMgr.detailPath("  ../evil  "); okBad {
+			t.Fatalf("P2-3 VIOLATION: detailPath accepted traversal ID")
+		}
+		rtMgr.Close()
+
+		// Prepare detailDir with 1 valid detail file and 1 tampered/mismatched ID file, WITHOUT roundtables_index.json!
+		detailDir := filepath.Join(dir, "roundtables")
+		if err := os.MkdirAll(detailDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		goodFile := persistedRoundtableFile{
+			SchemaVersion: roundtableSchemaVersionV3,
+			Roundtable: &CollabRoundtable{
+				RoundtableID: "rt_good01",
+				Topic:        "索引缺失兜底恢复测试",
+				Status:       roundtableStatusDone,
+				CurrentRound: 3,
+				MaxRounds:    3,
+				UpdatedAtMs:  time.Now().UnixMilli(),
+				Seats:        []RoundtableSeat{{SeatID: "s1", Alias: "架构师", State: roundtableSeatReplied}},
+				Messages:     []RoundtableMessage{{MsgID: "m_001", Round: 1, Kind: "topic", Content: "恢复成功"}},
+			},
+		}
+		goodRaw, _ := json.Marshal(goodFile)
+		if err := os.WriteFile(filepath.Join(detailDir, "rt_good01.json"), goodRaw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tamperedFile := persistedRoundtableFile{
+			SchemaVersion: roundtableSchemaVersionV3,
+			Roundtable: &CollabRoundtable{
+				RoundtableID: "rt_other99", // Mismatched with filename rt_tamper.json!
+				Topic:        "篡改错位测试",
+				Status:       roundtableStatusDone,
+				UpdatedAtMs:  time.Now().UnixMilli(),
+			},
+		}
+		tamperedRaw, _ := json.Marshal(tamperedFile)
+		if err := os.WriteFile(filepath.Join(detailDir, "rt_tamper.json"), tamperedRaw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(filepath.Join(dir, "roundtables_index.json"))
+		_ = os.Remove(filepath.Join(dir, "roundtables.json"))
+
+		reloaded := newRoundtableManager(dir, nil, nil)
+		defer reloaded.Close()
+
+		gotGood, okGood := reloaded.Get("rt_good01")
+		if !okGood || gotGood.Topic != "索引缺失兜底恢复测试" {
+			t.Fatalf("P2-3 VIOLATION: failed to recover rt_good01 when index was missing: ok=%v got=%+v", okGood, gotGood)
+		}
+		if _, okTamper := reloaded.Get("rt_tamper"); okTamper {
+			t.Fatalf("P2-3 VIOLATION: mismatched detail file loaded under filename rt_tamper")
+		}
+		if _, okOther := reloaded.Get("rt_other99"); okOther {
+			t.Fatalf("P2-3 VIOLATION: tampered detail file injected rt_other99 into memory!")
+		}
+		if _, err := os.Stat(filepath.Join(dir, "roundtables_index.json")); err != nil {
+			t.Fatalf("P2-3 VIOLATION: expected roundtables_index.json rebuilt after fallback scan: %v", err)
+		}
+	})
+}

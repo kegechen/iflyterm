@@ -125,7 +125,7 @@ type AgyTabSummary struct {
 	DraftUpdatedAt int64                 `json:"draft_updated_at,omitempty"`
 	FedExposure           *FedExposureSummary   `json:"fed_exposure,omitempty"`
 	ActiveFedTurn         *FedActiveTurnSummary `json:"active_fed_turn,omitempty"`
-	InRoundtable          bool                  `json:"in_roundtable,omitempty"`
+	InRoundtable          bool                  `json:"in_roundtable"`
 	ActiveRoundtableID    string                `json:"active_roundtable_id,omitempty"`
 	ActiveRoundtableCount int                   `json:"active_roundtable_count,omitempty"`
 	RoundtableTopic       string                `json:"roundtable_topic,omitempty"`
@@ -162,7 +162,7 @@ type AgyConversationSummary struct {
 	DraftUpdatedAt        int64                 `json:"draft_updated_at,omitempty"`
 	FedExposure           *FedExposureSummary   `json:"fed_exposure,omitempty"`
 	ActiveFedTurn         *FedActiveTurnSummary `json:"active_fed_turn,omitempty"`
-	InRoundtable          bool                  `json:"in_roundtable,omitempty"`
+	InRoundtable          bool                  `json:"in_roundtable"`
 	ActiveRoundtableID    string                `json:"active_roundtable_id,omitempty"`
 	ActiveRoundtableCount int                   `json:"active_roundtable_count,omitempty"`
 	RoundtableTopic       string                `json:"roundtable_topic,omitempty"`

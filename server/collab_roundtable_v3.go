@@ -152,11 +152,16 @@ func isValidRoundtableID(id string) bool {
 }
 
 func (m *roundtableManager) detailPath(rtID string) (string, bool) {
-	if m == nil || strings.TrimSpace(m.detailDir) == "" || !isValidRoundtableID(rtID) {
+	if m == nil {
 		return "", false
 	}
-	full := filepath.Join(m.detailDir, rtID+".json")
-	if filepath.Dir(full) != m.detailDir {
+	dir := filepath.Clean(strings.TrimSpace(m.detailDir))
+	cleanID := strings.TrimSpace(rtID)
+	if dir == "" || dir == "." || !isValidRoundtableID(cleanID) {
+		return "", false
+	}
+	full := filepath.Join(dir, cleanID+".json")
+	if filepath.Dir(full) != dir {
 		return "", false
 	}
 	return full, true
@@ -664,10 +669,7 @@ func (m *roundtableManager) bgCollectorLoop(interval time.Duration, closeCh <-ch
 			if !active {
 				return
 			}
-			deltas := m.collectTranscriptReplies(nil)
-			for _, d := range deltas {
-				m.emitUpdate(d.snap, d.latestMsg, d.changedSeatID)
-			}
+			_ = m.collectTranscriptReplies(nil)
 			m.mu.Lock()
 			stillActive := !m.closed && m.hasAnyThinkingSeatLocked()
 			m.mu.Unlock()
@@ -798,16 +800,40 @@ func (m *roundtableManager) LookupSessionRoundtableState(convID string, wtPID ui
 }
 
 // decorateTabsWithRoundtableState injects deterministic active roundtable membership into tabs (zero I/O).
+func clearTabRoundtableState(tab *AgyTabSummary) {
+	tab.InRoundtable = false
+	tab.ActiveRoundtableID = ""
+	tab.ActiveRoundtableCount = 0
+	tab.RoundtableTopic = ""
+	tab.RoundtableRound = 0
+	tab.RoundtableMaxRounds = 0
+	tab.RoundtablePhase = ""
+	tab.RoundtableSeatState = ""
+}
+
+func clearConvRoundtableState(conv *AgyConversationSummary) {
+	conv.InRoundtable = false
+	conv.ActiveRoundtableID = ""
+	conv.ActiveRoundtableCount = 0
+	conv.RoundtableTopic = ""
+	conv.RoundtableRound = 0
+	conv.RoundtableMaxRounds = 0
+	conv.RoundtablePhase = ""
+	conv.RoundtableSeatState = ""
+}
+
 func decorateTabsWithRoundtableState(tabs []AgyTabSummary, rtMgr *roundtableManager) {
-	if len(tabs) == 0 || rtMgr == nil {
+	if len(tabs) == 0 {
+		return
+	}
+	if rtMgr == nil {
+		for i := range tabs {
+			clearTabRoundtableState(&tabs[i])
+		}
 		return
 	}
 	rtMgr.mu.Lock()
 	active := sortedActiveRoundtablesLocked(rtMgr.items)
-	if len(active) == 0 {
-		rtMgr.mu.Unlock()
-		return
-	}
 	for i := range tabs {
 		st := lookupSessionRoundtableStateFromActive(active, tabs[i].ConversationID, tabs[i].WTPID)
 		if st.InRoundtable {
@@ -819,6 +845,8 @@ func decorateTabsWithRoundtableState(tabs []AgyTabSummary, rtMgr *roundtableMana
 			tabs[i].RoundtableMaxRounds = st.RoundtableMaxRounds
 			tabs[i].RoundtablePhase = st.RoundtablePhase
 			tabs[i].RoundtableSeatState = st.RoundtableSeatState
+		} else {
+			clearTabRoundtableState(&tabs[i])
 		}
 	}
 	rtMgr.mu.Unlock()
@@ -826,15 +854,17 @@ func decorateTabsWithRoundtableState(tabs []AgyTabSummary, rtMgr *roundtableMana
 
 // decorateConvsWithRoundtableState injects deterministic active roundtable membership into conversations (zero I/O).
 func decorateConvsWithRoundtableState(convs []AgyConversationSummary, rtMgr *roundtableManager) {
-	if len(convs) == 0 || rtMgr == nil {
+	if len(convs) == 0 {
+		return
+	}
+	if rtMgr == nil {
+		for i := range convs {
+			clearConvRoundtableState(&convs[i])
+		}
 		return
 	}
 	rtMgr.mu.Lock()
 	active := sortedActiveRoundtablesLocked(rtMgr.items)
-	if len(active) == 0 {
-		rtMgr.mu.Unlock()
-		return
-	}
 	for i := range convs {
 		st := lookupSessionRoundtableStateFromActive(active, convs[i].ConversationID, convs[i].BoundPID)
 		if st.InRoundtable {
@@ -846,6 +876,8 @@ func decorateConvsWithRoundtableState(convs []AgyConversationSummary, rtMgr *rou
 			convs[i].RoundtableMaxRounds = st.RoundtableMaxRounds
 			convs[i].RoundtablePhase = st.RoundtablePhase
 			convs[i].RoundtableSeatState = st.RoundtableSeatState
+		} else {
+			clearConvRoundtableState(&convs[i])
 		}
 	}
 	rtMgr.mu.Unlock()
@@ -1392,19 +1424,55 @@ func (m *roundtableManager) flushBufferedThoughtsLocked(rt *CollabRoundtable) in
 
 var (
 	rtFinalThoughtHeadingRe = regexp.MustCompile(`^(?:(?:[-*•·]+|\d+[.)、])\s+)?(?:#{1,4}\s*|\*\*)?(?:【\s*(?:我的最终想法|最终想法|最终观点|最终立场|最终结论|最终建议|补充与最终建议)\s*】\s*[：:]?|(?:我的最终想法|最终想法|最终观点|最终立场)\s*[：:])(?:\*\*)?\s*(.*)$`)
-	rtStanceLineRe          = regexp.MustCompile(`^(?:(?:[-*•·]+|\d+[.)、])\s+)?(?:\*\*)?(?:对\s*)?(支持|认同|赞同|同意|反驳|反对|质疑|不同意|保留|保留意见|中立)\s*(?:@([^\s：:，,。;；(（]+))?(?:\*\*)?\s*[：:，,\-—]?\s*(.*)$`)
-	rtTargetFirstStanceRe   = regexp.MustCompile(`^(?:(?:[-*•·]+|\d+[.)、])\s+)?(?:\*\*)?(?:对\s*)?@([^\s：:，,。;；(（]+)(?:\*\*)?\s*[：:，,\-—]?\s*(支持|认同|赞同|同意|反驳|反对|质疑|不同意|保留|保留意见|中立)\s*[：:，,\-—]?\s*(.*)$`)
+	rtStanceLineRe          = regexp.MustCompile(`^(?:(?:[-*•·]+|\d+[.)、])\s+)?(?:\*\*)?(?:对\s*)?(不同意|不支持|不赞成|不赞同|不认同|不通过|不采纳|反驳|反对|质疑|否决|拒绝|有条件(?:同意|支持|赞成|通过)?|保留意见|保留|中立|弃权|(?:毫无保留|无保留|不保留)(?:意见)?[，,\s]*(?:支持|认同|赞成|赞同|同意|通过|采纳)|支持|认同|赞成|赞同|同意|通过|采纳)\s*(?:@([^\s：:，,。;；(（]+))?(?:\*\*)?\s*[：:，,\-—]?\s*(.*)$`)
+	rtTargetFirstStanceRe   = regexp.MustCompile(`^(?:(?:[-*•·]+|\d+[.)、])\s+)?(?:\*\*)?(?:对\s*)?@([^\s：:，,。;；(（]+)(?:\*\*)?\s*[：:，,\-—]?\s*(不同意|不支持|不赞成|不赞同|不认同|不通过|不采纳|反驳|反对|质疑|否决|拒绝|有条件(?:同意|支持|赞成|通过)?|保留意见|保留|中立|弃权|(?:毫无保留|无保留|不保留)(?:意见)?[，,\s]*(?:支持|认同|赞成|赞同|同意|通过|采纳)|支持|认同|赞成|赞同|同意|通过|采纳)\s*[：:，,\-—]?\s*(.*)$`)
 )
+
+func hasNegativeStanceKeyword(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, kw := range []string{
+		"不同意", "不赞成", "不赞同", "不支持", "不认同", "不通过", "不采纳",
+		"反对", "反驳", "质疑", "否决", "拒绝",
+		"disagree", "disapprove", "oppose", "reject", "against",
+		"not agree", "do not agree", "don't agree",
+		"not support", "do not support", "don't support",
+		"not approve", "do not approve", "don't approve",
+	} {
+		if strings.Contains(s, kw) {
+			return true
+		}
+	}
+	return s == "no"
+}
+
+func hasReserveStanceKeyword(s string) bool {
+	if s == "" {
+		return false
+	}
+	if strings.Contains(s, "保留") &&
+		!strings.Contains(s, "不保留") &&
+		!strings.Contains(s, "无保留") {
+		return true
+	}
+	for _, kw := range []string{"弃权", "中立", "有条件", "reserve", "abstain", "neutral", "conditional"} {
+		if strings.Contains(s, kw) {
+			return true
+		}
+	}
+	return false
+}
 
 func normalizeStancePosition(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	switch {
-	case strings.Contains(s, "支持"), strings.Contains(s, "认同"), strings.Contains(s, "赞同"), strings.Contains(s, "同意"), s == "support", s == "agree":
-		return "support"
-	case strings.Contains(s, "反驳"), strings.Contains(s, "反对"), strings.Contains(s, "质疑"), strings.Contains(s, "不同意"), s == "oppose", s == "disagree":
+	case hasNegativeStanceKeyword(s):
 		return "oppose"
-	case strings.Contains(s, "保留"), strings.Contains(s, "中立"), s == "reserve", s == "abstain":
+	case hasReserveStanceKeyword(s):
 		return "reserve"
+	case strings.Contains(s, "支持"), strings.Contains(s, "认同"), strings.Contains(s, "赞成"), strings.Contains(s, "赞同"), strings.Contains(s, "同意"), strings.Contains(s, "通过"), strings.Contains(s, "采纳"), s == "support", s == "agree", s == "approve", s == "yes":
+		return "support"
 	default:
 		return ""
 	}
@@ -1847,6 +1915,23 @@ func (m *roundtableManager) prepareVoteAndAdvanceToR3(ctx context.Context, rtID 
 		defer func() {
 			if r := recover(); r != nil {
 				log.Printf("[roundtable] recovered panic in prepareVoteAndAdvanceToR3(%s): %v", rtID, r)
+				var rollbackSnap *CollabRoundtable
+				m.mu.Lock()
+				cur := m.items[rtID]
+				if !m.closed && cur != nil && cur.Status == roundtableStatusRunning &&
+					cur.RoundPhase == roundtablePhasePreparingVote && cur.CurrentRound == 2 &&
+					m.advancingGen[rtID] == gen {
+					cur.RoundPhase = roundtablePhaseCrossDebate
+					m.advancingGen[rtID]++
+					cur.EventSeq++
+					cur.UpdatedAtMs = m.now().UnixMilli()
+					rollbackSnap = cloneRoundtable(cur)
+				}
+				m.mu.Unlock()
+				if rollbackSnap != nil {
+					m.persistOne(rtID, false)
+					m.emitUpdate(rollbackSnap, nil, "")
+				}
 			}
 		}()
 		baselines := m.snapshotBaselinesOutsideLock(seatsCopy)
@@ -1894,7 +1979,7 @@ func (m *roundtableManager) prepareVoteAndAdvanceToR3(ctx context.Context, rtID 
 
 var (
 	rtVoteLinePIDRe   = regexp.MustCompile(`(?i)^(?:(?:[-*•·]+|\d+[.)、])\s+)?(?:\*\*)?(?:议案\s*)?(P\d+|p_\d+)(?:\*\*)?(?:\s*[（(][^）)]*[）)])?\s*[：:\-\|]\s*(.+)$`)
-	rtVoteChoiceToken = regexp.MustCompile(`(?i)(赞成|同意|支持|通过|approve|agree|yes|反对|不同意|否决|reject|oppose|no|保留|保留意见|弃权|中立|reserve|abstain)`)
+	rtVoteChoiceToken = regexp.MustCompile(`(?i)(不赞成|不赞同|不同意|不支持|不认同|不通过|不采纳|反对|反驳|质疑|否决|拒绝|do\s+not\s+agree|don't\s+agree|not\s+agree|do\s+not\s+support|don't\s+support|not\s+support|do\s+not\s+approve|don't\s+approve|not\s+approve|disapprove|disagree|oppose|reject|against|\bno\b|有条件(?:同意|支持|赞成|通过)?|(?:毫无保留|无保留|不保留)(?:意见)?[，,\s]*(?:赞成|赞同|同意|认同|支持|通过|采纳)|(?:毫无保留|无保留|不保留)|保留意见|保留|弃权|中立|reserve|abstain|neutral|conditional|赞成|赞同|同意|认同|支持|通过|采纳|approve|agree|support|\byes\b)`)
 	rtVoteReasonSplit = regexp.MustCompile(`\s*(?:\||｜|——|--|；|;)\s*(?:理由\s*[：:]\s*)?`)
 )
 
@@ -1902,15 +1987,15 @@ func normalizeVoteChoice(raw string) (string, string) {
 	rawTrim := strings.TrimSpace(raw)
 	low := strings.ToLower(rawTrim)
 	switch {
-	case low == "approve" || low == "agree" || low == "support" || low == "yes" ||
-		strings.Contains(low, "赞成") || strings.Contains(low, "同意") || strings.Contains(low, "支持") || strings.Contains(low, "通过"):
-		return "approve", rawTrim
-	case low == "reject" || low == "oppose" || low == "disagree" || low == "no" ||
-		strings.Contains(low, "反对") || strings.Contains(low, "不同意") || strings.Contains(low, "否决"):
+	case hasNegativeStanceKeyword(low):
 		return "reject", rawTrim
-	case low == "reserve" || low == "abstain" || low == "neutral" ||
-		strings.Contains(low, "保留") || strings.Contains(low, "弃权") || strings.Contains(low, "中立"):
+	case hasReserveStanceKeyword(low):
 		return "reserve", rawTrim
+	case low == "approve" || low == "agree" || low == "support" || low == "yes" ||
+		strings.Contains(low, "赞成") || strings.Contains(low, "赞同") || strings.Contains(low, "同意") ||
+		strings.Contains(low, "认同") || strings.Contains(low, "支持") || strings.Contains(low, "通过") ||
+		strings.Contains(low, "采纳"):
+		return "approve", rawTrim
 	default:
 		return "", rawTrim
 	}
