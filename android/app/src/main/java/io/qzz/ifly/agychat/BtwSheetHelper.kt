@@ -261,6 +261,17 @@ object BtwSheetHelper {
             isClickable = true
             isFocusable = true
         }
+        if (GlobalMoreSheetHelper.willHaveBackParent(activity, "btw")) {
+            topRow.addView(
+                ThemeHelper.createHeaderBackButton(activity) {
+                    GlobalMoreSheetHelper.navigateBack(activity)
+                },
+                LinearLayout.LayoutParams((48 * dp).toInt(), (48 * dp).toInt()).apply {
+                    marginStart = (-10 * dp).toInt()
+                    marginEnd = (4 * dp).toInt()
+                }
+            )
+        }
         topRow.addView(tvTitle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         topRow.addView(btnClear)
         topRow.addView(btnClose)
@@ -789,7 +800,7 @@ object BtwSheetHelper {
         }
         btnClose.setOnClickListener {
             hideIme()
-            dialog.dismiss()
+            GlobalMoreSheetHelper.dismissAllMenuSheets(activity)
         }
         btnClear.setOnClickListener {
             if (!isContextStillValid()) return@setOnClickListener
@@ -817,7 +828,7 @@ object BtwSheetHelper {
                 },
                 onNegative = { activeConfirmDialog = null },
                 onCancel = { activeConfirmDialog = null }
-            )
+            ).also { GlobalMoreSheetHelper.showOverlaySheet(activity, it) }
         }
         btnSendOrStop.setOnClickListener {
             if (activeCallRef.get() != null) {
@@ -925,7 +936,24 @@ object BtwSheetHelper {
 
         dialog.setContentView(root)
         dialog.setOnDismissListener { cleanup() }
-        val shown = runCatching { dialog.show() }.isSuccess
+        val shown = GlobalMoreSheetHelper.pushPageAndShow(
+            activity = activity,
+            routeKey = "btw",
+            dialog = dialog,
+            reopenSelf = {
+                show(
+                    activity = activity,
+                    markwon = markwon,
+                    conversationId = conversationId,
+                    wtPid = wtPid,
+                    sessionTitle = sessionTitle,
+                    initialQuestion = "",
+                    canQuoteToMain = canQuoteToMain,
+                    onQuoteToMain = onQuoteToMain,
+                    onDismiss = onDismiss
+                )
+            }
+        )
         if (!shown) {
             cleanup()
             return null

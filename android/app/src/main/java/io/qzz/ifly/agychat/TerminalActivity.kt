@@ -493,7 +493,10 @@ class TerminalActivity : AppCompatActivity() {
             pageSubtitle = "原始终端 · 视图与连接",
             pageGroups = listOf(
                 GlobalMoreSheetHelper.MenuGroup(title = "终端操作", items = termItems)
-            )
+            ),
+            routeKey = "more_terminal",
+            isRoot = true,
+            reopenProvider = { showTerminalMoreMenu() }
         )
     }
 

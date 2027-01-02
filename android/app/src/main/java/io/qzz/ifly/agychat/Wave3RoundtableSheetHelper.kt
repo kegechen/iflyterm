@@ -52,7 +52,7 @@ import kotlinx.coroutines.withContext
  *   - Bottom group interject composer + compact control bar (`提前总结` / `再聊一轮` / `停止`) with
  *     anti-409 auto-downgrade during `RUNNING` and 6-round / 4-interject cap notice.
  * - Real-time WS `roundtable_updated` (`event_seq` monotonic dedup) + 4s fallback polling + 1s timer tick.
- * - Strict hygiene: MenuSheetChain / `ThemeHelper.safeShowSheet`, `isDraggable = false`,
+ * - Strict hygiene: MenuBackStack / `ThemeHelper.safeShowSheet`, `isDraggable = false`,
  *   `applyBottomSheetInsets`, HostTag isolation, 0 bare `.show()`, 0 bare emojis, WCAG 2.1 AA, 360dp@1.3x zero clip.
  */
 object Wave3RoundtableSheetHelper {
@@ -181,7 +181,16 @@ object Wave3RoundtableSheetHelper {
             background = rippleBg(activity, dp, Color.TRANSPARENT, Color.TRANSPARENT, 10f)
             isClickable = true
             isFocusable = true
-            setOnClickListener { sheet.dismiss() }
+            setOnClickListener { GlobalMoreSheetHelper.dismissAllMenuSheets(activity) }
+        }
+        if (GlobalMoreSheetHelper.willHaveBackParent(activity, "rt_hub")) {
+            headerRow.addView(
+                ThemeHelper.createHeaderBackButton(activity) { GlobalMoreSheetHelper.navigateBack(activity) },
+                LinearLayout.LayoutParams((48 * dp).toInt(), (48 * dp).toInt()).apply {
+                    marginStart = (-10 * dp).toInt()
+                    marginEnd = (4 * dp).toInt()
+                }
+            )
         }
         headerRow.addView(titleCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         headerRow.addView(btnClose)
@@ -222,7 +231,13 @@ object Wave3RoundtableSheetHelper {
         root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         sheet.setContentView(root)
-        if (!GlobalMoreSheetHelper.safeShowMenuChainSheet(activity, sheet, replacePrevious = true)) return null
+        if (!GlobalMoreSheetHelper.pushPageAndShow(
+                activity = activity,
+                routeKey = "rt_hub",
+                dialog = sheet,
+                reopenSelf = { showRoundtableHubSheet(activity, scope, activeTabs, onAdoptConsensus) }
+            )
+        ) return null
 
         loadJob = scope.launch {
             try {
@@ -334,11 +349,14 @@ object Wave3RoundtableSheetHelper {
             createJob?.cancel()
         }
 
+        val showBack = GlobalMoreSheetHelper.willHaveBackParent(activity, "rt_create")
         root.addView(
             ThemeHelper.createSheetHeader(
-                activity,
-                "发起多模型圆桌讨论",
-                "拉起 2~5 个活跃会话群聊议事，默认自动互评并收敛三段结论"
+                context = activity,
+                title = "发起多模型圆桌讨论",
+                subtitle = "拉起 2~5 个活跃会话群聊议事，默认自动互评并收敛三段结论",
+                onBack = if (showBack) { { GlobalMoreSheetHelper.navigateBack(activity) } } else null,
+                onClose = { GlobalMoreSheetHelper.dismissAllMenuSheets(activity) }
             )
         )
 
@@ -555,7 +573,13 @@ object Wave3RoundtableSheetHelper {
             insetTop = 0
             insetBottom = 0
             setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
-            setOnClickListener { sheet.dismiss() }
+            setOnClickListener {
+                if (GlobalMoreSheetHelper.canGoBack(activity)) {
+                    GlobalMoreSheetHelper.navigateBack(activity)
+                } else {
+                    GlobalMoreSheetHelper.dismissAllMenuSheets(activity)
+                }
+            }
         }
         val btnStart = MaterialButton(activity).apply {
             text = "启动圆桌讨论"
@@ -611,7 +635,13 @@ object Wave3RoundtableSheetHelper {
         root.addView(footer)
 
         sheet.setContentView(root)
-        if (!GlobalMoreSheetHelper.safeShowMenuChainSheet(activity, sheet, replacePrevious = true)) return null
+        if (!GlobalMoreSheetHelper.pushPageAndShow(
+                activity = activity,
+                routeKey = "rt_create",
+                dialog = sheet,
+                reopenSelf = { showCreateRoundtableSheet(activity, scope, activeTabs, onAdoptConsensus) }
+            )
+        ) return null
         return sheet
     }
 
@@ -671,11 +701,17 @@ object Wave3RoundtableSheetHelper {
         val btnBack = FrameLayout(activity).apply {
             minimumWidth = (48 * dp).toInt()
             minimumHeight = (48 * dp).toInt()
-            contentDescription = "关闭"
+            contentDescription = "返回上一级"
             background = rippleBg(activity, dp, Color.TRANSPARENT, Color.TRANSPARENT, 10f)
             isClickable = true
             isFocusable = true
-            setOnClickListener { sheet.dismiss() }
+            setOnClickListener {
+                if (GlobalMoreSheetHelper.canGoBack(activity)) {
+                    GlobalMoreSheetHelper.navigateBack(activity)
+                } else {
+                    GlobalMoreSheetHelper.dismissAllMenuSheets(activity)
+                }
+            }
             addView(
                 ImageView(activity).apply {
                     setImageDrawable(FedUiHelper.buildTintedIcon(activity, R.drawable.ic_arrow_back, primaryFg, 20f))
@@ -1867,7 +1903,7 @@ object Wave3RoundtableSheetHelper {
                         cm?.setPrimaryClip(ClipData.newPlainText("roundtable_consensus", adopted))
                         if (onAdoptConsensus != null) {
                             onAdoptConsensus.invoke(adopted)
-                            sheet.dismiss()
+                            GlobalMoreSheetHelper.dismissAllMenuSheets(activity)
                             Toast.makeText(activity, "已将圆桌结论填入输入框", Toast.LENGTH_SHORT).show()
                         } else {
                             Toast.makeText(activity, "已复制圆桌结论", Toast.LENGTH_SHORT).show()
@@ -1948,7 +1984,7 @@ object Wave3RoundtableSheetHelper {
                 options = options
             )
             dlg.behavior.isDraggable = false
-            GlobalMoreSheetHelper.registerMenuChainSheet(activity, dlg, replacePrevious = false)
+            GlobalMoreSheetHelper.showOverlaySheet(activity, dlg)
         }
 
         btnSendInterject.setOnClickListener {
@@ -2019,7 +2055,7 @@ object Wave3RoundtableSheetHelper {
             confirmRoot.addView(row)
             ThemeHelper.applyBottomSheetInsets(confirmRoot)
             confirmSheet.setContentView(confirmRoot)
-            GlobalMoreSheetHelper.safeShowMenuChainSheet(activity, confirmSheet, replacePrevious = false)
+            GlobalMoreSheetHelper.showOverlaySheet(activity, confirmSheet)
         }
 
         fun launchBackfillFetch() {
@@ -2117,7 +2153,13 @@ object Wave3RoundtableSheetHelper {
 
         renderRoom(currentRt, true)
         sheet.setContentView(root)
-        if (!GlobalMoreSheetHelper.safeShowMenuChainSheet(activity, sheet, replacePrevious = true)) {
+        if (!GlobalMoreSheetHelper.pushPageAndShow(
+                activity = activity,
+                routeKey = "rt_room",
+                dialog = sheet,
+                reopenSelf = { showRoundtableRoomSheet(activity, scope, currentRt, onAdoptConsensus) }
+            )
+        ) {
             return null
         }
 

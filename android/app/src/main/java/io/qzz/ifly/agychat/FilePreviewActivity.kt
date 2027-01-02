@@ -1780,7 +1780,9 @@ class FilePreviewActivity : AppCompatActivity() {
                 title = "下载管理",
                 subtitle = "查看断点下载进度与本地文件"
             ) {
-                startActivity(Intent(this, DownloadManagerActivity::class.java))
+                GlobalMoreSheetHelper.launchActivityFromMore(this) {
+                    startActivity(Intent(this, DownloadManagerActivity::class.java))
+                }
             }
         )
 
@@ -1791,7 +1793,10 @@ class FilePreviewActivity : AppCompatActivity() {
             pageGroups = listOf(
                 GlobalMoreSheetHelper.MenuGroup(title = "当前文件", items = fileItems)
             ),
-            includeDownloadsShortcut = false
+            includeDownloadsShortcut = false,
+            routeKey = "more_file_preview",
+            isRoot = true,
+            reopenProvider = { showPreviewMoreMenu() }
         )
     }
 

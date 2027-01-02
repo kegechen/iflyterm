@@ -86,7 +86,9 @@ class DiagLogActivity : AppCompatActivity() {
                         )
                     )
                 ),
-                includeDiagShortcut = false
+                includeDiagShortcut = false,
+                routeKey = "more_diag",
+                isRoot = true
             )
         }
         binding.btnDiagCopy.setOnClickListener {

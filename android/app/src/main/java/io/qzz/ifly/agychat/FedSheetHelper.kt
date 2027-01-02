@@ -62,11 +62,12 @@ import java.util.Locale
  */
 object FedSheetHelper {
 
-    private fun attachLifecycleAndShow(
+    private fun attachPageLifecycleAndShow(
         activity: Activity,
         sheet: BottomSheetDialog,
         root: View,
-        replacePrevious: Boolean = true,
+        routeKey: String,
+        reopenSelf: () -> Unit,
         onDismissCleanup: (() -> Unit)? = null
     ) {
         if (activity.isFinishing || activity.isDestroyed) return
@@ -90,7 +91,46 @@ object FedSheetHelper {
             owner?.lifecycle?.removeObserver(observer)
             onDismissCleanup?.invoke()
         }
-        if (!GlobalMoreSheetHelper.safeShowMenuChainSheet(activity, sheet, replacePrevious = replacePrevious)) {
+        if (!GlobalMoreSheetHelper.pushPageAndShow(
+                activity = activity,
+                routeKey = routeKey,
+                dialog = sheet,
+                reopenSelf = reopenSelf
+            )
+        ) {
+            owner?.lifecycle?.removeObserver(observer)
+            onDismissCleanup?.invoke()
+        }
+    }
+
+    private fun attachOverlayLifecycleAndShow(
+        activity: Activity,
+        sheet: BottomSheetDialog,
+        root: View,
+        onDismissCleanup: (() -> Unit)? = null
+    ) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        sheet.setContentView(root)
+        // Configure behavior directly without overwriting ThemeHelper.createStyledSheet's OnShowListener.
+        sheet.behavior.apply {
+            isFitToContents = true
+            skipCollapsed = true
+            isDraggable = false
+            state = BottomSheetBehavior.STATE_EXPANDED
+        }
+        val owner = activity as? LifecycleOwner
+        val observer = object : DefaultLifecycleObserver {
+            override fun onDestroy(owner: LifecycleOwner) {
+                onDismissCleanup?.invoke()
+                if (sheet.isShowing) runCatching { sheet.dismiss() }
+            }
+        }
+        owner?.lifecycle?.addObserver(observer)
+        sheet.setOnDismissListener {
+            owner?.lifecycle?.removeObserver(observer)
+            onDismissCleanup?.invoke()
+        }
+        if (!GlobalMoreSheetHelper.showOverlaySheet(activity, sheet)) {
             owner?.lifecycle?.removeObserver(observer)
             onDismissCleanup?.invoke()
         }
@@ -176,6 +216,7 @@ object FedSheetHelper {
         activity: Activity,
         title: String,
         subtitle: String,
+        onBack: (() -> Unit)? = null,
         onClose: () -> Unit
     ): LinearLayout {
         val dp = activity.resources.displayMetrics.density
@@ -183,12 +224,21 @@ object FedSheetHelper {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.TOP
         }
+        if (onBack != null) {
+            row.addView(
+                ThemeHelper.createHeaderBackButton(activity, onBack),
+                LinearLayout.LayoutParams((48 * dp).toInt(), (48 * dp).toInt()).apply {
+                    marginStart = (-10 * dp).toInt()
+                    marginEnd = (4 * dp).toInt()
+                }
+            )
+        }
         row.addView(
             ThemeHelper.createSheetHeader(activity, title, subtitle),
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         )
         val btnClose = TextView(activity).apply {
-            text = "✕"
+            text = "✕\uFE0E"
             textSize = 16f
             gravity = Gravity.CENTER
             minWidth = (48 * dp).toInt()
@@ -236,6 +286,7 @@ object FedSheetHelper {
         }
         val tag = HostTag(hostId, hostEpoch)
         val dp = activity.resources.displayMetrics.density
+        val showBack = GlobalMoreSheetHelper.willHaveBackParent(activity, "fed_hub")
         val (sheet, root) = ThemeHelper.createStyledSheet(activity)
 
         root.addView(
@@ -243,7 +294,8 @@ object FedSheetHelper {
                 activity = activity,
                 title = "跨主机协同与互信",
                 subtitle = "管理当前主机「${app.getActiveHostName()}」的已配对主机、急停开关与审计日志",
-                onClose = { sheet.dismiss() }
+                onBack = if (showBack) { { GlobalMoreSheetHelper.navigateBack(activity) } } else null,
+                onClose = { GlobalMoreSheetHelper.dismissAllMenuSheets(activity) }
             )
         )
 
@@ -447,7 +499,7 @@ object FedSheetHelper {
                 setOnClickListener { cSheet.dismiss() }
             }
             cRoot.addView(makeHorizontalButtonBar(activity, btnCancel, btnConfirm))
-            attachLifecycleAndShow(activity, cSheet, cRoot, replacePrevious = false)
+            attachOverlayLifecycleAndShow(activity, cSheet, cRoot)
         }
 
         fun showRenameHostSheet(host: FedHostStatusView) {
@@ -540,7 +592,7 @@ object FedSheetHelper {
                 setOnClickListener { rSheet.dismiss() }
             }
             rRoot.addView(makeHorizontalButtonBar(activity, btnCancel, btnSave))
-            attachLifecycleAndShow(activity, rSheet, rRoot, replacePrevious = false)
+            attachOverlayLifecycleAndShow(activity, rSheet, rRoot)
         }
 
         fun showRevokeHostConfirm(host: FedHostStatusView) {
@@ -583,7 +635,7 @@ object FedSheetHelper {
                 setOnClickListener { dSheet.dismiss() }
             }
             dRoot.addView(makeHorizontalButtonBar(activity, btnCancel, btnRevoke))
-            attachLifecycleAndShow(activity, dSheet, dRoot, replacePrevious = false)
+            attachOverlayLifecycleAndShow(activity, dSheet, dRoot)
         }
 
         fun buildCodeCopyRow(stepTitle: String, command: String): LinearLayout {
@@ -1316,7 +1368,13 @@ object FedSheetHelper {
         renderHostsPane()
         renderAuditPane()
 
-        attachLifecycleAndShow(activity, sheet, root) {
+        attachPageLifecycleAndShow(
+            activity = activity,
+            sheet = sheet,
+            root = root,
+            routeKey = "fed_hub",
+            reopenSelf = { showFedHubSheet(activity, scope, activeTab, onHostsChanged) }
+        ) {
             hostsJob?.cancel()
             auditJob?.cancel()
             mutationJob?.cancel()
@@ -1351,6 +1409,7 @@ object FedSheetHelper {
         val tag = HostTag(hostId, hostEpoch)
         val dp = activity.resources.displayMetrics.density
         val isSoftCli = FedUiHelper.isSoftCliProvider(provider)
+        val showBack = GlobalMoreSheetHelper.willHaveBackParent(activity, "fed_exposure")
         val (sheet, root) = ThemeHelper.createStyledSheet(activity)
 
         root.addView(
@@ -1358,7 +1417,8 @@ object FedSheetHelper {
                 activity = activity,
                 title = "跨机接入设置",
                 subtitle = "${displayTitle.ifBlank { sessionKey }} · 默认零暴露，到期自动收回",
-                onClose = { sheet.dismiss() }
+                onBack = if (showBack) { { GlobalMoreSheetHelper.navigateBack(activity) } } else null,
+                onClose = { GlobalMoreSheetHelper.dismissAllMenuSheets(activity) }
             )
         )
 
@@ -2101,7 +2161,7 @@ object FedSheetHelper {
                         setOnClickListener { sSheet.dismiss() }
                     }
                     sRoot.addView(makeHorizontalButtonBar(activity, btnSoftCancel, btnSoftConfirm))
-                    attachLifecycleAndShow(activity, sSheet, sRoot, replacePrevious = false)
+                    attachOverlayLifecycleAndShow(activity, sSheet, sRoot)
                 } else {
                     executeSave()
                 }
@@ -2113,7 +2173,6 @@ object FedSheetHelper {
             body.addView(
                 makeActionButton(activity, "查看跨机审计日志", outlined = true).apply {
                     setOnClickListener {
-                        sheet.dismiss()
                         onOpenAudit()
                     }
                 },
@@ -2143,13 +2202,38 @@ object FedSheetHelper {
             }
         )
         val btnFooterCancel = makeActionButton(activity, "取消", outlined = true).apply {
-            setOnClickListener { sheet.dismiss() }
+            setOnClickListener {
+                if (GlobalMoreSheetHelper.canGoBack(activity)) {
+                    GlobalMoreSheetHelper.navigateBack(activity)
+                } else {
+                    GlobalMoreSheetHelper.dismissAllMenuSheets(activity)
+                }
+            }
         }
         root.addView(makeHorizontalButtonBar(activity, btnFooterCancel, btnSave, rightWeight = 1.5f, topMarginDp = 10f))
         updateSaveButtonState()
 
         ThemeHelper.applyBottomSheetInsets(root, (18 * dp).toInt(), scroll, 220f)
-        attachLifecycleAndShow(activity, sheet, root) {
+        attachPageLifecycleAndShow(
+            activity = activity,
+            sheet = sheet,
+            root = root,
+            routeKey = "fed_exposure",
+            reopenSelf = {
+                showFedExposureSheet(
+                    activity = activity,
+                    scope = scope,
+                    sessionKey = sessionKey,
+                    displayTitle = displayTitle,
+                    provider = provider,
+                    cwd = cwd,
+                    existing = existing,
+                    pairedHosts = currentHosts,
+                    onChanged = onChanged,
+                    onOpenAudit = onOpenAudit
+                )
+            }
+        ) {
             saveJob?.cancel()
             hostsLoadJob?.cancel()
         }
@@ -2231,7 +2315,7 @@ object FedSheetHelper {
             setOnClickListener { sheet.dismiss() }
         }
         root.addView(makeHorizontalButtonBar(activity, btnCancelTakeover, btnConfirm))
-        attachLifecycleAndShow(activity, sheet, root) { job?.cancel() }
+        attachOverlayLifecycleAndShow(activity, sheet, root) { job?.cancel() }
     }
 
     internal fun isExposurePolicyDirty(
@@ -2304,11 +2388,14 @@ object FedSheetHelper {
         )
         val countdownRows = ArrayList<ApprovalCountdownRow>()
 
+        val showBack = GlobalMoreSheetHelper.willHaveBackParent(activity, "fed_approvals")
         root.addView(
             ThemeHelper.createSheetHeader(
-                activity,
-                "跨机命令审批票据",
-                "受控任务非白名单命令须经确认后签发 120 秒一次性安全凭证"
+                context = activity,
+                title = "跨机命令审批票据",
+                subtitle = "受控任务非白名单命令须经确认后签发 120 秒一次性安全凭证",
+                onBack = if (showBack) { { GlobalMoreSheetHelper.navigateBack(activity) } } else null,
+                onClose = { GlobalMoreSheetHelper.dismissAllMenuSheets(activity) }
             )
         )
 
@@ -2538,7 +2625,13 @@ object FedSheetHelper {
             }
         }
 
-        attachLifecycleAndShow(activity, sheet, root) {
+        attachPageLifecycleAndShow(
+            activity = activity,
+            sheet = sheet,
+            root = root,
+            routeKey = "fed_approvals",
+            reopenSelf = { showFedApprovalsSheet(activity, scope, filterWtPid, onDecided) }
+        ) {
             closed = true
             loadJob?.cancel()
             countdownJob?.cancel()
@@ -2575,11 +2668,14 @@ object FedSheetHelper {
         var closed = false
         var opJob: Job? = null
 
+        val showBack = GlobalMoreSheetHelper.willHaveBackParent(activity, "fed_bridge_pair")
         root.addView(
             ThemeHelper.createSheetHeader(
-                activity,
-                "手机一键互配两台电脑",
-                "手机作为双向加密离线见证人，交叉核验双方真实指纹并完成互信"
+                context = activity,
+                title = "手机一键互配两台电脑",
+                subtitle = "手机作为双向加密离线见证人，交叉核验双方真实指纹并完成互信",
+                onBack = if (showBack) { { GlobalMoreSheetHelper.navigateBack(activity) } } else null,
+                onClose = { GlobalMoreSheetHelper.dismissAllMenuSheets(activity) }
             )
         )
 
@@ -2624,7 +2720,7 @@ object FedSheetHelper {
                             }
                         }
                     )
-                    GlobalMoreSheetHelper.registerMenuChainSheet(activity, pickerSheet, replacePrevious = false)
+                    GlobalMoreSheetHelper.showOverlaySheet(activity, pickerSheet)
                 }
             }
             stageHost.addView(tvHostA, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -2658,7 +2754,7 @@ object FedSheetHelper {
                             }
                         }
                     )
-                    GlobalMoreSheetHelper.registerMenuChainSheet(activity, pickerSheet, replacePrevious = false)
+                    GlobalMoreSheetHelper.showOverlaySheet(activity, pickerSheet)
                 }
             }
             stageHost.addView(tvHostB, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -2683,7 +2779,13 @@ object FedSheetHelper {
             stageHost.addView(tvErr)
 
             val btnCancel = makeActionButton(activity, "取消", outlined = true).apply {
-                setOnClickListener { sheet.dismiss() }
+                setOnClickListener {
+                    if (GlobalMoreSheetHelper.canGoBack(activity)) {
+                        GlobalMoreSheetHelper.navigateBack(activity)
+                    } else {
+                        GlobalMoreSheetHelper.dismissAllMenuSheets(activity)
+                    }
+                }
             }
             val btnStep1 = makeActionButton(activity, "下一步：核对双指纹").apply {
                 backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#2563EB"))
@@ -2903,8 +3005,12 @@ object FedSheetHelper {
                         tvErr2.visibility = View.VISIBLE
                     } else {
                         Toast.makeText(activity, "互配成功：${hostA.name} ↔ ${hostB.name} (@$targetHandle)", Toast.LENGTH_LONG).show()
-                        sheet.dismiss()
                         onPaired()
+                        if (GlobalMoreSheetHelper.canGoBack(activity)) {
+                            GlobalMoreSheetHelper.navigateBack(activity)
+                        } else {
+                            GlobalMoreSheetHelper.dismissAllMenuSheets(activity)
+                        }
                     }
                 }
             }
@@ -2914,7 +3020,13 @@ object FedSheetHelper {
         renderStep1 = ::renderStep1Impl
         renderStep1()
 
-        attachLifecycleAndShow(activity, sheet, root) {
+        attachPageLifecycleAndShow(
+            activity = activity,
+            sheet = sheet,
+            root = root,
+            routeKey = "fed_bridge_pair",
+            reopenSelf = { showMobileBridgePairSheet(activity, scope, onPaired) }
+        ) {
             closed = true
             opJob?.cancel()
         }

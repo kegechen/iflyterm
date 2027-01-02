@@ -957,7 +957,7 @@ object WebLoginSheetHelper {
 
     private fun safeShowDialog(activity: Activity, sheet: BottomSheetDialog) {
         if (!isActivityAlive(activity)) return
-        runCatching { sheet.show() }
+        ThemeHelper.safeShowSheet(activity, sheet)
     }
 
     fun isWebLoginQrUri(raw: String?): Boolean = WebLoginLogic.isWebLoginQrUri(raw)
@@ -2021,6 +2021,17 @@ object WebLoginSheetHelper {
             ellipsize = TextUtils.TruncateAt.END
             setPadding(0, (2 * dp).toInt(), 0, 0)
         })
+        if (GlobalMoreSheetHelper.willHaveBackParent(activity, "web_sessions")) {
+            headerRow.addView(
+                ThemeHelper.createHeaderBackButton(activity) {
+                    if (!inFlight.get()) GlobalMoreSheetHelper.navigateBack(activity)
+                },
+                LinearLayout.LayoutParams((48 * dp).toInt(), (48 * dp).toInt()).apply {
+                    marginStart = (-10 * dp).toInt()
+                    marginEnd = (4 * dp).toInt()
+                }
+            )
+        }
         headerRow.addView(titleCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
         lateinit var loadSessions: () -> Unit
@@ -2044,7 +2055,7 @@ object WebLoginSheetHelper {
             minimumWidth = (48 * dp).toInt()
             minimumHeight = (48 * dp).toInt()
             setOnClickListener {
-                if (!inFlight.get()) sheet.dismiss()
+                if (!inFlight.get()) GlobalMoreSheetHelper.dismissAllMenuSheets(activity)
             }
         }
         headerRow.addView(refreshBtn, LinearLayout.LayoutParams((48 * dp).toInt(), (48 * dp).toInt()))
@@ -2417,7 +2428,7 @@ object WebLoginSheetHelper {
                                 isDangerous = true,
                                 onPositive = { performRevokeSingle(item) }
                             )
-                            GlobalMoreSheetHelper.registerMenuChainSheet(activity, confirmDlg, replacePrevious = false)
+                            GlobalMoreSheetHelper.showOverlaySheet(activity, confirmDlg)
                         }
                     }
                     row3.addView(kickBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (44 * dp).toInt()))
@@ -2445,7 +2456,7 @@ object WebLoginSheetHelper {
                         isDangerous = true,
                         onPositive = { performRevokeAll() }
                     )
-                    GlobalMoreSheetHelper.registerMenuChainSheet(activity, confirmDlg, replacePrevious = false)
+                    GlobalMoreSheetHelper.showOverlaySheet(activity, confirmDlg)
                 }
             }
         }
@@ -2495,10 +2506,11 @@ object WebLoginSheetHelper {
         }
 
         sheet.setContentView(root)
-        val shown = GlobalMoreSheetHelper.safeShowMenuChainSheet(
+        val shown = GlobalMoreSheetHelper.pushPageAndShow(
             activity = activity,
+            routeKey = "web_sessions",
             dialog = sheet,
-            replacePrevious = true,
+            reopenSelf = { showWebSessionsSheet(activity, host, onSessionsChanged) },
             canDismissOnBack = { !dismissLocked.get() }
         )
         if (shown && isActivityAlive(activity)) {

@@ -358,17 +358,79 @@ object ThemeHelper {
         return dialog to root
     }
 
+    /**
+     * Reusable 48x48dp accessible back button (`ic_arrow_back`, WCAG >= 7:1) for sheet headers.
+     */
+    fun createHeaderBackButton(
+        context: Context,
+        onClick: () -> Unit
+    ): android.widget.FrameLayout {
+        val dp = context.resources.displayMetrics.density
+        val outVal = android.util.TypedValue()
+        val hasRipple = context.theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, outVal, true) && outVal.resourceId != 0
+        val btnSize = (48 * dp).toInt()
+        val iconSize = (20 * dp).toInt()
+        return android.widget.FrameLayout(context).apply {
+            minimumWidth = btnSize
+            minimumHeight = btnSize
+            if (hasRipple) setBackgroundResource(outVal.resourceId)
+            isClickable = true
+            isFocusable = true
+            contentDescription = "返回上一级"
+            addView(
+                ImageView(context).apply {
+                    setImageResource(R.drawable.ic_arrow_back)
+                    imageTintList = ColorStateList.valueOf(ContextCompat.getColor(context, R.color.icon_primary))
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                },
+                android.widget.FrameLayout.LayoutParams(iconSize, iconSize).apply {
+                    gravity = Gravity.CENTER
+                }
+            )
+            setOnClickListener { onClick() }
+        }
+    }
+
+    /**
+     * Reusable 48x48dp accessible close button (`✕\uFE0E`) for sheet headers.
+     */
+    fun createHeaderCloseButton(
+        context: Context,
+        onClick: () -> Unit
+    ): TextView {
+        val dp = context.resources.displayMetrics.density
+        val outVal = android.util.TypedValue()
+        val hasRipple = context.theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, outVal, true) && outVal.resourceId != 0
+        val btnSize = (48 * dp).toInt()
+        return TextView(context).apply {
+            text = "✕\uFE0E"
+            textSize = 17f
+            gravity = Gravity.CENTER
+            minimumWidth = btnSize
+            minimumHeight = btnSize
+            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            if (hasRipple) setBackgroundResource(outVal.resourceId)
+            isClickable = true
+            isFocusable = true
+            contentDescription = "关闭"
+            setOnClickListener { onClick() }
+        }
+    }
+
     fun createSheetHeader(
         context: Context,
         title: String,
         subtitle: String = "",
-        badgeText: String = ""
+        badgeText: String = "",
+        onBack: (() -> Unit)? = null,
+        onClose: (() -> Unit)? = null
     ): LinearLayout {
         val dp = context.resources.displayMetrics.density
         val night = isNightMode(context)
-        return LinearLayout(context).apply {
+
+        val centerCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, 0, 0, (10 * dp).toInt())
             if (badgeText.isNotBlank()) {
                 val titleRow = LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
@@ -377,9 +439,11 @@ object ThemeHelper {
                 titleRow.addView(TextView(context).apply {
                     text = title
                     textSize = 17.5f
+                    maxLines = 2
+                    ellipsize = android.text.TextUtils.TruncateAt.END
                     setTypeface(typeface, Typeface.BOLD)
                     setTextColor(ContextCompat.getColor(context, R.color.text_primary))
-                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                     marginEnd = (8 * dp).toInt()
                 })
                 val badgeFg = Color.parseColor(if (night) "#93C5FD" else "#1D4ED8")
@@ -402,6 +466,8 @@ object ThemeHelper {
                 addView(TextView(context).apply {
                     text = title
                     textSize = 17.5f
+                    maxLines = 2
+                    ellipsize = android.text.TextUtils.TruncateAt.END
                     setTypeface(typeface, Typeface.BOLD)
                     setTextColor(ContextCompat.getColor(context, R.color.text_primary))
                 })
@@ -413,6 +479,40 @@ object ThemeHelper {
                     setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
                     setPadding(0, (3 * dp).toInt(), 0, 0)
                 })
+            }
+        }
+
+        if (onBack == null && onClose == null) {
+            centerCol.setPadding(0, 0, 0, (10 * dp).toInt())
+            return centerCol
+        }
+
+        val btnSize = (48 * dp).toInt()
+        return LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, (10 * dp).toInt())
+            if (onBack != null) {
+                addView(
+                    createHeaderBackButton(context, onBack),
+                    LinearLayout.LayoutParams(btnSize, btnSize).apply {
+                        marginStart = (-10 * dp).toInt()
+                        marginEnd = (4 * dp).toInt()
+                    }
+                )
+            }
+            addView(
+                centerCol,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            if (onClose != null) {
+                addView(
+                    createHeaderCloseButton(context, onClose),
+                    LinearLayout.LayoutParams(btnSize, btnSize).apply {
+                        marginStart = (4 * dp).toInt()
+                        marginEnd = (-10 * dp).toInt()
+                    }
+                )
             }
         }
     }
@@ -715,12 +815,14 @@ object ThemeHelper {
         context: Context,
         title: String,
         subtitle: String = "",
-        options: List<SheetAction>
+        options: List<SheetAction>,
+        onBack: (() -> Unit)? = null,
+        onClose: (() -> Unit)? = null
     ): BottomSheetDialog {
         val dp = context.resources.displayMetrics.density
         val (sheet, root) = createStyledSheet(context)
-        if (title.isNotBlank() || subtitle.isNotBlank()) {
-            root.addView(createSheetHeader(context, title, subtitle))
+        if (title.isNotBlank() || subtitle.isNotBlank() || onBack != null || onClose != null) {
+            root.addView(createSheetHeader(context, title, subtitle, onBack = onBack, onClose = onClose))
         }
         val listBox = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL

@@ -291,6 +291,8 @@ class MainActivity : AppCompatActivity() {
         isQrScanInFlight = false
         val raw = result.contents?.trim().orEmpty()
         if (raw.isEmpty()) return@registerForActivityResult
+        // QR scan succeeded: dismiss any suspended More-menu stack so pair/login sheet takes over cleanly.
+        GlobalMoreSheetHelper.dismissAllMenuSheets(this)
         // Support scanning a new PC's https://auth.ifly.qzz.io/authorize?code=XXXX-YYYY QR for 1-tap approval.
         val authUserCode = RelayAccountStore.parseAuthorizeQrCode(raw)
         if (authUserCode != null) {
@@ -329,7 +331,9 @@ class MainActivity : AppCompatActivity() {
         }
         isQrScanInFlight = true
         try {
-            qrScanLauncher.launch(opts)
+            GlobalMoreSheetHelper.launchActivityFromMore(this) {
+                qrScanLauncher.launch(opts)
+            }
         } catch (t: Throwable) {
             isQrScanInFlight = false
             Toast.makeText(this, "打开扫码器失败: ${t.message}", Toast.LENGTH_SHORT).show()
@@ -702,17 +706,13 @@ class MainActivity : AppCompatActivity() {
                 )
             }
             add(
-                GlobalMoreSheetHelper.MenuItem.Action(
+                GlobalMoreSheetHelper.MenuItem.Toggle(
                     title = "动态更新会话顺序",
-                    value = if (dynamicSortEnabled) "已开启" else "已关闭",
-                    subtitle = if (dynamicSortEnabled) {
-                        "有新动态时自动按最新活跃重排（点击关闭）"
-                    } else {
-                        "固定顺序不随新消息或下拉刷新变动（点击开启）"
-                    },
-                    showChevron = false
-                ) {
-                    val next = !app.isDynamicConversationSortEnabled()
+                    subtitle = "开启后按最新活跃动态重排，关闭则保持固定顺序",
+                    initialChecked = dynamicSortEnabled,
+                    checkedLabel = "已开启",
+                    uncheckedLabel = "已关闭"
+                ) { next ->
                     app.setDynamicConversationSortEnabled(next)
                     orderStabilizer.reset()
                     latestPayload?.let {
@@ -737,7 +737,10 @@ class MainActivity : AppCompatActivity() {
             ),
             onServerUpgradeStateChanged = {
                 if (!isFinishing && !isDestroyed) updateHostHeaderUi()
-            }
+            },
+            routeKey = "more_main",
+            isRoot = true,
+            reopenProvider = { showMainMoreMenu() }
         )
     }
 
@@ -4348,14 +4351,17 @@ class MainActivity : AppCompatActivity() {
         val hosts = app.listHosts()
         val activeId = app.getActiveHostId()
 
-        hostManagerSheet?.dismiss()
+        val showBack = GlobalMoreSheetHelper.willHaveBackParent(this, "host_manager")
+        hostManagerSheet = null
         val (sheet, root) = ThemeHelper.createStyledSheet(this)
         hostManagerSheet = sheet
         root.addView(
             ThemeHelper.createSheetHeader(
-                this,
-                "切换与管理主机",
-                if (hosts.isEmpty()) "支持同时管理多台 Windows / macOS / Linux 电脑" else "已保存 ${hosts.size} 台主机 · 点击快速切换"
+                context = this,
+                title = "切换与管理主机",
+                subtitle = if (hosts.isEmpty()) "支持同时管理多台 Windows / macOS / Linux 电脑" else "已保存 ${hosts.size} 台主机 · 点击快速切换",
+                onBack = if (showBack) { { GlobalMoreSheetHelper.navigateBack(this) } } else null,
+                onClose = { GlobalMoreSheetHelper.dismissAllMenuSheets(this) }
             )
         )
 
@@ -4384,7 +4390,7 @@ class MainActivity : AppCompatActivity() {
                     isClickable = true
                     isFocusable = true
                     setOnClickListener {
-                        sheet.dismiss()
+                        GlobalMoreSheetHelper.dismissAllMenuSheets(this@MainActivity)
                         if (!isCurrent) {
                             app.switchActiveHost(h.id)
                             Toast.makeText(this@MainActivity, "已切换至：${h.name}", Toast.LENGTH_SHORT).show()
@@ -4582,7 +4588,6 @@ class MainActivity : AppCompatActivity() {
                         isClickable = true
                         isFocusable = true
                         setOnClickListener {
-                            sheet.dismiss()
                             showServerUpgradeSheet(h, upSt)
                         }
                     }
@@ -4597,7 +4602,6 @@ class MainActivity : AppCompatActivity() {
                     isClickable = true
                     isFocusable = true
                     setOnClickListener {
-                        sheet.dismiss()
                         showHostEditorSheet(h)
                     }
                 }
@@ -4612,7 +4616,7 @@ class MainActivity : AppCompatActivity() {
                         RelayAccountHelper.confirmDeleteHostWithUnbind(this@MainActivity, h) {
                             cachedWebSessionCounts.remove(h.id)
                             clearSkeletonBlueprint(h.id)
-                            sheet.dismiss()
+                            GlobalMoreSheetHelper.dismissAllMenuSheets(this@MainActivity)
                             updateHostHeaderUi()
                             refreshStatusUi()
                         }
@@ -4650,7 +4654,6 @@ class MainActivity : AppCompatActivity() {
             text = "扫码添加主机"
             textSize = 13f
             setOnClickListener {
-                sheet.dismiss()
                 launchQrScanner()
             }
         }
@@ -4660,7 +4663,6 @@ class MainActivity : AppCompatActivity() {
             text = "＋ 手动添加"
             textSize = 13f
             setOnClickListener {
-                sheet.dismiss()
                 showHostEditorSheet(null)
             }
         }
@@ -4674,7 +4676,6 @@ class MainActivity : AppCompatActivity() {
             text = "全局外观、升级与安全设置"
             textSize = 12.5f
             setOnClickListener {
-                sheet.dismiss()
                 showGlobalSettingsSheet()
             }
         }
@@ -4689,7 +4690,12 @@ class MainActivity : AppCompatActivity() {
         sheet.setOnDismissListener {
             if (hostManagerSheet === sheet) hostManagerSheet = null
         }
-        GlobalMoreSheetHelper.safeShowMenuChainSheet(this, sheet, replacePrevious = true)
+        GlobalMoreSheetHelper.pushPageAndShow(
+            activity = this,
+            routeKey = "host_manager",
+            dialog = sheet,
+            reopenSelf = { showHostManagerSheet() }
+        )
     }
 
     private fun showServerUpgradeSheet(
@@ -4784,13 +4790,21 @@ class MainActivity : AppCompatActivity() {
                 append("最近回退：${rb.fromVersion} → ${rb.toVersion}$reasonPart")
             }
         }
+        val showBack = GlobalMoreSheetHelper.willHaveBackParent(this, "server_upgrade")
         val upgradeSheet = ThemeHelper.showActionSheet(
             context = this,
             title = sheetTitle,
             subtitle = sheetSubtitle,
-            options = options
+            options = options,
+            onBack = if (showBack) { { GlobalMoreSheetHelper.navigateBack(this) } } else null,
+            onClose = { GlobalMoreSheetHelper.dismissAllMenuSheets(this) }
         )
-        GlobalMoreSheetHelper.registerMenuChainSheet(this, upgradeSheet, replacePrevious = true)
+        GlobalMoreSheetHelper.pushPageAndShow(
+            activity = this,
+            routeKey = "server_upgrade",
+            dialog = upgradeSheet,
+            reopenSelf = { showServerUpgradeSheet(host, status) }
+        )
     }
 
     // =========================================================================
@@ -4800,8 +4814,17 @@ class MainActivity : AppCompatActivity() {
     private fun showGlobalSettingsSheet() {
         val app = AgyChatApp.instance
         val dp = resources.displayMetrics.density
+        val showBack = GlobalMoreSheetHelper.willHaveBackParent(this, "global_security")
         val (sheet, root) = ThemeHelper.createStyledSheet(this)
-        root.addView(ThemeHelper.createSheetHeader(this, "全局与安全设置", appVersionFull))
+        root.addView(
+            ThemeHelper.createSheetHeader(
+                context = this,
+                title = "全局与安全设置",
+                subtitle = appVersionFull,
+                onBack = if (showBack) { { GlobalMoreSheetHelper.navigateBack(this) } } else null,
+                onClose = { GlobalMoreSheetHelper.dismissAllMenuSheets(this) }
+            )
+        )
 
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -4819,7 +4842,6 @@ class MainActivity : AppCompatActivity() {
             text = "检查更新"
             textSize = 12.5f
             setOnClickListener {
-                sheet.dismiss()
                 AppUpdateManager.checkAndPromptIfNeeded(this@MainActivity, scope, manual = true)
             }
         }
@@ -4829,8 +4851,9 @@ class MainActivity : AppCompatActivity() {
             text = "诊断日志"
             textSize = 12.5f
             setOnClickListener {
-                sheet.dismiss()
-                startActivity(Intent(this@MainActivity, DiagLogActivity::class.java))
+                GlobalMoreSheetHelper.launchActivityFromMore(this@MainActivity) {
+                    startActivity(Intent(this@MainActivity, DiagLogActivity::class.java))
+                }
             }
         }
         quickRow.addView(btnUpdate, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (8 * dp).toInt() })
@@ -4894,7 +4917,7 @@ class MainActivity : AppCompatActivity() {
                     positiveText = "确认重置",
                     isDangerous = true,
                     onPositive = {
-                        sheet.dismiss()
+                        GlobalMoreSheetHelper.dismissAllMenuSheets(this@MainActivity)
                         lastLoadedOk = false
                         hasLiveLoaded = false
                         latestPayload = null
@@ -4907,7 +4930,7 @@ class MainActivity : AppCompatActivity() {
                         refreshStatusUi()
                     }
                 )
-                GlobalMoreSheetHelper.registerMenuChainSheet(this@MainActivity, confirmDlg, replacePrevious = false)
+                GlobalMoreSheetHelper.showOverlaySheet(this@MainActivity, confirmDlg)
             }
         }
         val btnLogoutTs = com.google.android.material.button.MaterialButton(
@@ -4926,7 +4949,7 @@ class MainActivity : AppCompatActivity() {
                     positiveText = "确认注销",
                     isDangerous = true,
                     onPositive = {
-                        sheet.dismiss()
+                        GlobalMoreSheetHelper.dismissAllMenuSheets(this@MainActivity)
                         lastLoadedOk = false
                         hasLiveLoaded = false
                         latestPayload = null
@@ -4939,7 +4962,7 @@ class MainActivity : AppCompatActivity() {
                         refreshStatusUi()
                     }
                 )
-                GlobalMoreSheetHelper.registerMenuChainSheet(this@MainActivity, confirmDlg, replacePrevious = false)
+                GlobalMoreSheetHelper.showOverlaySheet(this@MainActivity, confirmDlg)
             }
         }
         dangerRow.addView(btnResetRelay, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (8 * dp).toInt() })
@@ -4953,7 +4976,12 @@ class MainActivity : AppCompatActivity() {
         root.addView(scroll)
         sheet.setContentView(root)
         sheet.setOnDismissListener { hideKeyboard(root) }
-        GlobalMoreSheetHelper.safeShowMenuChainSheet(this, sheet, replacePrevious = true)
+        GlobalMoreSheetHelper.pushPageAndShow(
+            activity = this,
+            routeKey = "global_security",
+            dialog = sheet,
+            reopenSelf = { showGlobalSettingsSheet() }
+        )
     }
 
     // =========================================================================
@@ -5989,11 +6017,20 @@ class MainActivity : AppCompatActivity() {
         val st = if (isEditingCurrent) app.getActiveTunnelStatus() else null
         val dp = resources.displayMetrics.density
 
-        hostEditorSheet?.dismiss()
+        val showBack = GlobalMoreSheetHelper.willHaveBackParent(this, "host_editor")
+        hostEditorSheet = null
         val (sheet, root) = ThemeHelper.createStyledSheet(this)
         hostEditorSheet = sheet
         val sheetTitle = if (editingHost != null) "主机设置 · ${editingHost.name}" else "添加新主机"
-        root.addView(ThemeHelper.createSheetHeader(this, sheetTitle, appVersionFull))
+        root.addView(
+            ThemeHelper.createSheetHeader(
+                context = this,
+                title = sheetTitle,
+                subtitle = appVersionFull,
+                onBack = if (showBack) { { GlobalMoreSheetHelper.navigateBack(this) } } else null,
+                onClose = { GlobalMoreSheetHelper.dismissAllMenuSheets(this) }
+            )
+        )
 
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -6042,7 +6079,6 @@ class MainActivity : AppCompatActivity() {
                 isFocusable = true
                 contentDescription = "管理 ${editingHost.name} 的已授权网页会话"
                 setOnClickListener {
-                    sheet.dismiss()
                     openWebSessionsForHost(editingHost)
                 }
             }
@@ -6198,7 +6234,6 @@ class MainActivity : AppCompatActivity() {
             text = "扫码配对"
             textSize = 12.5f
             setOnClickListener {
-                sheet.dismiss()
                 launchQrScanner()
             }
         }
@@ -6262,7 +6297,6 @@ class MainActivity : AppCompatActivity() {
             text = "切换 / 管理主机"
             textSize = 12.5f
             setOnClickListener {
-                sheet.dismiss()
                 showHostManagerSheet()
             }
         }
@@ -6272,7 +6306,6 @@ class MainActivity : AppCompatActivity() {
             text = "全局与安全设置"
             textSize = 12.5f
             setOnClickListener {
-                sheet.dismiss()
                 showGlobalSettingsSheet()
             }
         }
@@ -6333,7 +6366,11 @@ class MainActivity : AppCompatActivity() {
             textSize = 13f
             setOnClickListener {
                 hideKeyboard(root)
-                sheet.dismiss()
+                if (GlobalMoreSheetHelper.canGoBack(this@MainActivity)) {
+                    GlobalMoreSheetHelper.navigateBack(this@MainActivity)
+                } else {
+                    GlobalMoreSheetHelper.dismissAllMenuSheets(this@MainActivity)
+                }
             }
         }
         val btnSave = com.google.android.material.button.MaterialButton(this).apply {
@@ -6420,7 +6457,12 @@ class MainActivity : AppCompatActivity() {
             if (hostEditorSheet === sheet) hostEditorSheet = null
             hideKeyboard(root)
         }
-        GlobalMoreSheetHelper.safeShowMenuChainSheet(this, sheet, replacePrevious = true)
+        GlobalMoreSheetHelper.pushPageAndShow(
+            activity = this,
+            routeKey = "host_editor",
+            dialog = sheet,
+            reopenSelf = { showHostEditorSheet(editingHost) }
+        )
     }
 }
 

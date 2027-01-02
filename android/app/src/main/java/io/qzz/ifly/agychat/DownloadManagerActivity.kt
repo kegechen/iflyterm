@@ -139,7 +139,9 @@ class DownloadManagerActivity : AppCompatActivity() {
                         )
                     )
                 ),
-                includeDownloadsShortcut = false
+                includeDownloadsShortcut = false,
+                routeKey = "more_downloads",
+                isRoot = true
             )
         }
 

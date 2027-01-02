@@ -123,17 +123,26 @@ object Wave3DoctorSheetHelper {
             isFocusable = true
         }
         val btnClose = TextView(activity).apply {
-            text = "✕"
+            text = "✕\uFE0E"
             textSize = 15f
             setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
             gravity = Gravity.CENTER
-            minWidth = (44 * dp).toInt()
+            minWidth = (48 * dp).toInt()
             minHeight = (48 * dp).toInt()
             contentDescription = "关闭系统健康自检"
             background = rippleBg(Color.TRANSPARENT, Color.TRANSPARENT, 10f)
             isClickable = true
             isFocusable = true
-            setOnClickListener { sheet.dismiss() }
+            setOnClickListener { GlobalMoreSheetHelper.dismissAllMenuSheets(activity) }
+        }
+        if (GlobalMoreSheetHelper.willHaveBackParent(activity, "doctor")) {
+            headerRow.addView(
+                ThemeHelper.createHeaderBackButton(activity) { GlobalMoreSheetHelper.navigateBack(activity) },
+                LinearLayout.LayoutParams((48 * dp).toInt(), (48 * dp).toInt()).apply {
+                    marginStart = (-10 * dp).toInt()
+                    marginEnd = (4 * dp).toInt()
+                }
+            )
         }
         headerRow.addView(titleCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         headerRow.addView(btnRefresh)
@@ -459,7 +468,7 @@ object Wave3DoctorSheetHelper {
                                     isDangerous = true,
                                     onPositive = { executeFix(listOf(item.fixActionId), true) }
                                 )
-                                GlobalMoreSheetHelper.registerMenuChainSheet(activity, confirmDlg, replacePrevious = false)
+                                GlobalMoreSheetHelper.showOverlaySheet(activity, confirmDlg)
                             } else {
                                 executeFix(listOf(item.fixActionId), false)
                             }
@@ -582,7 +591,13 @@ object Wave3DoctorSheetHelper {
         }
 
         sheet.setContentView(root)
-        if (!GlobalMoreSheetHelper.safeShowMenuChainSheet(activity, sheet, replacePrevious = true)) {
+        if (!GlobalMoreSheetHelper.pushPageAndShow(
+                activity = activity,
+                routeKey = "doctor",
+                dialog = sheet,
+                reopenSelf = { show(activity, scope, initialRefresh = false) }
+            )
+        ) {
             closed = true
             return null
         }

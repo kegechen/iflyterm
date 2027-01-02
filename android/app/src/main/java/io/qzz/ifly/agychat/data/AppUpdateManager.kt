@@ -1507,7 +1507,7 @@ object AppUpdateManager {
             "$displayTag · 正式版（当前 v${BuildConfig.VERSION_NAME}）"
         }
         val positiveText = if (isBetaRelease) "后台下载体验版" else "后台下载更新"
-        ThemeHelper.showConfirmSheet(
+        val confirmDlg = ThemeHelper.showConfirmSheet(
             context = activity,
             title = title,
             subtitle = subtitle,
@@ -1523,6 +1523,7 @@ object AppUpdateManager {
                 prefs(activity).edit().putString(KEY_SKIPPED_VERSION, info.versionTag).apply()
             }
         )
+        io.qzz.ifly.agychat.GlobalMoreSheetHelper.showOverlaySheet(activity, confirmDlg)
     }
 
     private fun enqueueUpdateToDownloadManager(

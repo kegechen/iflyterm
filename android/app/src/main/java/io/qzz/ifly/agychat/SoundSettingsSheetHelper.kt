@@ -46,12 +46,15 @@ object SoundSettingsSheetHelper {
         val hostEpoch = app.currentHostEpoch()
         val reqTag = HostTag(hostId, hostEpoch)
 
+        val showBack = GlobalMoreSheetHelper.willHaveBackParent(activity, "sound_settings")
         val (sheet, root) = ThemeHelper.createStyledSheet(activity)
         root.addView(
             ThemeHelper.createSheetHeader(
-                activity,
-                "手机端语音音效",
-                "独立于电脑播放：有电脑语音包直接复用，无则可用本机社区语音包"
+                context = activity,
+                title = "手机端语音音效",
+                subtitle = "独立于电脑播放：有电脑语音包直接复用，无则可用本机社区语音包",
+                onBack = if (showBack) { { GlobalMoreSheetHelper.navigateBack(activity) } } else null,
+                onClose = { GlobalMoreSheetHelper.dismissAllMenuSheets(activity) }
             )
         )
 
@@ -234,9 +237,7 @@ object SoundSettingsSheetHelper {
 
         btnCommunityStore.setOnClickListener {
             val installedSnapshot = localPacks.map { it.name.lowercase(Locale.US) }.toSet()
-            // Close parent sound settings sheet before opening community store so Back returns
-            // directly to the underlying page without layered menu nesting.
-            sheet.dismiss()
+            // Keep sound_settings on MenuBackStack so Back from community store returns here and refreshes localPacks!
             showRegistryStoreSheet(
                 activity = activity,
                 scope = scope,
@@ -404,7 +405,7 @@ object SoundSettingsSheetHelper {
                                 }
                             }
                         )
-                        GlobalMoreSheetHelper.registerMenuChainSheet(activity, confirmDlg, replacePrevious = false)
+                        GlobalMoreSheetHelper.showOverlaySheet(activity, confirmDlg)
                     }
                 }
             }
@@ -547,7 +548,13 @@ object SoundSettingsSheetHelper {
             owner.lifecycle.addObserver(observer)
         }
         sheet.setOnDismissListener { cleanup() }
-        if (!GlobalMoreSheetHelper.safeShowMenuChainSheet(activity, sheet, replacePrevious = true)) {
+        if (!GlobalMoreSheetHelper.pushPageAndShow(
+                activity = activity,
+                routeKey = "sound_settings",
+                dialog = sheet,
+                reopenSelf = { show(activity, scope) }
+            )
+        ) {
             cleanup()
         }
     }
@@ -563,12 +570,15 @@ object SoundSettingsSheetHelper {
     ): BottomSheetDialog? {
         if (activity.isFinishing || activity.isDestroyed) return null
         val dp = activity.resources.displayMetrics.density
+        val showBack = GlobalMoreSheetHelper.willHaveBackParent(activity, "sound_registry_store")
         val (sheet, root) = ThemeHelper.createStyledSheet(activity)
         root.addView(
             ThemeHelper.createSheetHeader(
-                activity,
-                "OpenPeon 社区语音包库",
-                "直接下载到手机本地持久化保存，无需在电脑安装任何 Hook"
+                context = activity,
+                title = "OpenPeon 社区语音包库",
+                subtitle = "直接下载到手机本地持久化保存，无需在电脑安装任何 Hook",
+                onBack = if (showBack) { { GlobalMoreSheetHelper.navigateBack(activity) } } else null,
+                onClose = { GlobalMoreSheetHelper.dismissAllMenuSheets(activity) }
             )
         )
 
@@ -751,7 +761,11 @@ object SoundSettingsSheetHelper {
                             onInstalledChanged()
                             val hint = if (!SoundEffectManager.isEnabled()) "（请开启顶部总开关生效）" else ""
                             Toast.makeText(activity, "已切换为本机语音包：${entry.displayName}$hint", Toast.LENGTH_SHORT).show()
-                            sheet.dismiss()
+                            if (GlobalMoreSheetHelper.canGoBack(activity)) {
+                                GlobalMoreSheetHelper.navigateBack(activity)
+                            } else {
+                                GlobalMoreSheetHelper.dismissAllMenuSheets(activity)
+                            }
                             return@setOnClickListener
                         }
                         installingName = entry.name
@@ -874,7 +888,13 @@ object SoundSettingsSheetHelper {
             owner.lifecycle.addObserver(observer)
         }
         sheet.setOnDismissListener { cleanup() }
-        if (!GlobalMoreSheetHelper.safeShowMenuChainSheet(activity, sheet, replacePrevious = true)) {
+        if (!GlobalMoreSheetHelper.pushPageAndShow(
+                activity = activity,
+                routeKey = "sound_registry_store",
+                dialog = sheet,
+                reopenSelf = { showRegistryStoreSheet(activity, scope, initialInstalledNames, onInstalledChanged) }
+            )
+        ) {
             cleanup()
             return null
         }

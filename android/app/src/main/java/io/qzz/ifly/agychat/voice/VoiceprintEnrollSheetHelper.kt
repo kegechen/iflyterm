@@ -50,7 +50,7 @@ import kotlin.math.abs
  * - Default 3-sentence hands-free continuous flow (~10s) with auto end-of-utterance stop +
  *   "我读完了" manual fallback; optional +2 noise-hardening sentences accessible from Verify page.
  * - Global Single Status Slot inside the prompt card (physically eliminates duplicate red banners).
- * - Shown via `GlobalMoreSheetHelper.safeShowMenuChainSheet` (zero bare `.show()`, `isDraggable = false`).
+ * - Shown via `GlobalMoreSheetHelper.showOverlaySheet` (zero bare `.show()`, `isDraggable = false`).
  * - Atomic commit: abandoning before completion never overwrites an existing saved voiceprint.
  */
 object VoiceprintEnrollSheetHelper {
@@ -1119,10 +1119,9 @@ object VoiceprintEnrollSheetHelper {
         renderStage()
 
         sheet.setContentView(root)
-        val shown = GlobalMoreSheetHelper.safeShowMenuChainSheet(
+        val shown = GlobalMoreSheetHelper.showOverlaySheet(
             activity = activity,
             dialog = sheet,
-            replacePrevious = false,
             canDismissOnBack = {
                 attemptCloseSheet()
                 false

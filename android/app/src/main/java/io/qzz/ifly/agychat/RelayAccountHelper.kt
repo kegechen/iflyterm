@@ -288,7 +288,7 @@ object RelayAccountHelper {
                                     onDeleted()
                                 }
                             )
-                            GlobalMoreSheetHelper.registerMenuChainSheet(activity, confirmDlg, replacePrevious = false)
+                            GlobalMoreSheetHelper.showOverlaySheet(activity, confirmDlg)
                         }
                         is AgyChatApp.UnbindDeleteOutcome.Rejected404 -> {
                             if (!isAlive(activity)) return@unbindAndDeleteRelayHostAsync
@@ -305,7 +305,7 @@ object RelayAccountHelper {
                                     onDeleted()
                                 }
                             )
-                            GlobalMoreSheetHelper.registerMenuChainSheet(activity, confirmDlg, replacePrevious = false)
+                            GlobalMoreSheetHelper.showOverlaySheet(activity, confirmDlg)
                         }
                         is AgyChatApp.UnbindDeleteOutcome.NetworkError -> {
                             if (!isAlive(activity)) return@unbindAndDeleteRelayHostAsync
@@ -322,7 +322,7 @@ object RelayAccountHelper {
                                     onDeleted()
                                 }
                             )
-                            GlobalMoreSheetHelper.registerMenuChainSheet(activity, confirmDlg, replacePrevious = false)
+                            GlobalMoreSheetHelper.showOverlaySheet(activity, confirmDlg)
                         }
                     }
                 }
@@ -349,10 +349,9 @@ object RelayAccountHelper {
             }
         )
         sheet.setContentView(root)
-        val shown = GlobalMoreSheetHelper.safeShowMenuChainSheet(
+        val shown = GlobalMoreSheetHelper.showOverlaySheet(
             activity = activity,
             dialog = sheet,
-            replacePrevious = false,
             canDismissOnBack = { !inFlight }
         )
         return if (shown) sheet else null

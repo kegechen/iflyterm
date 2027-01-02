@@ -53,7 +53,10 @@ object GlobalMoreSheetHelper {
     private const val OFFICIAL_WEBSITE_URL = "https://term.ifly.qzz.io/"
     private const val GITHUB_REPO_URL = "https://github.com/${AppUpdateManager.REPO_SLUG}"
 
-    private val menuChainTracker = MenuSheetChain<Activity, BottomSheetDialog>()
+    private val menuBackStack = MenuBackStack<Activity>()
+    private val activePageDialogs = WeakHashMap<Activity, BottomSheetDialog>()
+    private val activeOverlayDialogs = WeakHashMap<Activity, BottomSheetDialog>()
+    private val suppressedClearDialogs = WeakHashMap<BottomSheetDialog, Boolean>()
     private val menuChainLifecycleBound = WeakHashMap<Activity, Boolean>()
     // Application-scoped coroutine for PC update-channel sync so dismissing the sheet
     // (e.g. tapping "立即检查" right after enabling Beta) never aborts the in-flight POST.
@@ -65,100 +68,244 @@ object GlobalMoreSheetHelper {
         menuChainLifecycleBound[activity] = true
         runCatching {
             owner.lifecycle.addObserver(object : DefaultLifecycleObserver {
+                override fun onResume(owner: LifecycleOwner) {
+                    val frame = menuBackStack.consumePendingActivityRestore(activity) ?: return
+                    if (activity.isFinishing || activity.isDestroyed) {
+                        menuBackStack.clear(activity)
+                        return
+                    }
+                    activity.window?.decorView?.post {
+                        if (activity.isFinishing || activity.isDestroyed) {
+                            menuBackStack.clear(activity)
+                            return@post
+                        }
+                        if (activePageDialogs[activity] == null) {
+                            frame.reopen()
+                            menuBackStack.reconcileAfterReopen(activity, activePageDialogs[activity] != null)
+                        }
+                    }
+                }
+
                 override fun onDestroy(owner: LifecycleOwner) {
                     menuChainLifecycleBound.remove(activity)
-                    dismissMenuChain(activity)
+                    dismissAllMenuSheets(activity)
                 }
             })
         }
     }
 
+    private fun dismissDialogSilently(dialog: BottomSheetDialog?) {
+        if (dialog == null) return
+        suppressedClearDialogs[dialog] = true
+        if (dialog.isShowing) {
+            runCatching { dialog.dismiss() }
+        }
+    }
+
+    private fun dismissActiveOverlayOnly(activity: Activity) {
+        val ov = activeOverlayDialogs.remove(activity)
+        if (ov != null && ov.isShowing) {
+            runCatching { ov.dismiss() }
+        }
+    }
+
+    private fun attachPageDetachListener(activity: Activity, dialog: BottomSheetDialog) {
+        val detachListener = object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) = Unit
+            override fun onViewDetachedFromWindow(v: View) {
+                v.removeOnAttachStateChangeListener(this)
+                val wasSuppressed = suppressedClearDialogs.remove(dialog) == true
+                if (activePageDialogs[activity] === dialog) {
+                    activePageDialogs.remove(activity)
+                }
+                if (!wasSuppressed &&
+                    activePageDialogs[activity] == null &&
+                    !menuBackStack.isPendingActivityRestore(activity)
+                ) {
+                    dismissActiveOverlayOnly(activity)
+                    menuBackStack.clear(activity)
+                }
+            }
+        }
+        val decor = dialog.window?.decorView
+        if (decor != null) {
+            decor.addOnAttachStateChangeListener(detachListener)
+            if (!dialog.isShowing) {
+                decor.removeOnAttachStateChangeListener(detachListener)
+                if (activePageDialogs[activity] === dialog) activePageDialogs.remove(activity)
+                suppressedClearDialogs.remove(dialog)
+            }
+        } else {
+            if (activePageDialogs[activity] === dialog) activePageDialogs.remove(activity)
+            suppressedClearDialogs.remove(dialog)
+        }
+    }
+
+    private fun attachOverlayDetachListener(activity: Activity, dialog: BottomSheetDialog) {
+        val detachListener = object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) = Unit
+            override fun onViewDetachedFromWindow(v: View) {
+                v.removeOnAttachStateChangeListener(this)
+                if (activeOverlayDialogs[activity] === dialog) {
+                    activeOverlayDialogs.remove(activity)
+                }
+            }
+        }
+        val decor = dialog.window?.decorView
+        if (decor != null) {
+            decor.addOnAttachStateChangeListener(detachListener)
+            if (!dialog.isShowing) {
+                decor.removeOnAttachStateChangeListener(detachListener)
+                if (activeOverlayDialogs[activity] === dialog) activeOverlayDialogs.remove(activity)
+            }
+        } else {
+            if (activeOverlayDialogs[activity] === dialog) activeOverlayDialogs.remove(activity)
+        }
+    }
+
+    fun canGoBack(activity: Activity): Boolean = menuBackStack.canGoBack(activity)
+
+    fun willHaveBackParent(activity: Activity, routeKey: String, isRoot: Boolean = false): Boolean =
+        menuBackStack.willHaveBackParent(activity, routeKey, isRoot)
+
     /**
-     * Safely shows [dialog] and registers it in [activity]'s "更多" menu chain ONLY when shown.
-     * - When [replacePrevious] is true, previously open menu sheets for [activity] are dismissed
-     *   before presenting [dialog] (single-layer navigation).
-     * - Pressing Back (including Android 14/15 predictive gesture back via `onBackPressedDispatcher`)
-     *   respects [canDismissOnBack] and dismisses the entire active menu chain in one step.
+     * Pushes a page frame onto [activity]'s stateless [MenuBackStack], silently replaces any
+     * currently displayed foreground page sheet (never stacking two page sheets), and shows [dialog].
      */
-    fun safeShowMenuChainSheet(
+    fun pushPageAndShow(
         activity: Activity,
+        routeKey: String,
         dialog: BottomSheetDialog,
-        replacePrevious: Boolean = true,
+        reopenSelf: () -> Unit,
+        isRoot: Boolean = false,
         canDismissOnBack: () -> Boolean = { true }
     ): Boolean {
         if (activity.isFinishing || activity.isDestroyed) return false
-        if (replacePrevious) {
-            dismissMenuChain(activity)
-        }
-        val shown = ThemeHelper.safeShowSheet(activity, dialog)
-        if (shown && dialog.isShowing) {
-            registerMenuChainSheet(
-                activity = activity,
-                dialog = dialog,
-                replacePrevious = false,
-                canDismissOnBack = canDismissOnBack
-            )
-        }
-        return shown
-    }
-
-    /**
-     * Registers an ALREADY-SHOWING menu-flow [BottomSheetDialog] (such as one returned by
-     * `ThemeHelper.showActionSheet` / `ThemeHelper.showConfirmSheet`) into [activity]'s "更多"
-     * menu chain. Never retains unshown dialogs; binds `OnBackPressedCallback` (compatible with
-     * Android 14/15 gesture back) plus `decorView` detach & Activity `onDestroy` cleanup.
-     */
-    fun registerMenuChainSheet(
-        activity: Activity,
-        dialog: BottomSheetDialog,
-        replacePrevious: Boolean = false,
-        canDismissOnBack: () -> Boolean = { true }
-    ) {
-        if (!dialog.isShowing || activity.isFinishing || activity.isDestroyed) return
         ensureLifecycleCleanupBound(activity)
-        val prevToDismiss = menuChainTracker.push(activity, dialog, replacePrevious)
-        for (prev in prevToDismiss) {
-            if (prev != dialog && prev.isShowing) {
-                runCatching { prev.dismiss() }
-            }
+        dismissActiveOverlayOnly(activity)
+        val prevPage = activePageDialogs.remove(activity)
+        if (prevPage != null && prevPage !== dialog) {
+            dismissDialogSilently(prevPage)
         }
+        val shown = if (dialog.isShowing) true else ThemeHelper.safeShowSheet(activity, dialog)
+        if (!shown || !dialog.isShowing) {
+            menuBackStack.clear(activity)
+            return false
+        }
+        menuBackStack.pushPage(activity, MenuPageFrame(routeKey, reopenSelf), isRoot = isRoot)
+        activePageDialogs[activity] = dialog
         dialog.onBackPressedDispatcher.addCallback(
             dialog,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
                     if (!canDismissOnBack()) return
-                    dismissMenuChain(activity)
+                    navigateBack(activity)
                 }
             }
         )
-        val cleanupDetach = object : View.OnAttachStateChangeListener {
-            override fun onViewAttachedToWindow(v: View) = Unit
-            override fun onViewDetachedFromWindow(v: View) {
-                v.removeOnAttachStateChangeListener(this)
-                menuChainTracker.remove(activity, dialog)
-            }
-        }
-        val decor = dialog.window?.decorView
-        if (decor != null) {
-            decor.addOnAttachStateChangeListener(cleanupDetach)
-            if (!dialog.isShowing) {
-                decor.removeOnAttachStateChangeListener(cleanupDetach)
-                menuChainTracker.remove(activity, dialog)
-            }
-        } else {
-            menuChainTracker.remove(activity, dialog)
-        }
+        attachPageDetachListener(activity, dialog)
+        return true
     }
 
     /**
-     * Immediately dismisses every active sheet in [activity]'s "更多" menu chain.
+     * Pops one level from [activity]'s [MenuBackStack] and reopens the parent frame (if any).
      */
-    fun dismissMenuChain(activity: Activity) {
-        val toDismiss = menuChainTracker.popAllForBack(activity)
-        for (dlg in toDismiss) {
-            if (dlg.isShowing) {
-                runCatching { dlg.dismiss() }
+    fun navigateBack(activity: Activity): Boolean {
+        val current = activePageDialogs.remove(activity) ?: return false
+        dismissActiveOverlayOnly(activity)
+        val parent = menuBackStack.popForBack(activity)
+        dismissDialogSilently(current)
+        if (parent != null) {
+            if (!activity.isFinishing && !activity.isDestroyed) {
+                val anchor = activity.window?.decorView
+                if (anchor != null) {
+                    anchor.post {
+                        if (activity.isFinishing || activity.isDestroyed) {
+                            menuBackStack.clear(activity)
+                            return@post
+                        }
+                        if (activePageDialogs[activity] == null) {
+                            parent.reopen()
+                            menuBackStack.reconcileAfterReopen(activity, activePageDialogs[activity] != null)
+                        }
+                    }
+                } else {
+                    parent.reopen()
+                    menuBackStack.reconcileAfterReopen(activity, activePageDialogs[activity] != null)
+                }
+            } else {
+                menuBackStack.clear(activity)
             }
+            return true
+        }
+        menuBackStack.clear(activity)
+        return false
+    }
+
+    /**
+     * Shows or registers a 3rd-level confirmation / picker overlay ABOVE the active page sheet
+     * WITHOUT touching [MenuBackStack]. Pressing Back, Cancel, or tapping scrim dismisses ONLY
+     * this overlay, leaving the underlying 2nd-level page sheet intact.
+     */
+    fun showOverlaySheet(
+        activity: Activity,
+        dialog: BottomSheetDialog,
+        canDismissOnBack: () -> Boolean = { true }
+    ): Boolean {
+        if (activity.isFinishing || activity.isDestroyed) return false
+        ensureLifecycleCleanupBound(activity)
+        val prevOverlay = activeOverlayDialogs.remove(activity)
+        if (prevOverlay != null && prevOverlay !== dialog && prevOverlay.isShowing) {
+            runCatching { prevOverlay.dismiss() }
+        }
+        val shown = if (dialog.isShowing) true else ThemeHelper.safeShowSheet(activity, dialog)
+        if (!shown || !dialog.isShowing) return false
+        activeOverlayDialogs[activity] = dialog
+        dialog.onBackPressedDispatcher.addCallback(
+            dialog,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    if (!canDismissOnBack()) return
+                    if (dialog.isShowing) runCatching { dialog.dismiss() }
+                }
+            }
+        )
+        attachOverlayDetachListener(activity, dialog)
+        return true
+    }
+
+    /**
+     * Launches a sub-Activity from an active menu sheet while keeping [MenuBackStack] alive for
+     * one-shot restoration on host `onResume`.
+     */
+    fun launchActivityFromMore(activity: Activity, startBlock: () -> Unit) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        ensureLifecycleCleanupBound(activity)
+        val hasStack = menuBackStack.markPendingActivityRestore(activity)
+        if (hasStack) {
+            dismissActiveOverlayOnly(activity)
+            val current = activePageDialogs.remove(activity)
+            dismissDialogSilently(current)
+        }
+        runCatching { startBlock() }.onFailure {
+            menuBackStack.clear(activity)
+            throw it
+        }
+    }
+
+    fun clearPendingActivityRestore(activity: Activity) {
+        menuBackStack.clearPendingActivityRestore(
+            owner = activity,
+            clearStack = activePageDialogs[activity] == null
+        )
+    }
+
+    fun dismissAllMenuSheets(activity: Activity) {
+        menuBackStack.clear(activity)
+        dismissActiveOverlayOnly(activity)
+        val page = activePageDialogs.remove(activity)
+        if (page != null) {
+            dismissDialogSilently(page)
         }
     }
 
@@ -208,10 +355,26 @@ object GlobalMoreSheetHelper {
         includeDiagShortcut: Boolean = true,
         includeUpdateShortcut: Boolean = true,
         collapseSystemSettings: Boolean = false,
-        onServerUpgradeStateChanged: (() -> Unit)? = null
+        onServerUpgradeStateChanged: (() -> Unit)? = null,
+        routeKey: String = "",
+        isRoot: Boolean = true,
+        reopenProvider: (() -> Unit)? = null
     ) {
+        val effRouteKey = routeKey.ifBlank {
+            if (isRoot) "more_${context.javaClass.simpleName}" else "more_global_settings"
+        }
+        val showBack = willHaveBackParent(context, effRouteKey, isRoot = isRoot)
         val (sheet, root) = createSettingsSheet(context)
-        root.addView(ThemeHelper.createSheetHeader(context, "更多", pageSubtitle))
+        val headerTitle = if (!isRoot && effRouteKey == "more_global_settings") "全局设置" else "更多"
+        root.addView(
+            ThemeHelper.createSheetHeader(
+                context = context,
+                title = headerTitle,
+                subtitle = pageSubtitle,
+                onBack = if (showBack) { { navigateBack(context) } } else null,
+                onClose = { dismissAllMenuSheets(context) }
+            )
+        )
 
         val allGroups = mutableListOf<MenuGroup>()
         for (g in pageGroups) {
@@ -237,7 +400,9 @@ object GlobalMoreSheetHelper {
                                 includeDiagShortcut = includeDiagShortcut,
                                 includeUpdateShortcut = includeUpdateShortcut,
                                 collapseSystemSettings = false,
-                                onServerUpgradeStateChanged = onServerUpgradeStateChanged
+                                onServerUpgradeStateChanged = onServerUpgradeStateChanged,
+                                routeKey = "more_global_settings",
+                                isRoot = false
                             )
                         }
                     )
@@ -253,11 +418,13 @@ object GlobalMoreSheetHelper {
                             title = "下载管理",
                             subtitle = "查看下载进度与 Download/iFlyTerm/ 本地文件"
                         ) {
-                            context.startActivity(
-                                Intent(context, DownloadManagerActivity::class.java).apply {
-                                    addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                                }
-                            )
+                            launchActivityFromMore(context) {
+                                context.startActivity(
+                                    Intent(context, DownloadManagerActivity::class.java).apply {
+                                        addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                                    }
+                                )
+                            }
                         }
                     )
                 )
@@ -309,11 +476,13 @@ object GlobalMoreSheetHelper {
                         "按需下载开源流式语音模型包（默认 0 MB 占用）"
                     }
                 ) {
-                    context.startActivity(
-                        Intent(context, io.qzz.ifly.agychat.voice.VoicePluginSettingsActivity::class.java).apply {
-                            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                        }
-                    )
+                    launchActivityFromMore(context) {
+                        context.startActivity(
+                            Intent(context, io.qzz.ifly.agychat.voice.VoicePluginSettingsActivity::class.java).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                            }
+                        )
+                    }
                 }
             )
             allGroups.add(MenuGroup(title = "语音插件 (Beta)", items = voiceItems))
@@ -373,11 +542,13 @@ object GlobalMoreSheetHelper {
                     title = "连接诊断日志",
                     subtitle = "查看、复制或上传实时隧道诊断信息"
                 ) {
-                    context.startActivity(
-                        Intent(context, DiagLogActivity::class.java).apply {
-                            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                        }
-                    )
+                    launchActivityFromMore(context) {
+                        context.startActivity(
+                            Intent(context, DiagLogActivity::class.java).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                            }
+                        )
+                    }
                 }
             )
         }
@@ -468,7 +639,29 @@ object GlobalMoreSheetHelper {
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
 
-        attachLifecycleAndShow(context, sheet, root)
+        val reopenFn: () -> Unit = reopenProvider ?: {
+            show(
+                context = context,
+                scope = scope,
+                pageSubtitle = pageSubtitle,
+                pageGroups = pageGroups,
+                includeDownloadsShortcut = includeDownloadsShortcut,
+                includeDiagShortcut = includeDiagShortcut,
+                includeUpdateShortcut = includeUpdateShortcut,
+                collapseSystemSettings = collapseSystemSettings,
+                onServerUpgradeStateChanged = onServerUpgradeStateChanged,
+                routeKey = effRouteKey,
+                isRoot = isRoot
+            )
+        }
+        attachLifecycleAndShow(
+            activity = context,
+            dialog = sheet,
+            root = root,
+            routeKey = effRouteKey,
+            reopenSelf = reopenFn,
+            isRoot = isRoot
+        )
     }
 
     fun p2pModeDisplayName(mode: String): String = when (TsnetStatus.normalizeP2PMode(mode)) {
@@ -641,12 +834,15 @@ object GlobalMoreSheetHelper {
     ) {
         if (context.isFinishing || context.isDestroyed) return
         val dp = context.resources.displayMetrics.density
+        val showBack = willHaveBackParent(context, "p2p_mode")
         val (sheet, root) = createSettingsSheet(context)
         root.addView(
             ThemeHelper.createSheetHeader(
-                context,
-                "直连加速策略",
-                "对公网加密中转主机生效，修改后立即生效"
+                context = context,
+                title = "直连加速策略",
+                subtitle = "对公网加密中转主机生效，修改后立即生效",
+                onBack = if (showBack) { { navigateBack(context) } } else null,
+                onClose = { dismissAllMenuSheets(context) }
             )
         )
 
@@ -668,7 +864,9 @@ object GlobalMoreSheetHelper {
         ).apply {
             text = "完成"
             textSize = 13.5f
-            setOnClickListener { sheet.dismiss() }
+            setOnClickListener {
+                if (canGoBack(context)) navigateBack(context) else dismissAllMenuSheets(context)
+            }
         }
         body.addView(
             btnClose,
@@ -686,7 +884,13 @@ object GlobalMoreSheetHelper {
             scroll,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
-        attachLifecycleAndShow(context, sheet, root)
+        attachLifecycleAndShow(
+            activity = context,
+            dialog = sheet,
+            root = root,
+            routeKey = "p2p_mode",
+            reopenSelf = { showP2PModeSheet(context, onModeChanged) }
+        )
     }
 
     fun showAutoRetrySettingsSheet(
@@ -702,12 +906,15 @@ object GlobalMoreSheetHelper {
             return
         }
         val dp = context.resources.displayMetrics.density
+        val showBack = willHaveBackParent(context, "auto_retry")
         val (sheet, root) = createSettingsSheet(context)
         root.addView(
             ThemeHelper.createSheetHeader(
-                context,
-                "失败自动续跑设置",
-                "仅在 agy 空闲且遇到 POST 请求失败时触发，实时同步到「${app.getActiveHostName()}」全部终端"
+                context = context,
+                title = "失败自动续跑设置",
+                subtitle = "仅在 agy 空闲且遇到 POST 请求失败时触发，实时同步到「${app.getActiveHostName()}」全部终端",
+                onBack = if (showBack) { { navigateBack(context) } } else null,
+                onClose = { dismissAllMenuSheets(context) }
             )
         )
 
@@ -940,7 +1147,13 @@ object GlobalMoreSheetHelper {
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
 
-        attachLifecycleAndShow(context, sheet, root) {
+        attachLifecycleAndShow(
+            activity = context,
+            dialog = sheet,
+            root = root,
+            routeKey = "auto_retry",
+            reopenSelf = { showAutoRetrySettingsSheet(context, scope) }
+        ) {
             fetchJob?.cancel()
             saveJob?.cancel()
         }
@@ -980,6 +1193,7 @@ object GlobalMoreSheetHelper {
         val activeEpoch = app.currentHostEpoch()
         val activeHostName = app.getActiveHostName().ifBlank { "当前电脑" }
 
+        val showBack = willHaveBackParent(context, "experimental_beta")
         val (sheet, root) = createSettingsSheet(context)
         sheet.behavior.isDraggable = false
         val currentEdition = if (BuildConfig.IS_VOICE_BETA) {
@@ -989,9 +1203,11 @@ object GlobalMoreSheetHelper {
         }
         root.addView(
             ThemeHelper.createSheetHeader(
-                context,
-                "实验功能",
-                currentEdition
+                context = context,
+                title = "实验功能",
+                subtitle = currentEdition,
+                onBack = if (showBack) { { navigateBack(context) } } else null,
+                onClose = { dismissAllMenuSheets(context) }
             )
         )
 
@@ -1622,7 +1838,7 @@ object GlobalMoreSheetHelper {
         }
 
         btnCheckNow.setOnClickListener {
-            sheet.dismiss()
+            // Keep Experimental sheet open behind the update confirm overlay so tapping "稍后再说" returns here!
             AppUpdateManager.checkAndPromptIfNeeded(context, scope, manual = true)
         }
 
@@ -1646,7 +1862,13 @@ object GlobalMoreSheetHelper {
             scroll,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
-        attachLifecycleAndShow(context, sheet, root)
+        attachLifecycleAndShow(
+            activity = context,
+            dialog = sheet,
+            root = root,
+            routeKey = "experimental_beta",
+            reopenSelf = { showExperimentalFeaturesSheet(context, scope, onServerUpgradeStateChanged) }
+        )
     }
 
     fun showAboutSheet(
@@ -1655,7 +1877,31 @@ object GlobalMoreSheetHelper {
         onServerUpgradeStateChanged: (() -> Unit)? = null
     ) {
         val dp = context.resources.displayMetrics.density
+        val showBack = willHaveBackParent(context, "about")
         val (sheet, root) = createSettingsSheet(context)
+
+        // Compact top bar with optional left ← (when navigated from More) and right ✕
+        val topNavRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val navBtnSize = (48 * dp).toInt()
+        if (showBack) {
+            topNavRow.addView(
+                ThemeHelper.createHeaderBackButton(context) { navigateBack(context) },
+                LinearLayout.LayoutParams(navBtnSize, navBtnSize).apply {
+                    marginStart = (-10 * dp).toInt()
+                }
+            )
+        }
+        topNavRow.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
+        topNavRow.addView(
+            ThemeHelper.createHeaderCloseButton(context) { dismissAllMenuSheets(context) },
+            LinearLayout.LayoutParams(navBtnSize, navBtnSize).apply {
+                marginEnd = (-10 * dp).toInt()
+            }
+        )
+        root.addView(topNavRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         // Centered app hero section (WeChat About style)
         val hero = LinearLayout(context).apply {
@@ -1900,7 +2146,8 @@ object GlobalMoreSheetHelper {
                         add(
                             MenuItem.Action(
                                 title = "检查新版本",
-                                value = "v${BuildConfig.VERSION_NAME}"
+                                value = "v${BuildConfig.VERSION_NAME}",
+                                dismissOnClick = false
                             ) {
                                 AppUpdateManager.checkAndPromptIfNeeded(context, scope, manual = true)
                             }
@@ -1963,11 +2210,13 @@ object GlobalMoreSheetHelper {
                     title = "连接诊断日志",
                     subtitle = "排查隧道连接与网络异常"
                 ) {
-                    context.startActivity(
-                        Intent(context, DiagLogActivity::class.java).apply {
-                            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                        }
-                    )
+                    launchActivityFromMore(context) {
+                        context.startActivity(
+                            Intent(context, DiagLogActivity::class.java).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                            }
+                        )
+                    }
                 }
             )
         }
@@ -2002,7 +2251,13 @@ object GlobalMoreSheetHelper {
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
 
-        attachLifecycleAndShow(context, sheet, root)
+        attachLifecycleAndShow(
+            activity = context,
+            dialog = sheet,
+            root = root,
+            routeKey = "about",
+            reopenSelf = { showAboutSheet(context, scope, onServerUpgradeStateChanged) }
+        )
     }
 
     fun copyWebUrlWithHint(context: Context, url: String, requiresSystemTailscale: Boolean, label: String = "网页对话链接") {
@@ -2042,6 +2297,7 @@ object GlobalMoreSheetHelper {
             )
         }
 
+        val showBack = willHaveBackParent(context, "web_continue")
         val (sheet, root) = createSettingsSheet(context)
         val sheetTitle = if (effectivePreferTerminal) "在浏览器中使用终端" else "在浏览器中继续对话"
         val sheetSub = if (target.requiresSystemTailscale) {
@@ -2049,7 +2305,15 @@ object GlobalMoreSheetHelper {
         } else {
             "直连模式 · 支持在大屏浏览器无缝接力当前会话"
         }
-        root.addView(ThemeHelper.createSheetHeader(context, sheetTitle, sheetSub))
+        root.addView(
+            ThemeHelper.createSheetHeader(
+                context = context,
+                title = sheetTitle,
+                subtitle = sheetSub,
+                onBack = if (showBack) { { navigateBack(context) } } else null,
+                onClose = { dismissAllMenuSheets(context) }
+            )
+        )
 
         val primaryUrl = if (effectivePreferTerminal && termUrl != null) termUrl else chatUrl
         val primaryCopyLabel = if (effectivePreferTerminal && termUrl != null) "终端网页链接" else "当前对话网页链接"
@@ -2107,7 +2371,13 @@ object GlobalMoreSheetHelper {
         }
 
         root.addView(buildGroupSection(context, sheet, MenuGroup(title = "浏览器入口", items = items), isFirst = true))
-        attachLifecycleAndShow(context, sheet, root)
+        attachLifecycleAndShow(
+            activity = context,
+            dialog = sheet,
+            root = root,
+            routeKey = "web_continue",
+            reopenSelf = { showWebBrowserContinueSheet(context, target, conversationId, wtPid, preferTerminal) }
+        )
     }
 
     fun openExternalUrl(context: Activity, url: String) {
@@ -2299,8 +2569,24 @@ object GlobalMoreSheetHelper {
             isFocusable = clickable
             if (clickable) {
                 setOnClickListener {
-                    if (item.dismissOnClick) sheet.dismiss()
-                    item.onClick?.invoke()
+                    if (item.dismissOnClick) {
+                        val hostActivity = context as? Activity
+                        val prevOverlay = hostActivity?.let { activeOverlayDialogs[it] }
+                        item.onClick?.invoke()
+                        if (hostActivity != null) {
+                            if (sheet.isShowing &&
+                                !menuBackStack.isPendingActivityRestore(hostActivity) &&
+                                activePageDialogs[hostActivity] === sheet &&
+                                activeOverlayDialogs[hostActivity] === prevOverlay
+                            ) {
+                                dismissAllMenuSheets(hostActivity)
+                            }
+                        } else if (sheet.isShowing) {
+                            sheet.dismiss()
+                        }
+                    } else {
+                        item.onClick?.invoke()
+                    }
                 }
             }
         }
@@ -2440,6 +2726,9 @@ object GlobalMoreSheetHelper {
         activity: Activity,
         dialog: BottomSheetDialog,
         root: LinearLayout,
+        routeKey: String,
+        reopenSelf: () -> Unit,
+        isRoot: Boolean = false,
         onDismiss: (() -> Unit)? = null
     ) {
         if (activity.isFinishing || activity.isDestroyed) return
@@ -2447,7 +2736,7 @@ object GlobalMoreSheetHelper {
         val app = AgyChatApp.instance
         val switchListener = object : HostSwitchListener {
             override fun onHostSwitched(newHostId: String, newEpoch: Long) {
-                if (dialog.isShowing) runCatching { dialog.dismiss() }
+                if (dialog.isShowing) dismissAllMenuSheets(activity)
             }
         }
         val owner = activity as? LifecycleOwner
@@ -2459,7 +2748,6 @@ object GlobalMoreSheetHelper {
             }
         }
         val cleanup = {
-            menuChainTracker.remove(activity, dialog)
             app.removeHostSwitchListener(switchListener)
             if (owner != null && observer != null) {
                 owner.lifecycle.removeObserver(observer)
@@ -2471,7 +2759,14 @@ object GlobalMoreSheetHelper {
             owner.lifecycle.addObserver(observer)
         }
         dialog.setOnDismissListener { cleanup() }
-        if (!safeShowMenuChainSheet(activity, dialog, replacePrevious = true)) {
+        if (!pushPageAndShow(
+                activity = activity,
+                routeKey = routeKey,
+                dialog = dialog,
+                reopenSelf = reopenSelf,
+                isRoot = isRoot
+            )
+        ) {
             cleanup()
         }
     }

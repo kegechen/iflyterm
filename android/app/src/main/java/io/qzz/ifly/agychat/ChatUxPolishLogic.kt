@@ -140,56 +140,144 @@ object MentionStateHelper {
 }
 
 /**
- * Pure-JVM per-owner sheet stack tracker powering single-Back dismissal of the entire "更多" menu
- * chain. Android UI binds real `BottomSheetDialog` instances to this tracker per Activity.
+ * Stateless page frame stored in [MenuBackStack]. Holds ONLY a deduplication [routeKey] and a
+ * stateless [reopen] closure (never retains Android Views or Dialog references), ensuring zero
+ * WindowLeaked risk and fresh live state every time the user navigates back.
  */
-class MenuSheetChain<Owner, Sheet> {
-    private val chains = mutableMapOf<Owner, MutableList<Sheet>>()
+data class MenuPageFrame(
+    val routeKey: String,
+    val reopen: () -> Unit
+)
+
+/**
+ * Pure-JVM per-owner multi-level page back stack for the "更多" menu hierarchy:
+ * - Page sheets push onto the stack (`pushPage`), with `CLEAR_TOP` loop protection on duplicate
+ *   [MenuPageFrame.routeKey] and hard [maxDepth] cap (`MAX_DEPTH = 6`).
+ * - System Back / top-left `←` pops the current frame and returns the parent frame to reopen
+ *   (`popForBack`), while overlays (confirm / picker sheets) stay completely outside this stack.
+ * - Sub-Activity launches (Downloads / VoicePluginSettings / DiagLog / QrScan) mark a one-shot
+ *   `pendingActivityRestore` flag only when a menu stack is active, restoring the top frame on
+ *   host `onResume` unless cancelled (e.g. QR pair succeeded).
+ */
+class MenuBackStack<Owner>(val maxDepth: Int = MAX_DEPTH) {
+    companion object {
+        const val MAX_DEPTH = 6
+    }
+
+    private val stacks = mutableMapOf<Owner, MutableList<MenuPageFrame>>()
+    private val pendingActivityRestore = mutableSetOf<Owner>()
 
     /**
-     * Pushes [sheet] onto [owner]'s active menu chain.
-     * When [replacePrevious] is true, returns all previously open sheets in LIFO order so the
-     * caller can dismiss them immediately (enforcing single-layer navigation).
+     * Predicts whether pushing [routeKey] (with [isRoot]) will have a parent page to return to,
+     * allowing UI builders to decide whether to render the top-left `←` button BEFORE showing.
      */
-    fun push(owner: Owner, sheet: Sheet, replacePrevious: Boolean): List<Sheet> {
-        val list = chains.getOrPut(owner) { mutableListOf() }
-        val toDismiss = if (replacePrevious) {
-            list.filter { it != sheet }.asReversed()
-        } else {
-            emptyList()
-        }
-        if (replacePrevious) {
+    fun willHaveBackParent(owner: Owner, routeKey: String, isRoot: Boolean = false): Boolean {
+        if (isRoot) return false
+        val list = stacks[owner] ?: return false
+        if (list.isEmpty()) return false
+        val existingIdx = list.indexOfFirst { it.routeKey == routeKey }
+        return if (existingIdx >= 0) existingIdx > 0 else true
+    }
+
+    /**
+     * Pushes [frame] onto [owner]'s stack and returns the resulting stack depth.
+     * - [isRoot] == true clears any prior frames and starts a fresh root stack (depth 1).
+     * - Duplicate [MenuPageFrame.routeKey] applies `CLEAR_TOP` truncation so mutual jumps
+     *   (e.g. `host_manager <-> host_editor`, `about <-> experimental_beta`) never create loops.
+     * - Enforces [maxDepth] by preserving the root frame (index 0) and dropping the oldest
+     *   intermediate frame (index 1) when full.
+     */
+    fun pushPage(owner: Owner, frame: MenuPageFrame, isRoot: Boolean = false): Int {
+        pendingActivityRestore.remove(owner)
+        val list = stacks.getOrPut(owner) { mutableListOf() }
+        if (isRoot) {
             list.clear()
-        } else {
-            list.remove(sheet)
+            list.add(frame)
+            return list.size
         }
-        list.add(sheet)
-        return toDismiss
+        val existingIdx = list.indexOfFirst { it.routeKey == frame.routeKey }
+        if (existingIdx >= 0) {
+            while (list.size > existingIdx) {
+                list.removeAt(list.lastIndex)
+            }
+            list.add(frame)
+            return list.size
+        }
+        val safeMax = maxDepth.coerceAtLeast(1)
+        while (list.size >= safeMax) {
+            if (list.size > 1) {
+                list.removeAt(1)
+            } else {
+                list.removeAt(0)
+            }
+        }
+        list.add(frame)
+        return list.size
     }
 
     /**
-     * Removes [sheet] when dismissed normally (e.g., via button click or programmatic dismiss).
+     * Pops the current top frame and returns the parent frame to reopen, or null if now empty.
      */
-    fun remove(owner: Owner, sheet: Sheet) {
-        val list = chains[owner] ?: return
-        list.remove(sheet)
+    fun popForBack(owner: Owner): MenuPageFrame? {
+        pendingActivityRestore.remove(owner)
+        val list = stacks[owner] ?: return null
+        if (list.isNotEmpty()) {
+            list.removeAt(list.lastIndex)
+        }
         if (list.isEmpty()) {
-            chains.remove(owner)
+            stacks.remove(owner)
+            return null
+        }
+        return list.last()
+    }
+
+    fun peekTop(owner: Owner): MenuPageFrame? = stacks[owner]?.lastOrNull()
+
+    fun depth(owner: Owner): Int = stacks[owner]?.size ?: 0
+
+    fun canGoBack(owner: Owner): Boolean = depth(owner) > 1
+
+    fun routeKeys(owner: Owner): List<String> = stacks[owner]?.map { it.routeKey } ?: emptyList()
+
+    fun clear(owner: Owner) {
+        stacks.remove(owner)
+        pendingActivityRestore.remove(owner)
+    }
+
+    fun markPendingActivityRestore(owner: Owner): Boolean {
+        val list = stacks[owner]
+        if (list.isNullOrEmpty()) return false
+        pendingActivityRestore.add(owner)
+        return true
+    }
+
+    fun isPendingActivityRestore(owner: Owner): Boolean = pendingActivityRestore.contains(owner)
+
+    fun clearPendingActivityRestore(owner: Owner, clearStack: Boolean = false) {
+        pendingActivityRestore.remove(owner)
+        if (clearStack) {
+            stacks.remove(owner)
         }
     }
 
     /**
-     * Pops and returns ALL open sheets in [owner]'s menu chain (LIFO order) so a single Back press
-     * at any depth closes the whole menu chain directly back to the underlying page.
+     * Enforces the no-ghost-stack invariant after a deferred `reopen()` callback completes:
+     * if no page dialog is active and no sub-Activity restore is pending, clears the stack.
      */
-    fun popAllForBack(owner: Owner): List<Sheet> {
-        val list = chains.remove(owner) ?: return emptyList()
-        return list.asReversed()
+    fun reconcileAfterReopen(owner: Owner, hasActivePage: Boolean) {
+        if (!hasActivePage && !pendingActivityRestore.contains(owner)) {
+            stacks.remove(owner)
+        }
     }
 
-    fun depth(owner: Owner): Int = chains[owner]?.size ?: 0
-
-    fun contains(owner: Owner, sheet: Sheet): Boolean = chains[owner]?.contains(sheet) == true
+    fun consumePendingActivityRestore(owner: Owner): MenuPageFrame? {
+        if (!pendingActivityRestore.remove(owner)) return null
+        val top = stacks[owner]?.lastOrNull()
+        if (top == null) {
+            stacks.remove(owner)
+        }
+        return top
+    }
 }
 
 /**

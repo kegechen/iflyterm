@@ -426,9 +426,21 @@ object MonitorSheetHelper {
         }
 
         // Header row
+        val hostActivity = context as? Activity
         val header = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+        }
+        if (hostActivity != null && GlobalMoreSheetHelper.willHaveBackParent(hostActivity, "monitor")) {
+            header.addView(
+                ThemeHelper.createHeaderBackButton(hostActivity) {
+                    GlobalMoreSheetHelper.navigateBack(hostActivity)
+                },
+                LinearLayout.LayoutParams((48 * dp).toInt(), (48 * dp).toInt()).apply {
+                    marginStart = (-10 * dp).toInt()
+                    marginEnd = (4 * dp).toInt()
+                }
+            )
         }
         val tvTitle = TextView(context).apply {
             text = if (hasSessionContext) "会话与任务监控" else "本机与远端构建监控"
@@ -451,6 +463,17 @@ object MonitorSheetHelper {
         }
         header.addView(tvTitle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         header.addView(btnRefresh, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (34 * dp).toInt()))
+        if (hostActivity != null) {
+            header.addView(
+                ThemeHelper.createHeaderCloseButton(hostActivity) {
+                    GlobalMoreSheetHelper.dismissAllMenuSheets(hostActivity)
+                },
+                LinearLayout.LayoutParams((48 * dp).toInt(), (48 * dp).toInt()).apply {
+                    marginStart = (4 * dp).toInt()
+                    marginEnd = (-10 * dp).toInt()
+                }
+            )
+        }
         root.addView(header)
 
         val tvStatus = TextView(context).apply {
@@ -800,7 +823,28 @@ object MonitorSheetHelper {
                 app.removeHostSwitchListener(switchListener)
             }
         }
-        if (ThemeHelper.safeShowSheet(context, dialog)) {
+        val shown = if (hostActivity != null) {
+            GlobalMoreSheetHelper.pushPageAndShow(
+                activity = hostActivity,
+                routeKey = "monitor",
+                dialog = dialog,
+                reopenSelf = {
+                    show(
+                        context = context,
+                        scope = scope,
+                        conversationId = conversationId,
+                        rootConversationId = rootConversationId,
+                        wtPid = wtPid,
+                        initialContext = initialContext,
+                        initialTab = activeTab,
+                        onSelectSession = onSelectSession
+                    )
+                }
+            )
+        } else {
+            ThemeHelper.safeShowSheet(context, dialog)
+        }
+        if (shown) {
             loadData(activeTab == TAB_TASKS, null, null)
         }
     }

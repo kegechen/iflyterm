@@ -2304,7 +2304,7 @@ class ChatActivity : AppCompatActivity() {
             return
         }
         val displayTitle = rootTitle.ifBlank { binding.tvChatTitle.text?.toString().orEmpty() }
-        runCatching { activeBtwSheet?.dismiss() }
+        activeBtwSheet = null
         var createdSheet: BottomSheetDialog? = null
         createdSheet = BtwSheetHelper.show(
             activity = this,
@@ -4135,7 +4135,7 @@ class ChatActivity : AppCompatActivity() {
         val curTitle = rootTitle.ifBlank { binding.tvChatTitle.text?.toString().orEmpty() }
         val curAlias = resolveCurrentSessionAlias()
         val targetSession = warmSession
-        runCatching { activeAliasSheet?.dismiss() }
+        activeAliasSheet = null
         var createdSheet: BottomSheetDialog? = null
         createdSheet = SessionAliasSheetHelper.show(
             activity = this,
@@ -5805,12 +5805,15 @@ class ChatActivity : AppCompatActivity() {
 
     private fun showManualDownloadDialog() {
         val dp = resources.displayMetrics.density
+        val showBack = GlobalMoreSheetHelper.willHaveBackParent(this, "manual_download")
         val (sheet, root) = ThemeHelper.createStyledSheet(this)
         root.addView(
             ThemeHelper.createSheetHeader(
-                this,
-                "浏览与下载电脑文件",
-                "输入路径或直接点击下方目录/文件快速定位"
+                context = this,
+                title = "浏览与下载电脑文件",
+                subtitle = "输入路径或直接点击下方目录/文件快速定位",
+                onBack = if (showBack) { { GlobalMoreSheetHelper.navigateBack(this) } } else null,
+                onClose = { GlobalMoreSheetHelper.dismissAllMenuSheets(this) }
             )
         )
 
@@ -5902,7 +5905,12 @@ class ChatActivity : AppCompatActivity() {
             completer.dispose()
             hideKeyboard()
         }
-        ThemeHelper.safeShowSheet(this, sheet)
+        GlobalMoreSheetHelper.pushPageAndShow(
+            activity = this,
+            routeKey = "manual_download",
+            dialog = sheet,
+            reopenSelf = { showManualDownloadDialog() }
+        )
     }
 
     private fun formatDisplayPath(raw: String): String {
@@ -8119,7 +8127,7 @@ class ChatActivity : AppCompatActivity() {
             Toast.makeText(this, "当前会话尚未就绪", Toast.LENGTH_SHORT).show()
             return
         }
-        runCatching { activeSessionFilesSheet?.dismiss() }
+        activeSessionFilesSheet = null
         activeSessionFilesSheet = SessionFilesSheetHelper.show(
             activity = this,
             hostTag = HostTag(boundHostId, boundEpoch),
@@ -8300,7 +8308,7 @@ class ChatActivity : AppCompatActivity() {
         val displayTitle = rootTitle.ifBlank { binding.tvChatTitle.text?.toString().orEmpty() }
         val cliProvider = resolveCurrentCliProvider()
         val existingRole = resolveCurrentSessionRole()
-        runCatching { activeRoleSheet?.dismiss() }
+        activeRoleSheet = null
         activeRoleSheet = SessionRoleSheetHelper.show(
             activity = this,
             scope = scope,
@@ -10550,7 +10558,10 @@ class ChatActivity : AppCompatActivity() {
             pageSubtitle = subtitle,
             pageGroups = groups,
             includeDownloadsShortcut = false,
-            collapseSystemSettings = true
+            collapseSystemSettings = true,
+            routeKey = "more_chat",
+            isRoot = true,
+            reopenProvider = { showControlsMenu() }
         )
     }
 }

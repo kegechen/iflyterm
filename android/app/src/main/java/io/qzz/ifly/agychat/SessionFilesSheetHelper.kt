@@ -232,6 +232,18 @@ object SessionFilesSheetHelper {
             addView(tvHeaderTitle)
             addView(tvHeaderCount)
         }
+        if (GlobalMoreSheetHelper.willHaveBackParent(activity, "session_files")) {
+            headerRow.addView(
+                ThemeHelper.createHeaderBackButton(activity) {
+                    hideIme(root)
+                    GlobalMoreSheetHelper.navigateBack(activity)
+                },
+                LinearLayout.LayoutParams(px(48), px(48)).apply {
+                    marginStart = px(-10)
+                    marginEnd = px(4)
+                }
+            )
+        }
         headerRow.addView(titleWrap, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
         val btnRefresh = ImageView(activity).apply {
@@ -247,7 +259,7 @@ object SessionFilesSheetHelper {
         headerRow.addView(btnRefresh, LinearLayout.LayoutParams(px(44), px(44)))
 
         val btnClose = TextView(activity).apply {
-            text = "✕"
+            text = "✕\uFE0E"
             textSize = 15f
             setTextColor(colorOf(R.color.text_secondary))
             gravity = Gravity.CENTER
@@ -257,7 +269,7 @@ object SessionFilesSheetHelper {
             isFocusable = true
             setOnClickListener {
                 hideIme(root)
-                sheet.dismiss()
+                GlobalMoreSheetHelper.dismissAllMenuSheets(activity)
             }
         }
         headerRow.addView(btnClose, LinearLayout.LayoutParams(px(48), px(48)))
@@ -1379,7 +1391,23 @@ object SessionFilesSheetHelper {
                 }
             }
         }
-        if (!ThemeHelper.safeShowSheet(activity, sheet)) {
+        if (!GlobalMoreSheetHelper.pushPageAndShow(
+                activity = activity,
+                routeKey = "session_files",
+                dialog = sheet,
+                reopenSelf = {
+                    show(
+                        activity = activity,
+                        hostTag = hostTag,
+                        conversationId = conversationId,
+                        wtPid = wtPid,
+                        onOpenFile = onOpenFile,
+                        onOpenImageGallery = onOpenImageGallery,
+                        onLocateMessage = onLocateMessage
+                    )
+                }
+            )
+        ) {
             cleanup()
             return null
         }

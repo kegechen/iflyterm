@@ -284,8 +284,28 @@ object SessionRoleSheetHelper {
             maxWidth = (132 * dp).toInt()
             setPadding((8 * dp).toInt(), (3 * dp).toInt(), (8 * dp).toInt(), (3 * dp).toInt())
         }
+        if (GlobalMoreSheetHelper.willHaveBackParent(activity, "session_role")) {
+            headerTop.addView(
+                ThemeHelper.createHeaderBackButton(activity) {
+                    GlobalMoreSheetHelper.navigateBack(activity)
+                },
+                LinearLayout.LayoutParams((48 * dp).toInt(), (48 * dp).toInt()).apply {
+                    marginStart = (-10 * dp).toInt()
+                    marginEnd = (4 * dp).toInt()
+                }
+            )
+        }
         headerTop.addView(tvTitle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         headerTop.addView(tvPreviewBadge)
+        headerTop.addView(
+            ThemeHelper.createHeaderCloseButton(activity) {
+                GlobalMoreSheetHelper.dismissAllMenuSheets(activity)
+            },
+            LinearLayout.LayoutParams((48 * dp).toInt(), (48 * dp).toInt()).apply {
+                marginStart = (4 * dp).toInt()
+                marginEnd = (-10 * dp).toInt()
+            }
+        )
         headerWrap.addView(headerTop)
 
         val shortCode = UiFormatHelper.shortSessionCode(cleanConvId)
@@ -1370,7 +1390,23 @@ object SessionRoleSheetHelper {
 
         sheet.setContentView(root)
         sheet.setOnDismissListener { cleanup() }
-        val shown = runCatching { sheet.show() }.isSuccess
+        val shown = GlobalMoreSheetHelper.pushPageAndShow(
+            activity = activity,
+            routeKey = "session_role",
+            dialog = sheet,
+            reopenSelf = {
+                show(
+                    activity = activity,
+                    scope = scope,
+                    conversationId = conversationId,
+                    wtPid = wtPid,
+                    sessionTitle = sessionTitle,
+                    cliProvider = cliProvider,
+                    currentRole = currentRole,
+                    onRoleSaved = onRoleSaved
+                )
+            }
+        )
         if (!shown) {
             cleanup()
             return null

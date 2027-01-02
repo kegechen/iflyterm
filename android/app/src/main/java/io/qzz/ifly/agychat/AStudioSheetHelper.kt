@@ -66,13 +66,16 @@ object AStudioSheetHelper {
         val app = AgyChatApp.instance
         val sheetTag = app.currentHostTag()
         val dp = activity.resources.displayMetrics.density
+        val showBack = GlobalMoreSheetHelper.willHaveBackParent(activity, "astudio_config")
         val (sheet, root) = ThemeHelper.createStyledSheet(activity)
 
         root.addView(
             ThemeHelper.createSheetHeader(
-                activity,
-                "AStudio 远程控制",
-                "扫码登录、设备切换与本机状态"
+                context = activity,
+                title = "AStudio 远程控制",
+                subtitle = "扫码登录、设备切换与本机状态",
+                onBack = if (showBack) { { GlobalMoreSheetHelper.navigateBack(activity) } } else null,
+                onClose = { GlobalMoreSheetHelper.dismissAllMenuSheets(activity) }
             )
         )
 
@@ -695,7 +698,7 @@ object AStudioSheetHelper {
                         }
                     }
                 )
-                GlobalMoreSheetHelper.registerMenuChainSheet(activity, confirmDlg, replacePrevious = false)
+                GlobalMoreSheetHelper.showOverlaySheet(activity, confirmDlg)
             }
             contentBox.addView(
                 btnLogout,
@@ -760,7 +763,13 @@ object AStudioSheetHelper {
             cancelAction()
             activeJob?.cancel()
         }
-        if (GlobalMoreSheetHelper.safeShowMenuChainSheet(activity, sheet, replacePrevious = true)) {
+        if (GlobalMoreSheetHelper.pushPageAndShow(
+                activity = activity,
+                routeKey = "astudio_config",
+                dialog = sheet,
+                reopenSelf = { showConfigSheet(activity, scope, onStatusChanged, onAuthenticated, onOpenNewAStudio) }
+            )
+        ) {
             loadAndRender(false)
         }
     }
@@ -775,13 +784,16 @@ object AStudioSheetHelper {
         val app = AgyChatApp.instance
         val sheetTag = app.currentHostTag()
         val dp = activity.resources.displayMetrics.density
+        val showBack = GlobalMoreSheetHelper.willHaveBackParent(activity, "astudio_model")
         val (sheet, root) = ThemeHelper.createStyledSheet(activity)
 
         root.addView(
             ThemeHelper.createSheetHeader(
-                activity,
-                "切换 AStudio 模型与权限",
-                sessionTitle.ifBlank { "按需为当前会话指定模型、推理强度与权限" }
+                context = activity,
+                title = "切换 AStudio 模型与权限",
+                subtitle = sessionTitle.ifBlank { "按需为当前会话指定模型、推理强度与权限" },
+                onBack = if (showBack) { { GlobalMoreSheetHelper.navigateBack(activity) } } else null,
+                onClose = { GlobalMoreSheetHelper.dismissAllMenuSheets(activity) }
             )
         )
 
@@ -1038,7 +1050,12 @@ object AStudioSheetHelper {
             loadJob?.cancel()
             applyJob?.cancel()
         }
-        ThemeHelper.safeShowSheet(activity, sheet)
+        GlobalMoreSheetHelper.pushPageAndShow(
+            activity = activity,
+            routeKey = "astudio_model",
+            dialog = sheet,
+            reopenSelf = { showModelSheet(activity, scope, conversationId, sessionTitle, onUpdated) }
+        )
     }
 
     private fun decodeBase64DataUrl(dataUrl: String): Bitmap? {

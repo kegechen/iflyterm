@@ -7,6 +7,7 @@ import io.qzz.ifly.agychat.data.SessionRoleSummary
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -165,40 +166,206 @@ class ChatUxPolishLogicTest {
     }
 
     // =========================================================================
-    // 3. "更多" menu chain single-Back dismissal tracker
+    // 3. "更多" multi-level MenuBackStack state machine (REQ-3e11-592 / 605)
     // =========================================================================
 
     @Test
-    fun menuSheetChain_replaceAndSingleBackPopAllAndOwnerIsolation() {
-        val chain = MenuSheetChain<String, String>()
+    fun menuBackStack_multiLevelPushPopAndWillHaveBackParent() {
+        val stack = MenuBackStack<String>()
+        val reopened = mutableListOf<String>()
 
-        // Open root "更多" sheet
-        assertTrue(chain.push("Main", "more", replacePrevious = true).isEmpty())
-        assertEquals(1, chain.depth("Main"))
+        // Empty stack: opening root or direct standalone page has no back parent
+        assertFalse(stack.canGoBack("Chat"))
+        assertFalse(stack.willHaveBackParent("Chat", "more_chat", isRoot = true))
+        assertFalse(stack.willHaveBackParent("Chat", "sound_settings", isRoot = false))
 
-        // Navigating to a sub-page replaces previous sheet so only 1 layer remains
-        assertEquals(listOf("more"), chain.push("Main", "sound", replacePrevious = true))
-        assertEquals(1, chain.depth("Main"))
-        assertTrue(chain.contains("Main", "sound"))
+        // 4-level flow: more_chat -> more_global_settings -> sound_settings -> sound_registry_store
+        assertEquals(1, stack.pushPage("Chat", MenuPageFrame("more_chat") { reopened.add("more_chat") }, isRoot = true))
+        assertFalse(stack.canGoBack("Chat"))
+        assertTrue(stack.willHaveBackParent("Chat", "more_global_settings"))
+        assertFalse(stack.willHaveBackParent("Chat", "more_chat", isRoot = false))
 
-        // Temporary confirm overlay stacks on top without closing parent until Back
-        assertTrue(chain.push("Main", "confirm_del", replacePrevious = false).isEmpty())
-        assertEquals(2, chain.depth("Main"))
+        assertEquals(2, stack.pushPage("Chat", MenuPageFrame("more_global_settings") { reopened.add("more_global_settings") }))
+        assertTrue(stack.canGoBack("Chat"))
+        assertTrue(stack.willHaveBackParent("Chat", "sound_settings"))
 
-        // Another activity's chain stays completely isolated
-        chain.push("Chat", "chat_more", replacePrevious = true)
-        assertEquals(1, chain.depth("Chat"))
+        assertEquals(3, stack.pushPage("Chat", MenuPageFrame("sound_settings") { reopened.add("sound_settings") }))
+        assertEquals(4, stack.pushPage("Chat", MenuPageFrame("sound_registry_store") { reopened.add("sound_registry_store") }))
+        assertEquals(
+            listOf("more_chat", "more_global_settings", "sound_settings", "sound_registry_store"),
+            stack.routeKeys("Chat")
+        )
 
-        // Single Back on "Main" pops the entire chain LIFO
-        assertEquals(listOf("confirm_del", "sound"), chain.popAllForBack("Main"))
-        assertEquals(0, chain.depth("Main"))
-        assertEquals(1, chain.depth("Chat"))
+        // Step-by-step Back pops one level at a time down to root, then closes completely
+        val p1 = stack.popForBack("Chat")
+        assertEquals("sound_settings", p1?.routeKey)
+        assertTrue(stack.willHaveBackParent("Chat", "sound_settings")) // index 2 > 0 -> keep ←
+        p1?.reopen?.invoke()
 
-        // Normal button dismiss removes only that sheet
-        chain.push("Chat", "picker", replacePrevious = false)
-        chain.remove("Chat", "picker")
-        assertEquals(1, chain.depth("Chat"))
-        assertTrue(chain.contains("Chat", "chat_more"))
+        val p2 = stack.popForBack("Chat")
+        assertEquals("more_global_settings", p2?.routeKey)
+        assertTrue(stack.willHaveBackParent("Chat", "more_global_settings")) // index 1 > 0 -> keep ←
+        p2?.reopen?.invoke()
+
+        val p3 = stack.popForBack("Chat")
+        assertEquals("more_chat", p3?.routeKey)
+        assertFalse(stack.willHaveBackParent("Chat", "more_chat", isRoot = true)) // root -> hide ←
+        assertFalse(stack.willHaveBackParent("Chat", "more_chat", isRoot = false)) // index 0 -> hide ←
+        p3?.reopen?.invoke()
+
+        assertNull(stack.popForBack("Chat"))
+        assertEquals(0, stack.depth("Chat"))
+        assertNull(stack.peekTop("Chat"))
+        assertEquals(listOf("sound_settings", "more_global_settings", "more_chat"), reopened)
+    }
+
+    @Test
+    fun menuBackStack_clearTopPreventsMutualJumpLoopsAndReplacesClosure() {
+        val stack = MenuBackStack<String>()
+        var version = 0
+
+        // Mutual jump: more_main -> host_manager(v1) -> host_editor -> host_manager(v2)
+        stack.pushPage("Main", MenuPageFrame("more_main") {}, isRoot = true)
+        stack.pushPage("Main", MenuPageFrame("host_manager") { version = 1 })
+        stack.pushPage("Main", MenuPageFrame("host_editor") {})
+        assertEquals(3, stack.depth("Main"))
+
+        // Re-entering host_manager truncates back to index 1 (CLEAR_TOP) and updates reopen closure
+        assertEquals(2, stack.pushPage("Main", MenuPageFrame("host_manager") { version = 2 }))
+        assertEquals(listOf("more_main", "host_manager"), stack.routeKeys("Main"))
+        stack.peekTop("Main")?.reopen?.invoke()
+        assertEquals(2, version)
+
+        // Back from host_manager goes directly to more_main (no ping-pong loop)
+        assertEquals("more_main", stack.popForBack("Main")?.routeKey)
+        assertNull(stack.popForBack("Main"))
+    }
+
+    @Test
+    fun menuBackStack_enforcesMaxDepthPreservingRootFrame() {
+        val stack = MenuBackStack<String>(maxDepth = 4)
+        assertEquals(6, MenuBackStack.MAX_DEPTH)
+
+        stack.pushPage("Main", MenuPageFrame("more_main") {}, isRoot = true)
+        stack.pushPage("Main", MenuPageFrame("p1") {})
+        stack.pushPage("Main", MenuPageFrame("p2") {})
+        stack.pushPage("Main", MenuPageFrame("p3") {})
+        assertEquals(listOf("more_main", "p1", "p2", "p3"), stack.routeKeys("Main"))
+
+        // Exceeding maxDepth drops oldest intermediate (index 1 = "p1") while preserving root ("more_main")
+        assertEquals(4, stack.pushPage("Main", MenuPageFrame("p4") {}))
+        assertEquals(listOf("more_main", "p2", "p3", "p4"), stack.routeKeys("Main"))
+
+        assertEquals(4, stack.pushPage("Main", MenuPageFrame("p5") {}))
+        assertEquals(listOf("more_main", "p3", "p4", "p5"), stack.routeKeys("Main"))
+
+        // isRoot = true resets entire deep stack cleanly
+        assertEquals(1, stack.pushPage("Main", MenuPageFrame("more_main_fresh") {}, isRoot = true))
+        assertEquals(listOf("more_main_fresh"), stack.routeKeys("Main"))
+    }
+
+    @Test
+    fun menuBackStack_pendingActivityRestoreIsOneShotCancellableAndIsolated() {
+        val stack = MenuBackStack<String>()
+
+        // Launching sub-Activity when no menu stack is active must NOT arm restore
+        assertFalse(stack.markPendingActivityRestore("Main"))
+        assertFalse(stack.isPendingActivityRestore("Main"))
+        assertNull(stack.consumePendingActivityRestore("Main"))
+
+        // Launching sub-Activity from active stack arms one-shot restore of top frame
+        stack.pushPage("Main", MenuPageFrame("more_main") {}, isRoot = true)
+        stack.pushPage("Main", MenuPageFrame("host_manager") {})
+        assertTrue(stack.markPendingActivityRestore("Main"))
+        assertTrue(stack.isPendingActivityRestore("Main"))
+
+        // Owner isolation: Chat remains unaffected
+        stack.pushPage("Chat", MenuPageFrame("more_chat") {}, isRoot = true)
+        assertFalse(stack.isPendingActivityRestore("Chat"))
+        assertNull(stack.consumePendingActivityRestore("Chat"))
+
+        // First onResume consumes restore flag and returns top frame while keeping full stack intact
+        val restored = stack.consumePendingActivityRestore("Main")
+        assertEquals("host_manager", restored?.routeKey)
+        assertFalse(stack.isPendingActivityRestore("Main"))
+        assertEquals(listOf("more_main", "host_manager"), stack.routeKeys("Main"))
+
+        // Second onResume MUST NOT re-trigger restore (no infinite reopen loop)
+        assertNull(stack.consumePendingActivityRestore("Main"))
+
+        // Cancelling pending restore (e.g. QR scan succeeded) suppresses restore on next resume
+        assertTrue(stack.markPendingActivityRestore("Main"))
+        stack.clearPendingActivityRestore("Main")
+        assertFalse(stack.isPendingActivityRestore("Main"))
+        assertNull(stack.consumePendingActivityRestore("Main"))
+
+        // Dismiss-all / clear wipes both stack and any pending activity restore without touching other owners
+        assertTrue(stack.markPendingActivityRestore("Main"))
+        stack.clear("Main")
+        assertEquals(0, stack.depth("Main"))
+        assertFalse(stack.isPendingActivityRestore("Main"))
+        assertNull(stack.consumePendingActivityRestore("Main"))
+        assertEquals(1, stack.depth("Chat"))
+    }
+
+    @Test
+    fun menuBackStack_standaloneEntryCanPushSubPageAndReturnWithoutRootArrow() {
+        val stack = MenuBackStack<String>()
+
+        // Direct external entry (e.g. from chat toolbar, not from More): depth = 1, no ←
+        assertFalse(stack.willHaveBackParent("Chat", "fed_exposure"))
+        assertEquals(1, stack.pushPage("Chat", MenuPageFrame("fed_exposure") {}))
+        assertFalse(stack.canGoBack("Chat"))
+
+        // Navigating to child sheet from standalone entry shows ← (depth = 2)
+        assertTrue(stack.willHaveBackParent("Chat", "fed_hub"))
+        assertEquals(2, stack.pushPage("Chat", MenuPageFrame("fed_hub") {}))
+        assertTrue(stack.canGoBack("Chat"))
+
+        // Back returns to standalone parent, which still has no ← (index 0)
+        assertEquals("fed_exposure", stack.popForBack("Chat")?.routeKey)
+        assertFalse(stack.willHaveBackParent("Chat", "fed_exposure"))
+        assertFalse(stack.canGoBack("Chat"))
+        assertNull(stack.popForBack("Chat"))
+    }
+
+    @Test
+    fun menuBackStack_noGhostStackAfterCancelOrEarlyReturnReopen() {
+        val stack = MenuBackStack<String>()
+
+        // 1. Cancelling pending restore when no active page is displayed clears the suspended stack
+        stack.pushPage("Main", MenuPageFrame("more_main") {}, isRoot = true)
+        stack.pushPage("Main", MenuPageFrame("host_manager") {})
+        assertTrue(stack.markPendingActivityRestore("Main"))
+        stack.clearPendingActivityRestore("Main", clearStack = true)
+        assertFalse(stack.isPendingActivityRestore("Main"))
+        assertEquals(0, stack.depth("Main"))
+        assertNull(stack.consumePendingActivityRestore("Main"))
+
+        // 2. Cancelling pending restore while an active page IS still showing preserves the stack
+        stack.pushPage("Main", MenuPageFrame("more_main") {}, isRoot = true)
+        assertTrue(stack.markPendingActivityRestore("Main"))
+        stack.clearPendingActivityRestore("Main", clearStack = false)
+        assertFalse(stack.isPendingActivityRestore("Main"))
+        assertEquals(1, stack.depth("Main"))
+
+        // 3. After deferred reopen(), if reopen returned early without showing a page (and no
+        //    activity restore is pending), reconcileAfterReopen wipes any ghost stack
+        stack.pushPage("Main", MenuPageFrame("host_editor") {})
+        assertEquals("more_main", stack.popForBack("Main")?.routeKey)
+        stack.reconcileAfterReopen("Main", hasActivePage = true)
+        assertEquals(1, stack.depth("Main"))
+
+        stack.reconcileAfterReopen("Main", hasActivePage = false)
+        assertEquals(0, stack.depth("Main"))
+        assertFalse(stack.willHaveBackParent("Main", "host_editor"))
+
+        // 4. reconcileAfterReopen does NOT clear when a new sub-Activity restore was armed inside reopen
+        stack.pushPage("Main", MenuPageFrame("more_main") {}, isRoot = true)
+        assertTrue(stack.markPendingActivityRestore("Main"))
+        stack.reconcileAfterReopen("Main", hasActivePage = false)
+        assertEquals(1, stack.depth("Main"))
+        assertTrue(stack.isPendingActivityRestore("Main"))
     }
 
     // =========================================================================

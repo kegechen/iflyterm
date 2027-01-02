@@ -97,11 +97,22 @@ object SessionAliasSheetHelper {
                 app.currentHostEpoch() == reqEpoch
         }
 
-        // Top header row: "名称与别名" + circular close button
+        // Top header row: optional ← + "名称与别名" + 48dp close button
         val headerRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, 0, 0, (10 * dp).toInt())
+        }
+        if (GlobalMoreSheetHelper.willHaveBackParent(activity, "session_alias")) {
+            headerRow.addView(
+                ThemeHelper.createHeaderBackButton(activity) {
+                    GlobalMoreSheetHelper.navigateBack(activity)
+                },
+                LinearLayout.LayoutParams((48 * dp).toInt(), (48 * dp).toInt()).apply {
+                    marginStart = (-10 * dp).toInt()
+                    marginEnd = (4 * dp).toInt()
+                }
+            )
         }
         headerRow.addView(
             TextView(activity).apply {
@@ -112,22 +123,15 @@ object SessionAliasSheetHelper {
             },
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         )
-        val btnClose = TextView(activity).apply {
-            text = "×"
-            textSize = 18f
-            gravity = Gravity.CENTER
-            setTextColor(ContextCompat.getColor(activity, R.color.text_secondary))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(ContextCompat.getColor(activity, R.color.bg_input))
+        headerRow.addView(
+            ThemeHelper.createHeaderCloseButton(activity) {
+                GlobalMoreSheetHelper.dismissAllMenuSheets(activity)
+            },
+            LinearLayout.LayoutParams((48 * dp).toInt(), (48 * dp).toInt()).apply {
+                marginStart = (4 * dp).toInt()
+                marginEnd = (-10 * dp).toInt()
             }
-            isClickable = true
-            isFocusable = true
-            contentDescription = "关闭"
-            setOnClickListener { dialog.dismiss() }
-        }
-        val closeSize = (30 * dp).toInt()
-        headerRow.addView(btnClose, LinearLayout.LayoutParams(closeSize, closeSize))
+        )
         root.addView(headerRow)
 
         val scrollContent = LinearLayout(activity).apply {
@@ -774,7 +778,26 @@ object SessionAliasSheetHelper {
 
         dialog.setOnDismissListener { cleanup() }
         dialog.setContentView(root)
-        runCatching { dialog.show() }.onFailure {
+        val shown = GlobalMoreSheetHelper.pushPageAndShow(
+            activity = activity,
+            routeKey = "session_alias",
+            dialog = dialog,
+            reopenSelf = {
+                show(
+                    activity = activity,
+                    scope = scope,
+                    conversationId = conversationId,
+                    wtPid = wtPid,
+                    currentTitle = initialTitle,
+                    currentAlias = initialAlias,
+                    focusAlias = false,
+                    onAliasChanged = onAliasChanged,
+                    onTitleChanged = onTitleChanged,
+                    onDismiss = onDismiss
+                )
+            }
+        )
+        if (!shown) {
             cleanup()
             return null
         }
