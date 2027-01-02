@@ -51,7 +51,7 @@ enum class AgentProtocolKind(val priority: Int) {
         fun fromWire(raw: String?): AgentProtocolKind = when (raw?.trim()?.uppercase(Locale.US)) {
             "ROUNDTABLE" -> ROUNDTABLE
             "DONE" -> DONE
-            "PROGRESS" -> PROGRESS
+            "PROGRESS", "PROG" -> PROGRESS
             "ACK" -> ACK
             "PING" -> PING
             "NOTE" -> NOTE
@@ -233,13 +233,21 @@ data class AgentProtocolMessageInput(
     val text: String,
     val isVoice: Boolean = false,
     val hasImages: Boolean = false,
+    val hasAttachments: Boolean = false,
     val hasQuote: Boolean = false,
+    val status: String = "",
+    val isStreaming: Boolean = false,
     val roundtableMeta: RoundtableChatMeta? = null
 )
 
 data class AgentProtocolParseContext(
     val selfShortCode: String = "",
     val aliasMap: Map<String, String> = emptyMap()
+)
+
+data class AssistantProtocolRenderDecision(
+    val parsed: ParsedAgentProtocolMessage?,
+    val preserveThinkingAboveCard: Boolean
 )
 
 data class ParsedAgentProtocolMessage(
@@ -267,7 +275,10 @@ data class ParsedAgentProtocolMessage(
     val roundtablePhaseLabel: String = "",
     val roundtableDirectionLabel: String = "",
     val roundtableSeatId: String = "",
-    val collapsedByDefault: Boolean = true
+    val collapsedByDefault: Boolean = true,
+    val isOutboundReceipt: Boolean = false,
+    val direction: String = "",
+    val peerAlias: String = ""
 )
 
 object AgentProtocolParser {
@@ -278,8 +289,35 @@ object AgentProtocolParser {
         """^\[\s*(?:(ACK|DONE|PING|PROGRESS|NOTE)\s+)?(REQ-[A-Za-z0-9][A-Za-z0-9_-]{1,59})(?:\s+(@[^\]\r\n]{1,64}))?\s*\]""",
         RegexOption.IGNORE_CASE
     )
-    private val PLACEHOLDER_REQ_RE = Regex("""^REQ-(?:XXXX|0000(?:-00)?$)""", RegexOption.IGNORE_CASE)
+    private val PLACEHOLDER_REQ_RE = Regex("""^REQ-(?:XXXX|0000)(?:-|$)""", RegexOption.IGNORE_CASE)
     private val REQ_SHORT_CODE_RE = Regex("""^REQ-([A-Za-z0-9]{4})(?:-|$)""", RegexOption.IGNORE_CASE)
+
+    // Assistant outbound procedural receipt matchers (REQ-3e11-635: strictly linear, bounded to head 120 chars, zero ReDoS)
+    private val ASSISTANT_STRICT_HEAD_TAG_RE = Regex(
+        """^\[\s*(ACK|PROGRESS|PROG|PING|NOTE)\s+(REQ-[A-Za-z0-9][A-Za-z0-9_-]{1,59})(?:\s+(@[^\]\r\n]{1,64}))?\s*\]""",
+        RegexOption.IGNORE_CASE
+    )
+    private val ASSISTANT_INLINE_ACTION_TAG_RE = Regex(
+        """\[\s*(ACK|PROGRESS|PROG|PING|NOTE)\s+(REQ-[A-Za-z0-9][A-Za-z0-9_-]{1,59})(?:\s+(@[^\]\r\n]{1,64}))?\s*\]""",
+        RegexOption.IGNORE_CASE
+    )
+    private val ASSISTANT_DONE_TAG_GUARD_RE = Regex("""\[\s*DONE\s+REQ-[A-Za-z0-9]""", RegexOption.IGNORE_CASE)
+    private val ASSISTANT_OUTBOUND_INTENT_A_RE = Regex(
+        """^(?:已|刚已|现已|刚才已|已完成并|已经)?(?:向|给|对|回复|回传|发给|发送给|发出|同步给|通知|回执给|转发给)"""
+    )
+    private val ASSISTANT_OUTBOUND_INTENT_B_RE = Regex(
+        """^(?:已收到|收到)[^。\n]{0,20}(?:并|，|,)?(?:已)?(?:向|给|回|发)"""
+    )
+    private val ASSISTANT_OUTBOUND_VERB_RE = Regex(
+        """(?:发出|发送|回复|回传|回执|同步|追问|催办|告知|送达|投递)"""
+    )
+    private val ASSISTANT_TARGET_ALIAS_RE = Regex(
+        """(?:向|给|对|回复|回传|发给|发送给|同步给|通知|回执给|转发给)\s*(@[^\s()\[\],，。；：!?！？`*_<>'"]{1,24})"""
+    )
+    private val ASSISTANT_TARGET_SHORT_RE = Regex("""\(\s*#([A-Za-z0-9]{4})\s*\)""")
+    private val ASSISTANT_INLINE_SHELL_RE = Regex("""`|\*\*|__""")
+    private val ASSISTANT_CLEAN_MENTION_RE = Regex("""[`*_<>'"]""")
+    private val ASSISTANT_AFTER_TAG_TRIM_RE = Regex("""^[，,。：:\s\-—]+""")
     private val ALIAS_MAPPING_LINE_RE = Regex("""^\[iFlyTerm\s*别名映射:\s*([^\r\n\]]+)\]$""")
     private val ALIAS_PAIR_RE = Regex("""@([^\s=<>()\[\];,]+)\s*=>\s*#([A-Za-z0-9]{4})""")
     private val REPLY_GUIDE_HEADER_RE = Regex("""^\[iFlyTerm\s*协同回信指引\]""")
@@ -498,6 +536,231 @@ object AgentProtocolParser {
             AgentProtocolThemeKey.PROGRESS -> if (hasSender) "收到来自 $senderAlias 的进展同步" else "收到 Agent 进展同步"
             AgentProtocolThemeKey.ROUNDTABLE -> "圆桌会议"
         }
+    }
+
+    private data class OutboundReceiptMeta(
+        val themeKey: AgentProtocolThemeKey,
+        val badgeLabel: String,
+        val title: String
+    )
+
+    private fun buildOutboundReceiptMeta(kind: AgentProtocolKind, peerAlias: String): OutboundReceiptMeta {
+        val hasPeer = peerAlias.isNotEmpty()
+        return when (kind) {
+            AgentProtocolKind.ACK -> OutboundReceiptMeta(
+                themeKey = AgentProtocolThemeKey.ACK,
+                badgeLabel = "已回执",
+                title = if (hasPeer) "已向 $peerAlias 回复确认" else "已发出协同回执"
+            )
+            AgentProtocolKind.PING -> OutboundReceiptMeta(
+                themeKey = AgentProtocolThemeKey.PING,
+                badgeLabel = "催办",
+                title = if (hasPeer) "已向 $peerAlias 发送催办" else "已发出进度催办"
+            )
+            AgentProtocolKind.NOTE -> OutboundReceiptMeta(
+                themeKey = AgentProtocolThemeKey.PROGRESS,
+                badgeLabel = "说明",
+                title = if (hasPeer) "已向 $peerAlias 发送协同说明" else "已发出协同说明"
+            )
+            else -> OutboundReceiptMeta(
+                themeKey = AgentProtocolThemeKey.PROGRESS,
+                badgeLabel = "进展",
+                title = if (hasPeer) "已向 $peerAlias 同步进展" else "已发出进展同步"
+            )
+        }
+    }
+
+    private fun resolveOutboundPeerAlias(
+        probeSentence: String,
+        tagMention: String,
+        reqId: String,
+        selfShortCode: String,
+        aliasMap: Map<String, String>
+    ): String {
+        val selfShort = normalizeShortCode(selfShortCode)
+
+        // Priority 1: Explicit `@alias` immediately following outbound preposition/verb in head sentence
+        val aliasM = ASSISTANT_TARGET_ALIAS_RE.find(probeSentence)
+        if (aliasM != null) {
+            val found = aliasM.groupValues.getOrNull(1).orEmpty()
+            if (found.isNotEmpty()) return found
+        }
+        if (tagMention.startsWith("@")) {
+            val cleanTagMention = ASSISTANT_CLEAN_MENTION_RE.replace(tagMention, "").trim()
+            if (cleanTagMention.length > 1) return cleanTagMention
+        }
+
+        // Priority 2: `(#xxxx)` short code in head sentence resolved via aliasMap (excluding selfShortCode)
+        val shortM = ASSISTANT_TARGET_SHORT_RE.find(probeSentence)
+        if (shortM != null) {
+            val code = normalizeShortCode(shortM.groupValues.getOrNull(1))
+            if (code.isNotEmpty() && code != selfShort) {
+                aliasMap[code]?.let { return it }
+            }
+        }
+
+        // Priority 3: `REQ-<4-char>` short code resolved via aliasMap (excluding selfShortCode)
+        val reqShortM = REQ_SHORT_CODE_RE.find(reqId)
+        if (reqShortM != null) {
+            val reqShort = normalizeShortCode(reqShortM.groupValues.getOrNull(1))
+            if (reqShort.isNotEmpty() && reqShort != selfShort) {
+                aliasMap[reqShort]?.let { return it }
+            }
+        }
+
+        // Priority 4: Unknown -> empty string (fallback generic title)
+        return ""
+    }
+
+    private fun parseAssistantOutboundReceipt(
+        rawText: String,
+        selfShortCode: String,
+        aliasMap: Map<String, String>
+    ): ParsedAgentProtocolMessage? {
+        if (rawText.isBlank()) return null
+        val normalized = rawText.replace("\r\n", "\n").replace("\r", "\n")
+        val trimmedHead = normalized.removePrefix("\uFEFF").trimStart()
+        if (trimmedHead.isEmpty()) return null
+
+        val nlIdx = trimmedHead.indexOf('\n')
+        val rawFirstLine = (if (nlIdx >= 0) trimmedHead.substring(0, nlIdx) else trimmedHead).trim()
+        if (
+            rawFirstLine.isEmpty() ||
+            rawFirstLine.startsWith("```") ||
+            rawFirstLine.startsWith("~~~") ||
+            rawFirstLine.startsWith(">") ||
+            rawFirstLine.startsWith("[引用消息")
+        ) {
+            return null
+        }
+
+        // Inline Markdown shell-stripping probe (only for matching/extraction; rawText stays untouched for expansion)
+        val head120 = rawFirstLine.take(120)
+        val strippedHead = ASSISTANT_INLINE_SHELL_RE.replace(head120, "").trim()
+        if (strippedHead.isEmpty()) return null
+
+        // Hard redline: NEVER fold DONE verdicts even if another tag co-occurs in the same head sentence
+        val firstSentence = strippedHead.substringBefore('。')
+        if (ASSISTANT_DONE_TAG_GUARD_RE.containsMatchIn(firstSentence)) return null
+
+        var match: MatchResult? = null
+        var matchEnd = 0
+
+        // Path A: Strict head tag (`[ACK|PROGRESS|PROG|PING|NOTE REQ-...]`)
+        val strictM = ASSISTANT_STRICT_HEAD_TAG_RE.find(strippedHead)
+        if (strictM != null) {
+            match = strictM
+            matchEnd = strictM.range.last + 1
+        } else {
+            // Path B: Natural-language outbound receipt sentence in first line (head 120 chars, first sentence)
+            val head24 = firstSentence.take(24)
+            val hasIntent = ASSISTANT_OUTBOUND_INTENT_A_RE.containsMatchIn(head24) ||
+                ASSISTANT_OUTBOUND_INTENT_B_RE.containsMatchIn(firstSentence.take(40))
+            if (hasIntent && ASSISTANT_OUTBOUND_VERB_RE.containsMatchIn(firstSentence)) {
+                val inlineM = ASSISTANT_INLINE_ACTION_TAG_RE.find(firstSentence)
+                if (inlineM != null) {
+                    match = inlineM
+                    matchEnd = inlineM.range.last + 1
+                }
+            }
+        }
+
+        val matched = match ?: return null
+        val rawKind = matched.groupValues.getOrNull(1).orEmpty().uppercase(Locale.US)
+        val kind = when (rawKind) {
+            "ACK" -> AgentProtocolKind.ACK
+            "PROGRESS", "PROG" -> AgentProtocolKind.PROGRESS
+            "PING" -> AgentProtocolKind.PING
+            "NOTE" -> AgentProtocolKind.NOTE
+            else -> return null
+        }
+        val reqId = matched.groupValues.getOrNull(2).orEmpty().trim()
+        val tagMention = matched.groupValues.getOrNull(3).orEmpty().trim()
+        if (reqId.isEmpty() || PLACEHOLDER_REQ_RE.containsMatchIn(reqId)) return null
+
+        val peerAlias = resolveOutboundPeerAlias(
+            probeSentence = firstSentence,
+            tagMention = tagMention,
+            reqId = reqId,
+            selfShortCode = selfShortCode,
+            aliasMap = aliasMap
+        )
+        val meta = buildOutboundReceiptMeta(kind, peerAlias)
+
+        // Build concise single-line summary from text after tag (or next non-empty line)
+        val fullFirstStripped = ASSISTANT_INLINE_SHELL_RE.replace(rawFirstLine.take(240), "").trim()
+        var afterTag = if (matchEnd <= fullFirstStripped.length) {
+            ASSISTANT_AFTER_TAG_TRIM_RE.replace(fullFirstStripped.substring(matchEnd), "").trim()
+        } else {
+            ""
+        }
+        if (afterTag.isEmpty() && nlIdx >= 0) {
+            val nextSliceEnd = min(trimmedHead.length, nlIdx + 300)
+            val nextLine = trimmedHead.substring(nlIdx + 1, nextSliceEnd)
+                .lineSequence()
+                .map { it.trim() }
+                .firstOrNull { it.isNotEmpty() }
+                .orEmpty()
+            afterTag = ASSISTANT_INLINE_SHELL_RE.replace(nextLine, "").trim()
+        }
+        val summary = if (afterTag.length > 96) "${afterTag.take(95).trimEnd()}…" else afterTag
+        val blocks = parseStructuredBody(normalized.take(MAX_INPUT_CHARS))
+
+        return ParsedAgentProtocolMessage(
+            kind = kind,
+            themeKey = meta.themeKey,
+            reqId = reqId,
+            allTags = listOf(AgentProtocolTag(kind = kind, reqId = reqId, mention = tagMention)),
+            verdict = "",
+            badgeLabel = meta.badgeLabel,
+            senderAlias = "",
+            title = meta.title,
+            summary = summary,
+            bodyText = rawText,
+            blocks = blocks,
+            hasFootnotes = false,
+            footnoteSummary = "",
+            footnoteRaw = "",
+            aliasMappings = emptyList(),
+            rawText = rawText,
+            isOutboundReceipt = true,
+            direction = "outbound",
+            peerAlias = peerAlias
+        )
+    }
+
+    /**
+     * Pure-JVM helper to evaluate assistant message rendering:
+     * enforces streaming/attachment gates and confirms `thinking` is preserved above outbound receipt cards.
+     */
+    fun evaluateAssistantRender(
+        text: String,
+        thinking: String = "",
+        status: String = "",
+        isStreaming: Boolean = false,
+        hasImages: Boolean = false,
+        hasAttachments: Boolean = false,
+        hasQuote: Boolean = false,
+        roundtableMeta: RoundtableChatMeta? = null,
+        ctx: AgentProtocolParseContext = AgentProtocolParseContext()
+    ): AssistantProtocolRenderDecision {
+        val parsed = parse(
+            AgentProtocolMessageInput(
+                role = "assistant",
+                text = text,
+                hasImages = hasImages,
+                hasAttachments = hasAttachments,
+                hasQuote = hasQuote,
+                status = status,
+                isStreaming = isStreaming,
+                roundtableMeta = roundtableMeta
+            ),
+            ctx
+        )
+        return AssistantProtocolRenderDecision(
+            parsed = parsed,
+            preserveThinkingAboveCard = parsed != null && parsed.isOutboundReceipt && thinking.isNotBlank()
+        )
     }
 
     /**
@@ -869,17 +1132,28 @@ object AgentProtocolParser {
         val roleLow = input.role.trim().lowercase(Locale.US)
         if (input.text.isBlank()) return null
 
+        val hasAttachmentsOrQuote = input.isVoice || input.hasImages || input.hasAttachments || input.hasQuote
+
         // 2. Legacy server fallback (no `roundtable_meta`): anchored RT-/RTFF/<!-- RT:... --> detection
         //    for both user prompts and assistant replies, without mis-folding mid-sentence mentions.
         if (roleLow == "assistant") {
-            return if (looksLikeLegacyRoundtableText(input.text)) {
-                buildRoundtableParsedMessage(input, null)
-            } else {
-                null
+            if (looksLikeLegacyRoundtableText(input.text)) {
+                return buildRoundtableParsedMessage(input, null)
             }
+            // 3. Path 3 (REQ-3e11-635): Assistant outbound procedural receipts (ACK | PROGRESS | PROG | PING | NOTE)
+            val statusLow = input.status.trim().lowercase(Locale.US)
+            if (input.isStreaming || statusLow == "streaming" || statusLow == "running" || hasAttachmentsOrQuote) {
+                return null
+            }
+            val aliasMap = normalizeAliasMap(ctx.aliasMap)
+            return parseAssistantOutboundReceipt(
+                rawText = input.text,
+                selfShortCode = ctx.selfShortCode,
+                aliasMap = aliasMap
+            )
         }
         if (roleLow != "user") return null
-        if (input.isVoice || input.hasImages || input.hasQuote) return null
+        if (hasAttachmentsOrQuote) return null
 
         val normalized = input.text.replace("\r\n", "\n").replace("\r", "\n")
         val trimmedHead = normalized.trimStart()
@@ -1348,100 +1622,116 @@ object AgentProtocolCardViewHelper {
             setPadding((14 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (6 * dp).toInt())
         }
 
-        for (block in parsed.blocks) {
-            when (block) {
-                is AgentStructuredBlock.Heading -> {
-                    val hRow = LinearLayout(context).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.CENTER_VERTICAL
-                        setPadding(0, (8 * dp).toInt(), 0, (4 * dp).toInt())
-                    }
-                    hRow.addView(
-                        View(context).apply {
-                            background = GradientDrawable().apply {
-                                cornerRadius = 2f * dp
-                                setColor(palette.accentBar)
+        var bodyPopulated = false
+        fun ensureBodyPopulated() {
+            if (bodyPopulated) return
+            bodyPopulated = true
+            val customView = expandedContentViewProvider?.invoke()
+            if (customView != null) {
+                innerContent.addView(
+                    customView,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                )
+            } else {
+                for (block in parsed.blocks) {
+                    when (block) {
+                        is AgentStructuredBlock.Heading -> {
+                            val hRow = LinearLayout(context).apply {
+                                orientation = LinearLayout.HORIZONTAL
+                                gravity = Gravity.CENTER_VERTICAL
+                                setPadding(0, (8 * dp).toInt(), 0, (4 * dp).toInt())
                             }
-                        },
-                        LinearLayout.LayoutParams((3 * dp).toInt(), (14 * dp).toInt()).apply {
-                            marginEnd = (7 * dp).toInt()
-                        }
-                    )
-                    hRow.addView(TextView(context).apply {
-                        text = block.text
-                        textSize = 13f
-                        setTypeface(typeface, Typeface.BOLD)
-                        setTextColor(ContextCompat.getColor(context, R.color.text_primary))
-                    })
-                    innerContent.addView(hRow)
-                }
-                is AgentStructuredBlock.ListBlock -> {
-                    for (item in block.items) {
-                        val row = LinearLayout(context).apply {
-                            orientation = LinearLayout.HORIZONTAL
-                            gravity = Gravity.TOP
-                            setPadding(0, (2 * dp).toInt(), 0, (3 * dp).toInt())
-                        }
-                        row.addView(
-                            TextView(context).apply {
-                                text = item.marker
-                                textSize = 12.5f
+                            hRow.addView(
+                                View(context).apply {
+                                    background = GradientDrawable().apply {
+                                        cornerRadius = 2f * dp
+                                        setColor(palette.accentBar)
+                                    }
+                                },
+                                LinearLayout.LayoutParams((3 * dp).toInt(), (14 * dp).toInt()).apply {
+                                    marginEnd = (7 * dp).toInt()
+                                }
+                            )
+                            hRow.addView(TextView(context).apply {
+                                text = block.text
+                                textSize = 13f
                                 setTypeface(typeface, Typeface.BOLD)
-                                setTextColor(palette.badgeFg)
-                                setPadding(0, 0, (6 * dp).toInt(), 0)
-                            },
-                            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-                        )
-                        val itemCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-                        appendTokensColumn(context, dp, isDark, itemCol, item.tokens, onPathClick)
-                        row.addView(itemCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                        innerContent.addView(row)
+                                setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+                            })
+                            innerContent.addView(hRow)
+                        }
+                        is AgentStructuredBlock.ListBlock -> {
+                            for (item in block.items) {
+                                val row = LinearLayout(context).apply {
+                                    orientation = LinearLayout.HORIZONTAL
+                                    gravity = Gravity.TOP
+                                    setPadding(0, (2 * dp).toInt(), 0, (3 * dp).toInt())
+                                }
+                                row.addView(
+                                    TextView(context).apply {
+                                        text = item.marker
+                                        textSize = 12.5f
+                                        setTypeface(typeface, Typeface.BOLD)
+                                        setTextColor(palette.badgeFg)
+                                        setPadding(0, 0, (6 * dp).toInt(), 0)
+                                    },
+                                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                                )
+                                val itemCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+                                appendTokensColumn(context, dp, isDark, itemCol, item.tokens, onPathClick)
+                                row.addView(itemCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                                innerContent.addView(row)
+                            }
+                        }
+                        is AgentStructuredBlock.Paragraph -> {
+                            val pCol = LinearLayout(context).apply {
+                                orientation = LinearLayout.VERTICAL
+                                setPadding(0, (2 * dp).toInt(), 0, (4 * dp).toInt())
+                            }
+                            appendTokensColumn(context, dp, isDark, pCol, block.tokens, onPathClick)
+                            innerContent.addView(pCol)
+                        }
                     }
                 }
-                is AgentStructuredBlock.Paragraph -> {
-                    val pCol = LinearLayout(context).apply {
-                        orientation = LinearLayout.VERTICAL
-                        setPadding(0, (2 * dp).toInt(), 0, (4 * dp).toInt())
-                    }
-                    appendTokensColumn(context, dp, isDark, pCol, block.tokens, onPathClick)
-                    innerContent.addView(pCol)
+            }
+
+            // Collapsible technical footnotes (44dp touch height + opaque-mask rounded RippleDrawable)
+            if (parsed.hasFootnotes) {
+                var fnExpanded = false
+                val fnToggle = TextView(context).apply {
+                    text = "${parsed.footnoteSummary} ▸\uFE0E"
+                    textSize = 11f
+                    setTextColor(ContextCompat.getColor(context, R.color.text_muted))
+                    minimumHeight = (44 * dp).toInt()
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = createCardHeaderRipple(isDark, 8f * dp)
+                    setPadding((4 * dp).toInt(), (6 * dp).toInt(), (4 * dp).toInt(), (6 * dp).toInt())
+                    isClickable = true
+                    isFocusable = true
                 }
+                val fnBody = TextView(context).apply {
+                    text = parsed.footnoteRaw
+                    textSize = 11f
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                    setBackgroundColor(ContextCompat.getColor(context, R.color.bg_code_block))
+                    setPadding((8 * dp).toInt(), (6 * dp).toInt(), (8 * dp).toInt(), (6 * dp).toInt())
+                    setTextIsSelectable(true)
+                    visibility = View.GONE
+                }
+                fnToggle.setOnClickListener {
+                    fnExpanded = !fnExpanded
+                    fnBody.visibility = if (fnExpanded) View.VISIBLE else View.GONE
+                    fnToggle.text = if (fnExpanded) "${parsed.footnoteSummary} ▾\uFE0E" else "${parsed.footnoteSummary} ▸\uFE0E"
+                }
+                innerContent.addView(fnToggle, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = (6 * dp).toInt()
+                })
+                innerContent.addView(fnBody, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             }
         }
-
-        // Collapsible technical footnotes (44dp touch height + opaque-mask rounded RippleDrawable)
-        if (parsed.hasFootnotes) {
-            var fnExpanded = false
-            val fnToggle = TextView(context).apply {
-                text = "${parsed.footnoteSummary} ▸\uFE0E"
-                textSize = 11f
-                setTextColor(ContextCompat.getColor(context, R.color.text_muted))
-                minimumHeight = (44 * dp).toInt()
-                gravity = Gravity.CENTER_VERTICAL
-                background = createCardHeaderRipple(isDark, 8f * dp)
-                setPadding((4 * dp).toInt(), (6 * dp).toInt(), (4 * dp).toInt(), (6 * dp).toInt())
-                isClickable = true
-                isFocusable = true
-            }
-            val fnBody = TextView(context).apply {
-                text = parsed.footnoteRaw
-                textSize = 11f
-                typeface = Typeface.MONOSPACE
-                setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
-                setBackgroundColor(ContextCompat.getColor(context, R.color.bg_code_block))
-                setPadding((8 * dp).toInt(), (6 * dp).toInt(), (8 * dp).toInt(), (6 * dp).toInt())
-                setTextIsSelectable(true)
-                visibility = View.GONE
-            }
-            fnToggle.setOnClickListener {
-                fnExpanded = !fnExpanded
-                fnBody.visibility = if (fnExpanded) View.VISIBLE else View.GONE
-                fnToggle.text = if (fnExpanded) "${parsed.footnoteSummary} ▾\uFE0E" else "${parsed.footnoteSummary} ▸\uFE0E"
-            }
-            innerContent.addView(fnToggle, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = (6 * dp).toInt()
-            })
-            innerContent.addView(fnBody, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        if (expanded) {
+            ensureBodyPopulated()
         }
         bodyContainer.addView(innerContent)
 
@@ -1465,13 +1755,15 @@ object AgentProtocolCardViewHelper {
             ellipsize = TextUtils.TruncateAt.END
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
+        val footerBtnInsetV = (4 * dp).toInt()
         val copyRawBtn = TextView(context).apply {
             text = "复制原文"
             textSize = 12f
             setTextColor(ContextCompat.getColor(context, R.color.accent_blue_text))
             gravity = Gravity.CENTER
             minimumHeight = (44 * dp).toInt()
-            background = createCardHeaderRipple(isDark, 8f * dp)
+            // InsetDrawable MUST be set before setPadding so 44dp touch area is preserved
+            background = InsetDrawable(createCardHeaderRipple(isDark, 8f * dp), 0, footerBtnInsetV, 0, footerBtnInsetV)
             setPadding((10 * dp).toInt(), (6 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt())
             isClickable = true
             isFocusable = true
@@ -1491,7 +1783,8 @@ object AgentProtocolCardViewHelper {
             setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
             gravity = Gravity.CENTER
             minimumHeight = (44 * dp).toInt()
-            background = createCardHeaderRipple(isDark, 8f * dp)
+            // InsetDrawable MUST be set before setPadding so 44dp touch area is preserved
+            background = InsetDrawable(createCardHeaderRipple(isDark, 8f * dp), 0, footerBtnInsetV, 0, footerBtnInsetV)
             setPadding((10 * dp).toInt(), (6 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt())
             isClickable = true
             isFocusable = true
@@ -1519,6 +1812,9 @@ object AgentProtocolCardViewHelper {
         fun applyExpanded(next: Boolean) {
             if (expanded == next) return
             expanded = next
+            if (expanded) {
+                ensureBodyPopulated()
+            }
             bodyContainer.visibility = if (expanded) View.VISIBLE else View.GONE
             chevronTv.text = if (expanded) "收起 ▴\uFE0E" else "展开 ▾\uFE0E"
             headerRow.contentDescription = "${parsed.title}，单号 ${parsed.reqId}，${if (expanded) "已展开，点击收起" else "已折叠，点击展开"}"

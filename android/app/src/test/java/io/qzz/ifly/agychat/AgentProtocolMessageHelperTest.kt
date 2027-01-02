@@ -509,4 +509,330 @@ class AgentProtocolMessageHelperTest {
         )
         assertTrue(RoundtableV2Logic.isRoundtablePromptChatItem(itemWithMeta))
     }
+
+    @Test
+    fun assistantOutboundReceipt_matchesPathAAndPathBWithShellStrippingAndAliasResolution() {
+        val ctx = AgentProtocolParseContext(
+            selfShortCode = "60b8",
+            aliasMap = mapOf("3e11" to "@老A", "1827" to "@架构师", "60b8" to "@我自己")
+        )
+
+        // Case 1: Real screenshot sentence with inline backticks (shell-stripping preserves raw Markdown)
+        val c1 = AgentProtocolParser.parse(
+            AgentProtocolMessageInput(
+                role = "assistant",
+                text = "已向 `@老A` (`#3e11`) 发出 `[ACK REQ-3e11-633]`，并已派发子代理完成修复：\n1. 修复 `app.js`\n2. 补齐单测"
+            ),
+            ctx
+        )
+        assertNotNull(c1)
+        assertTrue(c1!!.isOutboundReceipt)
+        assertEquals("outbound", c1.direction)
+        assertEquals(AgentProtocolKind.ACK, c1.kind)
+        assertEquals(AgentProtocolThemeKey.ACK, c1.themeKey)
+        assertEquals("REQ-3e11-633", c1.reqId)
+        assertEquals("@老A", c1.peerAlias)
+        assertEquals("已向 @老A 回复确认", c1.title)
+        assertEquals("已回执", c1.badgeLabel)
+        assertTrue("must preserve raw Markdown intact for expansion", c1.rawText.contains("`@老A`"))
+        assertEquals(0xFFF6F7F9.toInt(), AgentProtocolThemes.colorsFor(c1.themeKey, isDark = false).washBg)
+        assertEquals(0xFF19202B.toInt(), AgentProtocolThemes.colorsFor(c1.themeKey, isDark = true).washBg)
+
+        // Bold & underscore inline Markdown shells (** / __) also strip cleanly
+        val c1Bold = AgentProtocolParser.parse(
+            AgentProtocolMessageInput("assistant", "已向 **@老A** 发出 **[ACK REQ-3e11-633]**，正在处理"),
+            ctx
+        )
+        assertNotNull(c1Bold)
+        assertEquals(AgentProtocolKind.ACK, c1Bold!!.kind)
+        assertEquals("@老A", c1Bold.peerAlias)
+        assertEquals("已向 @老A 回复确认", c1Bold.title)
+
+        val c1Underscore = AgentProtocolParser.parse(
+            AgentProtocolMessageInput("assistant", "已向 __@老A__ 发出 __[ACK REQ-3e11-633]__，正在处理"),
+            ctx
+        )
+        assertNotNull(c1Underscore)
+        assertEquals(AgentProtocolKind.ACK, c1Underscore!!.kind)
+        assertEquals("@老A", c1Underscore.peerAlias)
+
+        // Case 2: Natural language without backticks (PROGRESS)
+        val c2 = AgentProtocolParser.parse(
+            AgentProtocolMessageInput("assistant", "已给 @小二 同步 [PROGRESS REQ-3e11-635] 当前进度 50%"),
+            ctx
+        )
+        assertNotNull(c2)
+        assertEquals(AgentProtocolKind.PROGRESS, c2!!.kind)
+        assertEquals(AgentProtocolThemeKey.PROGRESS, c2.themeKey)
+        assertEquals("@小二", c2.peerAlias)
+        assertEquals("已向 @小二 同步进展", c2.title)
+        assertEquals("进展", c2.badgeLabel)
+
+        // Case 3: PROG abbreviation normalized to PROGRESS
+        val c3 = AgentProtocolParser.parse(
+            AgentProtocolMessageInput("assistant", "已回复 @老A [PROG REQ-3e11-635] 正在测试"),
+            ctx
+        )
+        assertNotNull(c3)
+        assertEquals(AgentProtocolKind.PROGRESS, c3!!.kind)
+        assertEquals(AgentProtocolThemeKey.PROGRESS, c3.themeKey)
+        assertEquals("已向 @老A 同步进展", c3.title)
+        assertEquals("进展", c3.badgeLabel)
+
+        // Case 4: Strict head tag (Path A) resolves peer alias via REQ short code in aliasMap
+        val c4 = AgentProtocolParser.parse(
+            AgentProtocolMessageInput("assistant", "[ACK REQ-3e11-633] 收到，立即排查"),
+            ctx
+        )
+        assertNotNull(c4)
+        assertEquals(AgentProtocolKind.ACK, c4!!.kind)
+        assertEquals("REQ-3e11-633", c4.reqId)
+        assertEquals("@老A", c4.peerAlias)
+        assertEquals("已向 @老A 回复确认", c4.title)
+
+        // Self short code excluded -> falls back to generic title
+        val c4Self = AgentProtocolParser.parse(
+            AgentProtocolMessageInput("assistant", "[ACK REQ-60b8-09] 收到"),
+            ctx
+        )
+        assertNotNull(c4Self)
+        assertEquals("", c4Self!!.peerAlias)
+        assertEquals("已发出协同回执", c4Self.title)
+
+        // Short code in parentheses `(#3e11)` resolves via aliasMap when no explicit `@alias`
+        val c4Paren = AgentProtocolParser.parse(
+            AgentProtocolMessageInput("assistant", "已向 (#3e11) 发出 [ACK REQ-9999-01] 确认收到"),
+            ctx
+        )
+        assertNotNull(c4Paren)
+        assertEquals("@老A", c4Paren!!.peerAlias)
+        assertEquals("已向 @老A 回复确认", c4Paren.title)
+
+        // Optional inline `@mention` inside bracket tag
+        val c4TagMention = AgentProtocolParser.parse(
+            AgentProtocolMessageInput("assistant", "[ACK REQ-9999-01 @测试同学] 已收到"),
+            ctx
+        )
+        assertNotNull(c4TagMention)
+        assertEquals("@测试同学", c4TagMention!!.peerAlias)
+        assertEquals("已向 @测试同学 回复确认", c4TagMention.title)
+
+        // Case 5: PING & NOTE + fallback titles when peer is unknown
+        val c5Ping = AgentProtocolParser.parse(
+            AgentProtocolMessageInput("assistant", "已向 @架构师 发送 [PING REQ-1827-01] 确认是否收到？"),
+            ctx
+        )
+        assertNotNull(c5Ping)
+        assertEquals(AgentProtocolKind.PING, c5Ping!!.kind)
+        assertEquals(AgentProtocolThemeKey.PING, c5Ping.themeKey)
+        assertEquals("已向 @架构师 发送催办", c5Ping.title)
+        assertEquals("催办", c5Ping.badgeLabel)
+
+        val c5Note = AgentProtocolParser.parse(
+            AgentProtocolMessageInput("assistant", "已向 @架构师 发送 [NOTE REQ-1827-02] 补充约束说明"),
+            ctx
+        )
+        assertNotNull(c5Note)
+        assertEquals(AgentProtocolKind.NOTE, c5Note!!.kind)
+        assertEquals(AgentProtocolThemeKey.PROGRESS, c5Note.themeKey)
+        assertEquals("已向 @架构师 发送协同说明", c5Note.title)
+        assertEquals("说明", c5Note.badgeLabel)
+
+        assertEquals(
+            "已发出进展同步",
+            AgentProtocolParser.parse(AgentProtocolMessageInput("assistant", "[PROGRESS REQ-9999-01] 50%"), ctx)!!.title
+        )
+        assertEquals(
+            "已发出进度催办",
+            AgentProtocolParser.parse(AgentProtocolMessageInput("assistant", "[PING REQ-9999-01] 催办"), ctx)!!.title
+        )
+        assertEquals(
+            "已发出协同说明",
+            AgentProtocolParser.parse(AgentProtocolMessageInput("assistant", "[NOTE REQ-9999-01] 说明"), ctx)!!.title
+        )
+
+        // Intent B (`已收到...并已向...发出`)
+        val cIntentB = AgentProtocolParser.parse(
+            AgentProtocolMessageInput("assistant", "已收到需求并已向 @老A 发出 [ACK REQ-3e11-640]，马上开始"),
+            ctx
+        )
+        assertNotNull(cIntentB)
+        assertEquals(AgentProtocolKind.ACK, cIntentB!!.kind)
+        assertEquals("@老A", cIntentB.peerAlias)
+    }
+
+    @Test
+    fun assistantOutboundReceipt_hardRedlinesNeverMisFoldDoneReqBareLine2BlocksPlaceholders() {
+        val ctx = AgentProtocolParseContext(
+            selfShortCode = "60b8",
+            aliasMap = mapOf("3e11" to "@老A")
+        )
+
+        // Case 6: DONE final replies & REQ dispatches must NEVER fold
+        assertNull(
+            AgentProtocolParser.parse(
+                AgentProtocolMessageInput("assistant", "已向 `@老A` 回传 `[DONE REQ-3e11-633]`，全部修复结论如下："),
+                ctx
+            )
+        )
+        assertNull(
+            AgentProtocolParser.parse(
+                AgentProtocolMessageInput("assistant", "[DONE REQ-3e11-633] 全部修复已完成并通过验证"),
+                ctx
+            )
+        )
+        assertNull(
+            AgentProtocolParser.parse(
+                AgentProtocolMessageInput("assistant", "[REQ-3e11-633] 请帮我排查此问题"),
+                ctx
+            )
+        )
+        assertNull(
+            AgentProtocolParser.parse(
+                AgentProtocolMessageInput("assistant", "已向 @老A 发出 [REQ-3e11-633] 请评审"),
+                ctx
+            )
+        )
+        // Co-occurring DONE + ACK in head sentence must still NOT fold
+        assertNull(
+            AgentProtocolParser.parse(
+                AgentProtocolMessageInput("assistant", "已向 @老A 回复 [ACK REQ-3e11-633] 并同时回传 [DONE REQ-3e11-633] 最终结论"),
+                ctx
+            )
+        )
+
+        // Case 7: Bare REQ-xxx without action word must NEVER fold
+        assertNull(
+            AgentProtocolParser.parse(
+                AgentProtocolMessageInput("assistant", "关于 REQ-3e11-633 的问题排查报告如下："),
+                ctx
+            )
+        )
+        assertNull(
+            AgentProtocolParser.parse(
+                AgentProtocolMessageInput("assistant", "已向 @老A 同步 REQ-3e11-633 的排查结论"),
+                ctx
+            )
+        )
+
+        // Case 8: Line 2 or beyond 120 chars must NEVER fold
+        assertNull(
+            AgentProtocolParser.parse(
+                AgentProtocolMessageInput("assistant", "本次排查已完成，以下是详细说明：\n第 2 步我们此前发出过 [ACK REQ-3e11-633]"),
+                ctx
+            )
+        )
+        assertNull(
+            AgentProtocolParser.parse(
+                AgentProtocolMessageInput(
+                    "assistant",
+                    "已向 @老A 汇报如下非常长的前置上下文描述说明信息以便复核" + "补充说明内容".repeat(20) + "发出 [ACK REQ-3e11-633]"
+                ),
+                ctx
+            )
+        )
+
+        // Case 9: Fenced code blocks, tilde blocks, blockquotes, quoted replies, and placeholders must NEVER fold
+        assertNull(AgentProtocolParser.parse(AgentProtocolMessageInput("assistant", "```\n[ACK REQ-3e11-633]\n```"), ctx))
+        assertNull(AgentProtocolParser.parse(AgentProtocolMessageInput("assistant", "~~~\n[ACK REQ-3e11-633]\n~~~"), ctx))
+        assertNull(AgentProtocolParser.parse(AgentProtocolMessageInput("assistant", "> 已向 @老A 发出 [ACK REQ-3e11-633]"), ctx))
+        assertNull(AgentProtocolParser.parse(AgentProtocolMessageInput("assistant", "[引用消息]\n[ACK REQ-3e11-633]\n[/引用消息]\n好的"), ctx))
+        assertNull(AgentProtocolParser.parse(AgentProtocolMessageInput("assistant", "已向 @老A 发出 [ACK REQ-XXXX-01]"), ctx))
+        assertNull(AgentProtocolParser.parse(AgentProtocolMessageInput("assistant", "已向 @老A 发出 [ACK REQ-0000-00]"), ctx))
+        assertNull(AgentProtocolParser.parse(AgentProtocolMessageInput("assistant", "已向 @老A 发出 [ACK REQ-0000-01]"), ctx))
+        assertNull(AgentProtocolParser.parse(AgentProtocolMessageInput("assistant", "[ACK REQ-XXXX] 模板示例"), ctx))
+    }
+
+    @Test
+    fun assistantOutboundReceipt_roundtablePrecedenceStreamingAttachmentsThinkingAnd64KBPerformance() {
+        val ctx = AgentProtocolParseContext(
+            selfShortCode = "60b8",
+            aliasMap = mapOf("3e11" to "@老A")
+        )
+
+        // Path 1 (roundtableMeta) & Path 2 (legacy RT-) always win over Path 3
+        val rtMeta = RoundtableChatMeta(
+            roundtableId = "rt_8398f71f",
+            topic = "架构评审",
+            round = 1,
+            maxRounds = 3,
+            phaseLabel = "独立观点",
+            kind = "reply",
+            collapsedByDefault = true
+        )
+        val path1 = AgentProtocolParser.parse(
+            AgentProtocolMessageInput(
+                role = "assistant",
+                text = "已向 @老A 发出 [ACK REQ-3e11-633] 圆桌回复",
+                roundtableMeta = rtMeta
+            ),
+            ctx
+        )
+        assertNotNull(path1)
+        assertTrue(path1!!.isRoundtable)
+        assertFalse(path1.isOutboundReceipt)
+
+        val path2 = AgentProtocolParser.parse(
+            AgentProtocolMessageInput(
+                role = "assistant",
+                text = "[DONE RT-8398F71F-R1-S1] 已向 @老A 发出 [ACK REQ-3e11-633]"
+            ),
+            ctx
+        )
+        assertNotNull(path2)
+        assertTrue(path2!!.isRoundtable)
+        assertFalse(path2.isOutboundReceipt)
+
+        // Case 10: Streaming, running, images, attachments, quotes must NEVER fold
+        val ackText = "已向 `@老A` (`#3e11`) 发出 `[ACK REQ-3e11-633]`，并已派发子代理"
+        assertNull(AgentProtocolParser.parse(AgentProtocolMessageInput("assistant", ackText, status = "streaming"), ctx))
+        assertNull(AgentProtocolParser.parse(AgentProtocolMessageInput("assistant", ackText, status = "running"), ctx))
+        assertNull(AgentProtocolParser.parse(AgentProtocolMessageInput("assistant", ackText, isStreaming = true), ctx))
+        assertNull(AgentProtocolParser.parse(AgentProtocolMessageInput("assistant", ackText, hasImages = true), ctx))
+        assertNull(AgentProtocolParser.parse(AgentProtocolMessageInput("assistant", ackText, hasAttachments = true), ctx))
+        assertNull(AgentProtocolParser.parse(AgentProtocolMessageInput("assistant", ackText, hasQuote = true), ctx))
+
+        // Case 10: Thinking coexistence — streaming does not fold; settled ACK preserves thinking strictly above card
+        val streamingDecision = AgentProtocolParser.evaluateAssistantRender(
+            text = ackText,
+            thinking = "先核对请求编号再回执",
+            status = "streaming",
+            ctx = ctx
+        )
+        assertNull(streamingDecision.parsed)
+        assertFalse(streamingDecision.preserveThinkingAboveCard)
+
+        val settledWithThinking = AgentProtocolParser.evaluateAssistantRender(
+            text = ackText,
+            thinking = "先核对请求编号再回执",
+            status = "done",
+            ctx = ctx
+        )
+        assertNotNull(settledWithThinking.parsed)
+        assertTrue(settledWithThinking.parsed!!.isOutboundReceipt)
+        assertEquals(AgentProtocolKind.ACK, settledWithThinking.parsed!!.kind)
+        assertTrue(settledWithThinking.preserveThinkingAboveCard)
+
+        val settledNoThinking = AgentProtocolParser.evaluateAssistantRender(
+            text = ackText,
+            thinking = "",
+            status = "done",
+            ctx = ctx
+        )
+        assertNotNull(settledNoThinking.parsed)
+        assertFalse(settledNoThinking.preserveThinkingAboveCard)
+
+        // Linear-time 64KB performance check on assistant outbound path (< 50ms, zero ReDoS)
+        val adversarial = listOf(
+            "已向 @老A 发出 [ACK REQ-3e11-633] " + "x".repeat(64000),
+            "已向 " + "`".repeat(30000) + "**".repeat(15000) + " [ACK REQ-3e11-633]",
+            "已收到" + "测试".repeat(30000)
+        )
+        for (payload in adversarial) {
+            val t0 = System.nanoTime()
+            AgentProtocolParser.parse(AgentProtocolMessageInput("assistant", payload), ctx)
+            val ms = (System.nanoTime() - t0) / 1_000_000L
+            assertTrue("64KB assistant payload exceeded 50ms: ${ms}ms", ms < 50L)
+        }
+    }
 }

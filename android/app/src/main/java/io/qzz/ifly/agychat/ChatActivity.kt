@@ -11178,6 +11178,11 @@ class ChatMessageAdapter(
     private fun roundtableExpandKey(item: AgyChatItem): String =
         item.id.ifBlank { "rt_seq:${item.seq}:${item.role}" }
 
+    private fun protocolExpandKey(item: AgyChatItem): String =
+        "${item.id.ifBlank { "seq:${item.seq}:${item.role}" }}:${item.content.hashCode()}"
+
+    private val assistantMdImageRe = Regex("""!\[[^\]\r\n]{0,120}\]\([^)\r\n]{1,512}\)""")
+
     private fun parseProtocolText(
         role: String,
         rawContent: String,
@@ -11191,7 +11196,8 @@ class ChatMessageAdapter(
             role = role,
             text = rawBodyText,
             isVoice = prefix.isVoice,
-            hasImages = imagePaths.isNotEmpty() || prefix.localPaths.isNotEmpty(),
+            hasImages = imagePaths.isNotEmpty(),
+            hasAttachments = prefix.localPaths.isNotEmpty(),
             hasQuote = prefix.quote != null || inboundFed != null
         )
         return AgentProtocolParser.parse(input, ctx)
@@ -11209,11 +11215,27 @@ class ChatMessageAdapter(
             )
         }
         if (item.role.equals("assistant", ignoreCase = true)) {
-            if (!AgentProtocolParser.looksLikeLegacyRoundtableText(item.content)) return null
+            if (AgentProtocolParser.looksLikeLegacyRoundtableText(item.content)) {
+                return AgentProtocolParser.parse(
+                    AgentProtocolMessageInput(
+                        role = item.role,
+                        text = item.content
+                    ),
+                    ctx
+                )
+            }
+            val prefix = ChatQuoteHelper.parseUserMessagePrefix(item.content)
+            val (imagePaths, _) = ChatImageHelper.extractUserImageRefs(prefix.remainingText)
+            val hasMarkdownImg = item.content.contains("![") && assistantMdImageRe.containsMatchIn(item.content)
             return AgentProtocolParser.parse(
                 AgentProtocolMessageInput(
                     role = item.role,
-                    text = item.content
+                    text = item.content,
+                    isVoice = prefix.isVoice,
+                    hasImages = imagePaths.isNotEmpty() || hasMarkdownImg,
+                    hasAttachments = prefix.localPaths.isNotEmpty(),
+                    hasQuote = prefix.quote != null,
+                    status = item.status
                 ),
                 ctx
             )
@@ -11263,7 +11285,7 @@ class ChatMessageAdapter(
             notifyItemChanged(adapterPos)
             return true
         }
-        val protoKey = "${item.id}:${item.content.hashCode()}"
+        val protoKey = protocolExpandKey(item)
         if (expandedProtocolIds[protoKey] == true) return false
         setProtocolExpanded(protoKey, true)
         notifyItemChanged(adapterPos)
@@ -11827,7 +11849,7 @@ class ChatMessageAdapter(
                             val protoMsg = parseProtocolItem(item, protoCtx)
                             val isRoundtableCard = protoMsg?.isRoundtable == true
                             val rtKey = if (isRoundtableCard) roundtableExpandKey(item) else ""
-                            val protoKey = "${item.id}:${item.content.hashCode()}"
+                            val protoKey = protocolExpandKey(item)
                             val isExpanded = when {
                                 protoMsg == null -> false
                                 isRoundtableCard -> expandedRoundtableMsgIds.contains(rtKey)
@@ -11867,13 +11889,12 @@ class ChatMessageAdapter(
                             )
                         }
                         is AssistantVH -> {
-                            val rtMsg = parseProtocolItem(item, protocolParseContextProvider())
-                                ?.takeIf { it.isRoundtable }
-                            if (rtMsg != null) {
+                            val protoMsg = parseProtocolItem(item, protocolParseContextProvider())
+                            if (protoMsg != null && protoMsg.isRoundtable) {
                                 val rtKey = roundtableExpandKey(item)
                                 holder.bindRoundtable(
                                     item = item,
-                                    roundtableMessage = rtMsg,
+                                    roundtableMessage = protoMsg,
                                     expanded = expandedRoundtableMsgIds.contains(rtKey),
                                     markdownApplier = ::applyCachedMarkdown,
                                     selectionController = selectionController,
@@ -11887,6 +11908,23 @@ class ChatMessageAdapter(
                                                 if (pos != RecyclerView.NO_POSITION) notifyItemChanged(pos)
                                             }
                                         }
+                                    },
+                                    onOpenUrl = onOpenUrl,
+                                    onCopyText = onCopyText
+                                )
+                            } else if (protoMsg != null && protoMsg.isOutboundReceipt) {
+                                val protoKey = protocolExpandKey(item)
+                                holder.bindOutboundReceipt(
+                                    item = item,
+                                    receiptMessage = protoMsg,
+                                    expanded = expandedProtocolIds[protoKey] == true,
+                                    markwon = markwon,
+                                    segmentSplitter = ::cachedSplitSegments,
+                                    markdownApplier = ::applyCachedMarkdown,
+                                    expandedThinkingSet = expandedThinkingIds,
+                                    selectionController = selectionController,
+                                    onToggleExpanded = { exp ->
+                                        setProtocolExpanded(protoKey, exp)
                                     },
                                     onOpenUrl = onOpenUrl,
                                     onCopyText = onCopyText
@@ -12499,8 +12537,42 @@ class ChatMessageAdapter(
         private var boundMessageImagePaths: List<String> = emptyList()
         private var pendingContentBind: (() -> Unit)? = null
         private val assistantBubbleView: View? = b.root.getChildAt(0)
+        private val assistantBubbleDefaultBg = assistantBubbleView?.background
+        private val assistantBubblePadLeft = assistantBubbleView?.paddingLeft ?: 0
+        private val assistantBubblePadTop = assistantBubbleView?.paddingTop ?: 0
+        private val assistantBubblePadRight = assistantBubbleView?.paddingRight ?: 0
+        private val assistantBubblePadBottom = assistantBubbleView?.paddingBottom ?: 0
+        private val assistantFooterBar: View? = b.tvAssistantTime.parent as? View
         private var roundtableCardHost: FrameLayout? = null
         private var boundRoundtableKey: String = ""
+        private var outboundReceiptCardHost: FrameLayout? = null
+        private var boundOutboundReceiptKey: String = ""
+
+        private fun restoreAssistantBubbleChrome() {
+            assistantBubbleView?.let { bubble ->
+                if (bubble.background !== assistantBubbleDefaultBg) {
+                    bubble.background = assistantBubbleDefaultBg
+                }
+                bubble.setPadding(
+                    assistantBubblePadLeft,
+                    assistantBubblePadTop,
+                    assistantBubblePadRight,
+                    assistantBubblePadBottom
+                )
+            }
+            assistantFooterBar?.visibility = View.VISIBLE
+        }
+
+        private fun clearOutboundReceiptHost(controller: SelectionActionController? = null) {
+            if (boundOutboundReceiptKey.isNotEmpty() || (outboundReceiptCardHost?.childCount ?: 0) > 0) {
+                boundOutboundReceiptKey = ""
+                outboundReceiptCardHost?.let { host ->
+                    if (controller != null) detachSelectionViewsInTree(host, controller)
+                    host.removeAllViews()
+                    host.visibility = View.GONE
+                }
+            }
+        }
 
         private fun viewTreeHasSelection(v: View): Boolean {
             if (v is TextView && v.hasSelection()) return true
@@ -12515,6 +12587,7 @@ class ChatMessageAdapter(
         private fun hasActiveSelection(): Boolean {
             if (b.tvAssistantContent.hasSelection()) return true
             if (b.tvThinkingBody.hasSelection()) return true
+            if (outboundReceiptCardHost?.let { viewTreeHasSelection(it) } == true) return true
             return viewTreeHasSelection(b.llAssistantBlocks)
         }
 
@@ -12533,8 +12606,13 @@ class ChatMessageAdapter(
             boundItemId = ""
             boundContentKey = ""
             boundRoundtableKey = ""
-            roundtableCardHost?.removeAllViews()
-            roundtableCardHost?.visibility = View.GONE
+            roundtableCardHost?.let { host ->
+                detachSelectionViewsInTree(host, controller)
+                host.removeAllViews()
+                host.visibility = View.GONE
+            }
+            clearOutboundReceiptHost(controller)
+            restoreAssistantBubbleChrome()
             assistantBubbleView?.visibility = View.VISIBLE
             controller.detach(b.tvAssistantContent)
             controller.detach(b.tvThinkingBody)
@@ -12555,6 +12633,8 @@ class ChatMessageAdapter(
             val ctx = b.root.context
             val isDark = ThemeHelper.isNightMode(ctx)
             val renderKey = "${item.id}:${item.content.hashCode()}:${roundtableMessage.roundtableId}:${roundtableMessage.title}:${roundtableMessage.roundtablePhaseLabel}:$isDark:$expanded"
+            clearOutboundReceiptHost(selectionController)
+            restoreAssistantBubbleChrome()
             if (boundItemId != item.id) {
                 pendingContentBind = null
                 boundContentKey = ""
@@ -12629,10 +12709,322 @@ class ChatMessageAdapter(
             )
         }
 
+        fun bindOutboundReceipt(
+            item: AgyChatItem,
+            receiptMessage: ParsedAgentProtocolMessage,
+            expanded: Boolean,
+            markwon: Markwon,
+            segmentSplitter: (String) -> List<MarkdownRichSegmenter.Segment>,
+            markdownApplier: (TextView, String) -> Unit,
+            expandedThinkingSet: MutableSet<String>,
+            selectionController: SelectionActionController,
+            onToggleExpanded: (Boolean) -> Unit,
+            onOpenUrl: (String) -> Unit,
+            onCopyText: (String) -> Unit
+        ) {
+            val ctx = b.root.context
+            val dp = ctx.resources.displayMetrics.density
+            val isDark = ThemeHelper.isNightMode(ctx)
+            if (boundRoundtableKey.isNotEmpty() || (roundtableCardHost?.childCount ?: 0) > 0) {
+                boundRoundtableKey = ""
+                roundtableCardHost?.let { rtHost ->
+                    detachSelectionViewsInTree(rtHost, selectionController)
+                    rtHost.removeAllViews()
+                    rtHost.visibility = View.GONE
+                }
+            }
+            val isSameItem = (boundItemId == item.id)
+            if (!isSameItem) {
+                pendingContentBind = null
+                boundContentKey = ""
+                controllerDetachAll(selectionController)
+                boundItemId = item.id
+            } else {
+                pendingContentBind = null
+                boundContentKey = ""
+                selectionController.detach(b.tvAssistantContent)
+                detachSelectionViewsInTree(b.llAssistantBlocks, selectionController)
+            }
+
+            // Hard redline: NEVER swallow `thinking` on assistant outbound receipts —
+            // render `boxThinking` strictly ABOVE the collapsed/expanded protocol card.
+            bindThinking(item, expandedThinkingSet, selectionController, onCopyText)
+            b.llAssistantBlocks.visibility = View.GONE
+            b.tvAssistantContent.visibility = View.GONE
+            b.scrollCodeChips.visibility = View.GONE
+            b.llFileCards.visibility = View.GONE
+            b.llFileChips.visibility = View.GONE
+            assistantFooterBar?.visibility = View.GONE
+            if (item.thinking.isNotBlank()) {
+                assistantBubbleView?.visibility = View.VISIBLE
+                assistantBubbleView?.background = null
+                assistantBubbleView?.setPadding(0, 0, 0, 0)
+            } else {
+                assistantBubbleView?.visibility = View.GONE
+            }
+
+            val host = outboundReceiptCardHost ?: FrameLayout(ctx).also { frame ->
+                b.root.addView(
+                    frame,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                )
+                outboundReceiptCardHost = frame
+            }
+            host.visibility = View.VISIBLE
+
+            val renderKey = "${item.id}:${item.content.hashCode()}:${receiptMessage.themeKey}:${receiptMessage.title}:${receiptMessage.badgeLabel}:$isDark:$expanded"
+            if (boundOutboundReceiptKey == renderKey && host.childCount > 0) {
+                return
+            }
+            if (isSameItem && viewTreeHasSelection(host)) {
+                return
+            }
+            boundOutboundReceiptKey = renderKey
+            detachSelectionViewsInTree(host, selectionController)
+            host.removeAllViews()
+
+            val cardView = AgentProtocolCardViewHelper.createProtocolCardView(
+                context = ctx,
+                parsed = receiptMessage,
+                initiallyExpanded = expanded,
+                onToggleExpanded = { exp ->
+                    boundOutboundReceiptKey = "${item.id}:${item.content.hashCode()}:${receiptMessage.themeKey}:${receiptMessage.title}:${receiptMessage.badgeLabel}:$isDark:$exp"
+                    if (!exp) {
+                        detachSelectionViewsInTree(host, selectionController)
+                    }
+                    onToggleExpanded(exp)
+                },
+                onPathClick = { path ->
+                    val trimmedPath = path.trim()
+                    if (AgentProtocolParser.isAbsoluteClickablePath(trimmedPath)) {
+                        onOpenUrl(trimmedPath)
+                    } else {
+                        onCopyText(trimmedPath)
+                    }
+                },
+                onCopyRaw = { raw ->
+                    onCopyText(item.content.ifEmpty { raw })
+                },
+                expandedContentViewProvider = {
+                    val segments = segmentSplitter(item.content)
+                    if (segments.size == 1 && segments[0] is MarkdownRichSegmenter.Segment.Prose) {
+                        SelectionAwareTextView(ctx).apply {
+                            setTextColor(ContextCompat.getColor(ctx, R.color.text_primary))
+                            highlightColor = ContextCompat.getColor(ctx, R.color.text_highlight)
+                            textSize = 14f
+                            setLineSpacing(0f, 1.3f)
+                            setTextIsSelectable(true)
+                            markdownApplier(this, item.content)
+                            UiFormatHelper.applyAliasMentionSpans(this, onUserBubble = false)
+                            SelectableLinkMovementMethod.applyTo(this, onOpenUrl)
+                            selectionController.attach(
+                                tv = this,
+                                meta = SelectionHostMeta(
+                                    hostId = "proto_prose:${item.id}",
+                                    kind = SelectionHostKind.PROSE,
+                                    item = item
+                                ),
+                                onActionModeDestroyed = { flushPendingContentIfIdle() }
+                            )
+                        }
+                    } else {
+                        LinearLayout(ctx).apply {
+                            orientation = LinearLayout.VERTICAL
+                            segments.forEachIndexed { segIdx, seg ->
+                                when (seg) {
+                                    is MarkdownRichSegmenter.Segment.Prose -> {
+                                        val tv = SelectionAwareTextView(ctx).apply {
+                                            setTextColor(ContextCompat.getColor(ctx, R.color.text_primary))
+                                            highlightColor = ContextCompat.getColor(ctx, R.color.text_highlight)
+                                            textSize = 14f
+                                            setLineSpacing(0f, 1.3f)
+                                            setTextIsSelectable(true)
+                                        }
+                                        markdownApplier(tv, seg.markdown)
+                                        UiFormatHelper.applyAliasMentionSpans(tv, onUserBubble = false)
+                                        SelectableLinkMovementMethod.applyTo(tv, onOpenUrl)
+                                        selectionController.attach(
+                                            tv = tv,
+                                            meta = SelectionHostMeta(
+                                                hostId = "proto_prose:${item.id}:$segIdx",
+                                                kind = SelectionHostKind.PROSE,
+                                                item = item
+                                            ),
+                                            onActionModeDestroyed = { flushPendingContentIfIdle() }
+                                        )
+                                        addView(
+                                            tv,
+                                            LinearLayout.LayoutParams(
+                                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                                ViewGroup.LayoutParams.WRAP_CONTENT
+                                            ).apply {
+                                                if (segIdx > 0) topMargin = (6 * dp).toInt()
+                                            }
+                                        )
+                                    }
+                                    is MarkdownRichSegmenter.Segment.Table -> {
+                                        val tableCard = MarkdownTableRenderer.createTableCard(
+                                            context = ctx,
+                                            table = seg,
+                                            markwon = markwon,
+                                            onOpenUrl = onOpenUrl,
+                                            onCopyMarkdown = onCopyText
+                                        )
+                                        addView(
+                                            tableCard,
+                                            LinearLayout.LayoutParams(
+                                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                                ViewGroup.LayoutParams.WRAP_CONTENT
+                                            ).apply {
+                                                topMargin = if (segIdx > 0) (6 * dp).toInt() else (2 * dp).toInt()
+                                                bottomMargin = (2 * dp).toInt()
+                                            }
+                                        )
+                                    }
+                                    is MarkdownRichSegmenter.Segment.Code -> {
+                                        val codeCard = LinearLayout(ctx).apply {
+                                            orientation = LinearLayout.VERTICAL
+                                            setBackgroundResource(R.drawable.bg_code_card)
+                                        }
+                                        val langText = seg.lang.ifBlank { "CODE" }.uppercase(Locale.US)
+                                        val header = LinearLayout(ctx).apply {
+                                            orientation = LinearLayout.HORIZONTAL
+                                            gravity = Gravity.CENTER_VERTICAL
+                                            setPadding((10 * dp).toInt(), (4 * dp).toInt(), (6 * dp).toInt(), (2 * dp).toInt())
+                                        }
+                                        header.addView(
+                                            TextView(ctx).apply {
+                                                text = langText
+                                                textSize = 10.5f
+                                                setTextColor(ContextCompat.getColor(ctx, R.color.text_muted))
+                                                maxLines = 1
+                                                ellipsize = TextUtils.TruncateAt.END
+                                            },
+                                            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                                        )
+                                        val copyCodeInsetV = (6 * dp).toInt()
+                                        header.addView(
+                                            TextView(ctx).apply {
+                                                text = "复制"
+                                                textSize = 11f
+                                                setTextColor(ContextCompat.getColor(ctx, R.color.accent_blue_text))
+                                                gravity = Gravity.CENTER
+                                                minimumHeight = (44 * dp).toInt()
+                                                background = InsetDrawable(
+                                                    FedUiHelper.buildPillRippleDrawable(
+                                                        context = ctx,
+                                                        fillColor = Color.TRANSPARENT,
+                                                        strokeColor = Color.TRANSPARENT,
+                                                        rippleColor = ContextCompat.getColor(ctx, R.color.fed_ripple_blue),
+                                                        cornerRadiusDp = 6f,
+                                                        strokeWidthDp = 0f
+                                                    ),
+                                                    0,
+                                                    copyCodeInsetV,
+                                                    0,
+                                                    copyCodeInsetV
+                                                )
+                                                setPadding((8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
+                                                isClickable = true
+                                                isFocusable = true
+                                                setOnClickListener { onCopyText(seg.code) }
+                                            }
+                                        )
+                                        codeCard.addView(header)
+                                        val highlightedCode: CharSequence = if (seg.lang.isNotBlank() && seg.code.length <= 12 * 1024) {
+                                            val cacheKey = "${if (isDark) 1 else 0}:${seg.lang}:${seg.code.length}:${seg.code.hashCode()}"
+                                            ChatActivity.codeHighlightCache.get(cacheKey) ?: run {
+                                                val sp = CodeHighlighter.highlightSnippet(seg.code, seg.lang, isDark)
+                                                ChatActivity.codeHighlightCache.put(cacheKey, sp)
+                                                sp
+                                            }
+                                        } else {
+                                            seg.code
+                                        }
+                                        val tvCode = SelectionAwareTextView(ctx).apply {
+                                            text = highlightedCode
+                                            textSize = 12.5f
+                                            typeface = Typeface.MONOSPACE
+                                            setLineSpacing(0f, 1.25f)
+                                            setHorizontallyScrolling(true)
+                                            setTextColor(ContextCompat.getColor(ctx, R.color.text_code_block))
+                                            highlightColor = ContextCompat.getColor(ctx, R.color.text_highlight)
+                                            setPadding((11 * dp).toInt(), (4 * dp).toInt(), (11 * dp).toInt(), (8 * dp).toInt())
+                                            setTextIsSelectable(true)
+                                        }
+                                        selectionController.attach(
+                                            tv = tvCode,
+                                            meta = SelectionHostMeta(
+                                                hostId = "proto_code:${item.id}:$segIdx",
+                                                kind = SelectionHostKind.CODE,
+                                                item = item,
+                                                codeLang = seg.lang
+                                            ),
+                                            onActionModeDestroyed = { flushPendingContentIfIdle() }
+                                        )
+                                        val hScroll = CodeBlockHorizontalScrollView(ctx).apply {
+                                            isFillViewport = true
+                                            isHorizontalScrollBarEnabled = true
+                                            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+                                            addView(
+                                                tvCode,
+                                                FrameLayout.LayoutParams(
+                                                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                                                    ViewGroup.LayoutParams.WRAP_CONTENT
+                                                )
+                                            )
+                                        }
+                                        codeCard.addView(
+                                            hScroll,
+                                            LinearLayout.LayoutParams(
+                                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                                ViewGroup.LayoutParams.WRAP_CONTENT
+                                            )
+                                        )
+                                        addView(
+                                            codeCard,
+                                            LinearLayout.LayoutParams(
+                                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                                ViewGroup.LayoutParams.WRAP_CONTENT
+                                            ).apply {
+                                                topMargin = if (segIdx > 0) (6 * dp).toInt() else (2 * dp).toInt()
+                                                bottomMargin = (2 * dp).toInt()
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            )
+            val copyRawLongClick = View.OnLongClickListener {
+                if (item.content.isNotBlank()) {
+                    onCopyText(item.content)
+                }
+                true
+            }
+            cardView.setOnLongClickListener(copyRawLongClick)
+            val vg = cardView as? ViewGroup
+            vg?.getChildAt(0)?.setOnLongClickListener(copyRawLongClick)
+            host.addView(
+                cardView,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+
         private fun controllerDetachAll(controller: SelectionActionController) {
             controller.detach(b.tvAssistantContent)
             controller.detach(b.tvThinkingBody)
             detachSelectionViewsInTree(b.llAssistantBlocks, controller)
+            roundtableCardHost?.let { detachSelectionViewsInTree(it, controller) }
+            outboundReceiptCardHost?.let { detachSelectionViewsInTree(it, controller) }
         }
 
         private fun flushPendingContentIfIdle() {
@@ -12811,9 +13203,14 @@ class ChatMessageAdapter(
         ) {
             if (boundRoundtableKey.isNotEmpty() || (roundtableCardHost?.childCount ?: 0) > 0) {
                 boundRoundtableKey = ""
-                roundtableCardHost?.removeAllViews()
-                roundtableCardHost?.visibility = View.GONE
+                roundtableCardHost?.let { host ->
+                    detachSelectionViewsInTree(host, selectionController)
+                    host.removeAllViews()
+                    host.visibility = View.GONE
+                }
             }
+            clearOutboundReceiptHost(selectionController)
+            restoreAssistantBubbleChrome()
             assistantBubbleView?.visibility = View.VISIBLE
             // Defer streaming re-bind on the same message while user has an active selection
             if (boundItemId == item.id && hasActiveSelection()) {
