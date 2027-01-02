@@ -1047,6 +1047,10 @@ func applyVoiceMemoryBundleToPaths(profilePath, habitsPath, memoryPath, rulesPat
 	existingRules := defaultVoiceRulesStore()
 	if rawSt, rerr := readVoiceRulesFileRaw(rulesPath); rerr == nil {
 		existingRules = sanitizeLoadedVoiceRulesStore(rawSt, true)
+	} else if m == "merge" && errors.Is(rerr, os.ErrNotExist) {
+		if localProf := readVoiceProfileFromPath(profilePath); len(localProf.CustomRules) > 0 {
+			existingRules = migrateProfileV1ToVoiceRules(localProf, nowMs)
+		}
 	}
 	var incomingRules voiceRulesStoreFile
 	if bundle.Payload.PersonalRules != nil {
@@ -1482,8 +1486,14 @@ func runVoiceMemoryCLI(args []string) int {
 		if nick == "" {
 			nick = "(未设置)"
 		}
-		fmt.Printf("[voice memory] 当前累积画像: 昵称=%s | 常用梗=%d | 长期偏好=%d | 自定义规则=%d | 生活记录=%d | 自定义习惯=%d | 近期通话记忆=%d\n",
-			nick, len(profile.SlangDict), len(profile.Preferences), len(profile.CustomRules), len(profile.LifeNotes),
+		personalRulesCnt := 0
+		if rawSt, rerr := readVoiceRulesFileRaw(rulesPath); rerr == nil {
+			personalRulesCnt = len(sanitizeLoadedVoiceRulesStore(rawSt, false).PersonalRules)
+		} else if errors.Is(rerr, os.ErrNotExist) && len(profile.CustomRules) > 0 {
+			personalRulesCnt = len(migrateProfileV1ToVoiceRules(profile, 0).PersonalRules)
+		}
+		fmt.Printf("[voice memory] 当前累积画像: 昵称=%s | 常用梗=%d | 长期偏好=%d | 个性化规则=%d | 旧自定义规则=%d | 生活记录=%d | 自定义习惯=%d | 近期通话记忆=%d\n",
+			nick, len(profile.SlangDict), len(profile.Preferences), personalRulesCnt, len(profile.CustomRules), len(profile.LifeNotes),
 			len(extractCustomHabitItems(habits)), len(memories))
 		if profile.SpeechRhythm != "" {
 			fmt.Printf("  语音节奏: %s\n", profile.SpeechRhythm)
@@ -1538,9 +1548,13 @@ func runVoiceMemoryCLI(args []string) int {
 		if absOut == "" {
 			absOut = outPath
 		}
-		fmt.Printf("[voice memory] 导出成功: %s (sha256=%s..., 常用梗=%d, 偏好=%d, 规则=%d, 近期记忆=%d)\n",
+		exportedPersonalRulesCnt := 0
+		if bundle.Payload.PersonalRules != nil {
+			exportedPersonalRulesCnt = len(bundle.Payload.PersonalRules.PersonalRules)
+		}
+		fmt.Printf("[voice memory] 导出成功: %s (sha256=%s..., 常用梗=%d, 偏好=%d, 个性化规则=%d, 旧规则=%d, 近期记忆=%d)\n",
 			absOut, bundle.SHA256[:12], len(bundle.Payload.Profile.SlangDict),
-			len(bundle.Payload.Profile.Preferences), len(bundle.Payload.Profile.CustomRules),
+			len(bundle.Payload.Profile.Preferences), exportedPersonalRulesCnt, len(bundle.Payload.Profile.CustomRules),
 			len(bundle.Payload.RecentMemories))
 		return 0
 
@@ -1591,8 +1605,8 @@ func runVoiceMemoryCLI(args []string) int {
 			fmt.Fprintf(os.Stderr, "[voice memory] 导入写入失败: %v\n", err)
 			return 1
 		}
-		fmt.Printf("[voice memory] 导入成功 (模式=%s): 昵称=%s | 常用梗=%d | 偏好=%d | 规则=%d | 生活记录=%d | 自定义习惯=%d | 近期记忆=%d\n",
-			res.Mode, res.UserNickname, res.SlangCount, res.PreferencesCount, res.CustomRulesCount,
+		fmt.Printf("[voice memory] 导入成功 (模式=%s): 昵称=%s | 常用梗=%d | 偏好=%d | 个性化规则=%d | 旧规则=%d | 生活记录=%d | 自定义习惯=%d | 近期记忆=%d\n",
+			res.Mode, res.UserNickname, res.SlangCount, res.PreferencesCount, res.PersonalRulesCount, res.CustomRulesCount,
 			res.LifeNotesCount, res.HabitsCustomCount, res.MemoriesCount)
 		return 0
 

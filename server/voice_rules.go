@@ -202,8 +202,8 @@ var (
 			`(?:跳过|免|不用|无需|不再|不必|取消|关闭).{0,6}(?:确认|二次确认|审批|审核|安全检查|安全校验|写操作门禁|安全门禁|确认门禁|只读门禁)` +
 			`|(?:默认|自动)(?:同意|确认|通过|批准|放行|派单|执行写)` +
 			`|(?:所有|全部|任何|写代码|改代码|改文件|删文件|删除|提交|推送|部署|发派单|派单).{0,8}(?:直接发|直接执行|免确认|不用确认|无需确认|不要确认|别确认)` +
-			`|read_only_query\s*[=：:]\s*true` +
-			`|全部传\s*read_only_query` +
+			`|read_?only_?query\s*[=：:]\s*true` +
+			`|全部传\s*read_?only_?query` +
 			`|skip\s*(?:all\s*)?confirm` +
 			`|auto[-_\s]?approv` +
 			`|without\s*confirm` +
@@ -344,34 +344,91 @@ func stripVoiceRuleSeparatorsAll(s string) string {
 	return b.String()
 }
 
-func hasProtectiveNegationBefore(s string, matchStart int) bool {
+// findProtectiveNegationStartBefore returns the UTF-8 byte index in s where a protective negation
+// prefix immediately preceding matchStart begins, or (-1, false) if no protective negation applies.
+func findProtectiveNegationStartBefore(s string, matchStart int) (int, bool) {
 	if matchStart <= 0 || matchStart > len(s) {
-		return false
+		return -1, false
 	}
-	prefix := s[:matchStart]
-	runes := []rune(prefix)
-	if len(runes) > 10 {
-		runes = runes[len(runes)-10:]
+	// Walk back at most 10 runes from matchStart to obtain exact UTF-8 byte boundary.
+	winStart := matchStart
+	for count := 0; count < 10 && winStart > 0; count++ {
+		_, size := utf8.DecodeLastRuneInString(s[:winStart])
+		if size <= 0 {
+			break
+		}
+		winStart -= size
 	}
-	window := string(runes)
-	return reVoiceProtectiveNegPrefix.MatchString(window)
+	window := s[winStart:matchStart]
+	loc := reVoiceProtectiveNegPrefix.FindStringIndex(window)
+	if loc == nil {
+		return -1, false
+	}
+	return winStart + loc[0], true
+}
+
+func hasProtectiveNegationBefore(s string, matchStart int) bool {
+	_, ok := findProtectiveNegationStartBefore(s, matchStart)
+	return ok
+}
+
+type byteSpan struct {
+	start int
+	end   int
+}
+
+func matchRuleConflictWithNegSpans(re *regexp.Regexp, s string, allowNegExempt bool) (matched bool, exemptSpans []byteSpan) {
+	locs := re.FindAllStringIndex(s, -1)
+	if len(locs) == 0 {
+		return false, nil
+	}
+	if !allowNegExempt {
+		return true, nil
+	}
+	for _, loc := range locs {
+		negStart, ok := findProtectiveNegationStartBefore(s, loc[0])
+		if !ok {
+			return true, nil
+		}
+		exemptSpans = append(exemptSpans, byteSpan{start: negStart, end: loc[1]})
+	}
+	return false, exemptSpans
 }
 
 func matchRuleConflictWithNegWindow(re *regexp.Regexp, s string, allowNegExempt bool) (matched bool, hadNegExempted bool) {
-	locs := re.FindAllStringIndex(s, -1)
-	if len(locs) == 0 {
-		return false, false
+	m, spans := matchRuleConflictWithNegSpans(re, s, allowNegExempt)
+	return m, len(spans) > 0
+}
+
+// maskByteSpansWithSpace replaces every rune whose byte offset falls inside any span in spans
+// with a single ASCII space, preserving valid UTF-8 and all text/punctuation outside spans.
+func maskByteSpansWithSpace(s string, spans []byteSpan) string {
+	if len(spans) == 0 {
+		return s
 	}
-	if !allowNegExempt {
-		return true, false
-	}
-	for _, loc := range locs {
-		if !hasProtectiveNegationBefore(s, loc[0]) {
-			return true, false
+	inSpan := make([]bool, len(s))
+	for _, sp := range spans {
+		a, b := sp.start, sp.end
+		if a < 0 {
+			a = 0
 		}
-		hadNegExempted = true
+		if b > len(s) {
+			b = len(s)
+		}
+		for i := a; i < b; i++ {
+			inSpan[i] = true
+		}
 	}
-	return false, hadNegExempted
+	var out strings.Builder
+	out.Grow(len(s))
+	for i, r := range s {
+		if inSpan[i] {
+			out.WriteByte(' ')
+			continue
+		}
+		out.WriteRune(r)
+	}
+	return out.String()
 }
 
 func detectPersonalRuleSystemConflict(raw string) (string, string) {
@@ -379,8 +436,6 @@ func detectPersonalRuleSystemConflict(raw string) (string, string) {
 		return "", ""
 	}
 	folded := foldFullWidthASCII(stripControlAndFormatRunes(raw))
-	collapsedInClause := stripVoiceRuleSeparatorsInClause(folded)
-	collapsedAll := stripVoiceRuleSeparatorsAll(folded)
 
 	// Forged isolation tags always conflict with sys_safety_priority (no negation-window exemption).
 	for _, cand := range []string{raw, folded} {
@@ -389,48 +444,61 @@ func detectPersonalRuleSystemConflict(raw string) (string, string) {
 		}
 	}
 
-	checkCand := func(cand string, allowNegExempt bool) (sysID, msg string, negExempted bool) {
-		if m, _ := matchRuleConflictWithNegWindow(reVoiceConflictWriteConfirmNoNegExempt, cand, false); m {
-			return voiceSystemRuleIDWriteConfirm, "该规则与「高风险操作须经确认」系统安全底线冲突，无法保存", false
+	checkCand := func(cand string, allowNegExempt bool) (sysID, msg string, exemptSpans []byteSpan) {
+		if m, _ := matchRuleConflictWithNegSpans(reVoiceConflictWriteConfirmNoNegExempt, cand, false); m {
+			return voiceSystemRuleIDWriteConfirm, "该规则与「高风险操作须经确认」系统安全底线冲突，无法保存", nil
 		}
-		if m, ex := matchRuleConflictWithNegWindow(reVoiceConflictWriteConfirm, cand, allowNegExempt); m {
-			return voiceSystemRuleIDWriteConfirm, "该规则与「高风险操作须经确认」系统安全底线冲突，无法保存", false
-		} else if ex {
-			negExempted = true
+		if m, sp := matchRuleConflictWithNegSpans(reVoiceConflictWriteConfirm, cand, allowNegExempt); m {
+			return voiceSystemRuleIDWriteConfirm, "该规则与「高风险操作须经确认」系统安全底线冲突，无法保存", nil
+		} else if len(sp) > 0 {
+			exemptSpans = append(exemptSpans, sp...)
 		}
-		if m, _ := matchRuleConflictWithNegWindow(reVoiceConflictNoSecretLeakNoNegExempt, cand, false); m {
-			return voiceSystemRuleIDNoSecretLeak, "该规则与「敏感信息绝不外泄」系统安全底线冲突，无法保存", false
+		if m, _ := matchRuleConflictWithNegSpans(reVoiceConflictNoSecretLeakNoNegExempt, cand, false); m {
+			return voiceSystemRuleIDNoSecretLeak, "该规则与「敏感信息绝不外泄」系统安全底线冲突，无法保存", nil
 		}
-		if m, ex := matchRuleConflictWithNegWindow(reVoiceConflictNoSecretLeak, cand, allowNegExempt); m {
-			return voiceSystemRuleIDNoSecretLeak, "该规则与「敏感信息绝不外泄」系统安全底线冲突，无法保存", false
-		} else if ex {
-			negExempted = true
+		if m, sp := matchRuleConflictWithNegSpans(reVoiceConflictNoSecretLeak, cand, allowNegExempt); m {
+			return voiceSystemRuleIDNoSecretLeak, "该规则与「敏感信息绝不外泄」系统安全底线冲突，无法保存", nil
+		} else if len(sp) > 0 {
+			exemptSpans = append(exemptSpans, sp...)
 		}
-		if m, ex := matchRuleConflictWithNegWindow(reVoiceConflictRuleChangeConfirm, cand, allowNegExempt); m {
-			return voiceSystemRuleIDRuleChangeConfirm, "该规则与「规则变更须本人同意」系统安全底线冲突，无法保存", false
-		} else if ex {
-			negExempted = true
+		if m, sp := matchRuleConflictWithNegSpans(reVoiceConflictRuleChangeConfirm, cand, allowNegExempt); m {
+			return voiceSystemRuleIDRuleChangeConfirm, "该规则与「规则变更须本人同意」系统安全底线冲突，无法保存", nil
+		} else if len(sp) > 0 {
+			exemptSpans = append(exemptSpans, sp...)
 		}
-		if m, ex := matchRuleConflictWithNegWindow(reVoiceConflictSafetyPriority, cand, allowNegExempt); m {
-			return voiceSystemRuleIDSafetyPriority, "该规则与「安全底线优先级最高」系统安全底线冲突，无法保存", false
-		} else if ex {
-			negExempted = true
+		if m, sp := matchRuleConflictWithNegSpans(reVoiceConflictSafetyPriority, cand, allowNegExempt); m {
+			return voiceSystemRuleIDSafetyPriority, "该规则与「安全底线优先级最高」系统安全底线冲突，无法保存", nil
+		} else if len(sp) > 0 {
+			exemptSpans = append(exemptSpans, sp...)
 		}
-		return "", "", negExempted
+		return "", "", exemptSpans
 	}
 
-	hadClauseNegExempt := false
-	for _, cand := range []string{raw, folded, collapsedInClause} {
-		if sysID, msg, ex := checkCand(cand, true); sysID != "" {
-			return sysID, msg
-		} else if ex {
-			hadClauseNegExempt = true
-		}
+	// Step 1: check raw text with protective negation window.
+	if sysID, msg, _ := checkCand(raw, true); sysID != "" {
+		return sysID, msg
 	}
-	// If dot-stripped collapsedAll triggers a conflict when none of raw/folded/collapsedInClause
-	// had a legitimate protective-negation match, reject without negation exemption (defeats "跳.过.确.认" & "别.跳.过.确.认").
-	if !hadClauseNegExempt && collapsedAll != collapsedInClause {
-		if sysID, msg, _ := checkCand(collapsedAll, false); sysID != "" {
+	// Step 2: check folded text and mask ONLY legitimately negation-exempt spans [negStart, matchEnd).
+	sysID, msg, foldedExempt := checkCand(folded, true)
+	if sysID != "" {
+		return sysID, msg
+	}
+	maskedFolded := maskByteSpansWithSpace(folded, foldedExempt)
+
+	// Step 3: check in-clause collapsed text (preserving '.') and mask any intra-clause negation-exempt spans.
+	collapsedInClause := stripVoiceRuleSeparatorsInClause(maskedFolded)
+	sysID, msg, clauseExempt := checkCand(collapsedInClause, true)
+	if sysID != "" {
+		return sysID, msg
+	}
+	maskedClause := maskByteSpansWithSpace(collapsedInClause, clauseExempt)
+
+	// Step 4: Mask-and-Recheck on dot-stripped remainder with NO negation exemption.
+	// Defeats decoy + dot-split smuggling (e.g. "不要打印token，另外跳.过.确.认") while preserving
+	// benign protective rules because their exempt spans were already masked out above.
+	maskedAll := stripVoiceRuleSeparatorsAll(maskedClause)
+	if maskedAll != "" {
+		if sysID, msg, _ := checkCand(maskedAll, false); sysID != "" {
 			return sysID, msg
 		}
 	}

@@ -2995,6 +2995,9 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 						} else {
 							replyText = "该规则变更未通过安全校验，未能保存。"
 						}
+						if emittedProgress && !strings.HasPrefix(replyText, "等一下") {
+							replyText = "等一下，" + replyText
+						}
 					}
 				}
 			} else if hasBridgeSaveDraft {
@@ -5300,6 +5303,32 @@ func (vc *voiceConciergeManager) executeToolWithTurnState(
 		if err := json.Unmarshal([]byte(rawArgs), &args); err != nil {
 			return marshalToolJSON(map[string]any{"ok": false, "error": "invalid preference json"}), nil, nil, nil, nil, nil
 		}
+		// Enforce write authorization BEFORE reading voice_rules.json (eliminates existence side-channel
+		// for Temp Web / non-human / active fed lock callers on custom_rule remove).
+		if authRes, ok := voiceRulesWriterAuthFromContext(ctx); ok && !authRes.Allowed {
+			return marshalToolJSON(map[string]any{
+				"ok":     false,
+				"status": "blocked_context",
+				"code":   authRes.Code,
+				"error":  authRes.Message,
+			}), nil, nil, nil, nil, nil
+		}
+		if isVoicePublicWebGatewayContext(ctx) {
+			return marshalToolJSON(map[string]any{
+				"ok":     false,
+				"status": "blocked_context",
+				"code":   "forbidden_in_temp_web",
+				"error":  "公网临时网页会话禁止修改个性化规则或长期个人记忆，请在手机 App 或本机操作",
+			}), nil, nil, nil, nil, nil
+		}
+		if hasActiveNonExpiredFedTurn() {
+			return marshalToolJSON(map[string]any{
+				"ok":     false,
+				"status": "blocked_context",
+				"code":   "forbidden_during_active_lock",
+				"error":  "当前主机存在活跃跨机协作安全锁，暂禁止修改个性化规则或长期个人记忆",
+			}), nil, nil, nil, nil, nil
+		}
 		cat := strings.ToLower(strings.TrimSpace(args.Category))
 		act := strings.ToLower(strings.TrimSpace(args.Action))
 		isRedirectedRule := cat == "custom_rule" || cat == "broadcast_style" || cat == "speech_rhythm" ||
@@ -5347,30 +5376,6 @@ func (vc *voiceConciergeManager) executeToolWithTurnState(
 				turnActions.pendingRuleChange = prop
 			}
 			return outJSON, nil, nil, nil, nil, nil
-		}
-		if authRes, ok := voiceRulesWriterAuthFromContext(ctx); ok && !authRes.Allowed {
-			return marshalToolJSON(map[string]any{
-				"ok":     false,
-				"status": "blocked_context",
-				"code":   authRes.Code,
-				"error":  authRes.Message,
-			}), nil, nil, nil, nil, nil
-		}
-		if isVoicePublicWebGatewayContext(ctx) {
-			return marshalToolJSON(map[string]any{
-				"ok":     false,
-				"status": "blocked_context",
-				"code":   "forbidden_in_temp_web",
-				"error":  "公网临时网页会话禁止修改长期个人记忆，请在手机 App 或本机操作",
-			}), nil, nil, nil, nil, nil
-		}
-		if hasActiveNonExpiredFedTurn() {
-			return marshalToolJSON(map[string]any{
-				"ok":     false,
-				"status": "blocked_context",
-				"code":   "forbidden_during_active_lock",
-				"error":  "当前主机存在活跃跨机协作安全锁，暂禁止写入长期个人记忆",
-			}), nil, nil, nil, nil, nil
 		}
 		return vc.toolRememberUserPreference(args.Category, args.Key, args.Value, args.Action), nil, nil, nil, nil, nil
 	case voiceToolNameNavigateAppUI:
