@@ -3,6 +3,7 @@ package io.qzz.ifly.agychat.voice
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
@@ -76,7 +77,23 @@ import java.util.Locale
  */
 class VoicePluginSettingsActivity : AppCompatActivity() {
 
+    companion object {
+        const val EXTRA_FOCUS_SECTION = "focus_section"
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    // Scroll & voice-navigation section highlight targets
+    private lateinit var mainScrollView: ScrollView
+    private lateinit var sectionVoiceTtsView: View
+    private lateinit var sectionPerfTraceView: View
+    private lateinit var sectionBargeInView: View
+    private lateinit var sectionVoiceprintView: View
+    private lateinit var sectionModelsView: View
+    private lateinit var sectionPcRouteView: View
+    private var highlightResetRunnable: Runnable? = null
+    private var highlightedView: View? = null
+    private var highlightedOrigBg: Drawable? = null
 
     // Hero status card views
     private lateinit var heroIconBg: FrameLayout
@@ -191,19 +208,28 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
 
         content.addView(buildHeroCard())
         content.addView(sectionHeader("语音与交互"))
-        content.addView(buildVoicePrefsGroup())
+        val voicePrefsGroup = buildVoicePrefsGroup()
+        sectionVoiceTtsView = voicePrefsGroup
+        content.addView(voicePrefsGroup)
         content.addView(sectionHeader("播报防打断与声纹"))
-        content.addView(buildBargeInVoiceprintGroup())
+        val bargeInVoiceprintGroup = buildBargeInVoiceprintGroup()
+        sectionBargeInView = bargeInVoiceprintGroup
+        content.addView(bargeInVoiceprintGroup)
         content.addView(sectionHeader("离线语音模型"))
-        content.addView(buildModelsGroup())
+        val modelsGroup = buildModelsGroup()
+        sectionModelsView = modelsGroup
+        content.addView(modelsGroup)
         content.addView(sectionHeader("电脑端模型"))
-        content.addView(buildPcRouteGroup())
+        val pcRouteGroup = buildPcRouteGroup()
+        sectionPcRouteView = pcRouteGroup
+        content.addView(pcRouteGroup)
         content.addView(buildUninstallCard())
 
         val scroll = ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
             addView(content)
         }
+        mainScrollView = scroll
         root.addView(
             scroll,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
@@ -247,6 +273,97 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         refreshUi()
         refreshPcStatus()
         observeInstallState()
+        if (savedInstanceState == null) {
+            consumeFocusSectionIntent(intent)
+        } else {
+            intent?.removeExtra(EXTRA_FOCUS_SECTION)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        consumeFocusSectionIntent(intent)
+    }
+
+    private fun consumeFocusSectionIntent(targetIntent: Intent?) {
+        val section = targetIntent?.getStringExtra(EXTRA_FOCUS_SECTION).orEmpty().trim().lowercase(Locale.US)
+        if (section.isNotEmpty()) {
+            targetIntent?.removeExtra(EXTRA_FOCUS_SECTION)
+            mainScrollView.post {
+                if (isActivityAlive()) {
+                    scrollToAndHighlightSection(section)
+                }
+            }
+        }
+    }
+
+    private fun clearSectionHighlight() {
+        highlightResetRunnable?.let {
+            if (::mainScrollView.isInitialized) mainScrollView.removeCallbacks(it)
+        }
+        highlightResetRunnable = null
+        highlightedView?.let { v ->
+            val pL = v.paddingLeft
+            val pT = v.paddingTop
+            val pR = v.paddingRight
+            val pB = v.paddingBottom
+            v.background = highlightedOrigBg
+            v.setPadding(pL, pT, pR, pB)
+        }
+        highlightedView = null
+        highlightedOrigBg = null
+    }
+
+    /**
+     * Scrolls to and gently highlights the requested settings section.
+     * Strictly read-only navigation: NEVER launches voiceprint enrollment sheet automatically
+     * (especially unsafe/forbidden while a voice call is active).
+     */
+    private fun scrollToAndHighlightSection(section: String) {
+        val targetView: View = when (section) {
+            VoiceUiActionLogic.SECTION_VOICE_TTS -> if (::sectionVoiceTtsView.isInitialized) sectionVoiceTtsView else return
+            VoiceUiActionLogic.SECTION_PERF_TRACE -> if (::sectionPerfTraceView.isInitialized) sectionPerfTraceView else return
+            VoiceUiActionLogic.SECTION_BARGE_IN -> if (::sectionBargeInView.isInitialized) sectionBargeInView else return
+            VoiceUiActionLogic.SECTION_VOICEPRINT -> if (::sectionVoiceprintView.isInitialized) sectionVoiceprintView else return
+            VoiceUiActionLogic.SECTION_MODELS -> if (::sectionModelsView.isInitialized) sectionModelsView else return
+            VoiceUiActionLogic.SECTION_PC_ROUTE -> if (::sectionPcRouteView.isInitialized) sectionPcRouteView else return
+            else -> return
+        }
+        val scrollChild = mainScrollView.getChildAt(0) ?: return
+        var offsetTop = 0
+        var cur: View? = targetView
+        while (cur != null && cur !== scrollChild) {
+            offsetTop += cur.top
+            cur = cur.parent as? View
+        }
+        mainScrollView.smoothScrollTo(0, (offsetTop - dp(12)).coerceAtLeast(0))
+
+        clearSectionHighlight()
+        val night = ThemeHelper.isNightMode(this)
+        val highlightFill = Color.parseColor(if (night) "#263B82F6" else "#1A2563EB")
+        val highlightStroke = Color.parseColor(if (night) "#60A5FA" else "#2563EB")
+        val flashDrawable = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(12).toFloat()
+            setColor(highlightFill)
+            setStroke(dp(2), highlightStroke)
+        }
+        highlightedView = targetView
+        highlightedOrigBg = targetView.background
+        val pL = targetView.paddingLeft
+        val pT = targetView.paddingTop
+        val pR = targetView.paddingRight
+        val pB = targetView.paddingBottom
+        targetView.background = flashDrawable
+        targetView.setPadding(pL, pT, pR, pB)
+        val reset = Runnable {
+            if (isActivityAlive()) {
+                clearSectionHighlight()
+            }
+        }
+        highlightResetRunnable = reset
+        mainScrollView.postDelayed(reset, 1600L)
     }
 
     override fun onResume() {
@@ -261,6 +378,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        clearSectionHighlight()
         mirrorRaceJob?.cancel()
         mirrorRaceJob = null
         pcStatusJob?.cancel()
@@ -791,6 +909,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
         // Row 6: End-to-end voice performance trace toggle (zero overhead when off)
         val (perfRow, perfVal) = buildSettingRow("性能耗时记录", "已关闭（零开销）") { showPerfTraceSheet() }
         valPerfTrace = perfVal
+        sectionPerfTraceView = perfRow
         group.addView(perfRow)
 
         return group
@@ -982,6 +1101,7 @@ class VoicePluginSettingsActivity : AppCompatActivity() {
             setPadding(0, dp(10), 0, 0)
         }
         vpSection.addView(vpBodyContainer)
+        sectionVoiceprintView = vpSection
         group.addView(vpSection)
 
         return group

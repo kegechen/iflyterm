@@ -12,7 +12,8 @@
     <application>
         <activity
             android:name=".voice.VoicePluginSettingsActivity"
-            android:exported="false" />
+            android:exported="false"
+            android:launchMode="singleTop" />
 
         <activity
             android:name=".voice.VoiceCallActivity"

@@ -646,6 +646,9 @@ class AgyChatApp : Application() {
             override fun onActivityCreated(a: Activity, s: Bundle?) = Unit
             override fun onActivityResumed(a: Activity) {
                 currentResumedActivityRef = WeakReference(a)
+                if (a !is QrScanActivity) {
+                    io.qzz.ifly.agychat.voice.VoiceUiActionRouter.consumePendingIfResumed(a)
+                }
             }
             override fun onActivityPaused(a: Activity) {
                 if (currentResumedActivityRef?.get() === a) {

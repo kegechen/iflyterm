@@ -142,6 +142,7 @@ class ChatActivity : AppCompatActivity() {
         const val EXTRA_INITIAL_SEARCH_QUERY = "initial_search_query"
         const val EXTRA_JUMP_SEQ = "jump_seq"
         const val EXTRA_FOCUS_REVIEW = "focus_review"
+        const val EXTRA_OPEN_SESSION_PANEL = "open_session_panel"
         private val RECEIVE_IMAGE_MIME_TYPES = arrayOf(
             "image/*",
             "image/png",
@@ -171,6 +172,19 @@ class ChatActivity : AppCompatActivity() {
         if (wtPid > 0L && boundPid > 0L) return wtPid == boundPid
         if (convId.isNotBlank() && conversationId.isNotBlank()) return convId == conversationId
         return false
+    }
+
+    internal fun openVoiceRequestedPanel(targetId: String) {
+        if (isFinishing || isDestroyed) return
+        GlobalMoreSheetHelper.dismissAllMenuSheets(this)
+        when (targetId.trim()) {
+            io.qzz.ifly.agychat.voice.VoiceUiActionLogic.TARGET_SESSION_ROLE -> openSessionRoleSheet()
+            io.qzz.ifly.agychat.voice.VoiceUiActionLogic.TARGET_SESSION_ALIAS -> showEditTitleSheet(focusAlias = true)
+            io.qzz.ifly.agychat.voice.VoiceUiActionLogic.TARGET_SESSION_FED_EXPOSURE -> openFedExposureSheetForCurrentSession()
+            io.qzz.ifly.agychat.voice.VoiceUiActionLogic.TARGET_SESSION_FILES -> openSessionFilesSheet()
+            io.qzz.ifly.agychat.voice.VoiceUiActionLogic.TARGET_SESSION_MONITOR -> openMonitorSheet(MonitorSheetHelper.TAB_TASKS)
+            io.qzz.ifly.agychat.voice.VoiceUiActionLogic.TARGET_SESSION_TERMINAL -> openEmbeddedTerminal()
+        }
     }
     private var rootConversationId: String = ""
     private var rootBoundPid: Long = 0L
@@ -568,6 +582,10 @@ class ChatActivity : AppCompatActivity() {
         pendingJumpSeq = intent.getIntExtra(EXTRA_JUMP_SEQ, -1)
         val hasSearchJumpOnEntry = pendingJumpSeq > 0 || pendingInitialSearchQuery.isNotBlank()
         pendingFocusReview = !hasSearchJumpOnEntry && intent.getBooleanExtra(EXTRA_FOCUS_REVIEW, false)
+        val pendingVoiceSessionPanel = intent.getStringExtra(EXTRA_OPEN_SESSION_PANEL).orEmpty().trim()
+        if (pendingVoiceSessionPanel.isNotEmpty()) {
+            intent.removeExtra(EXTRA_OPEN_SESSION_PANEL)
+        }
         rootTitle = initTitle
         binding.tvChatTitle.text = initTitle
         warmSession = ChatSessionStore.getOrCreate(conversationId, boundPid, initTitle, hostId = boundHostId)
@@ -1144,6 +1162,13 @@ class ChatActivity : AppCompatActivity() {
             renderQueuePanel()
             if (pendingJumpSeq > 0 && conversationId.isNotBlank()) {
                 startJumpBackfillIfNeeded()
+            }
+        }
+        if (savedInstanceState == null && pendingVoiceSessionPanel.isNotEmpty()) {
+            binding.root.post {
+                if (!isFinishing && !isDestroyed) {
+                    openVoiceRequestedPanel(pendingVoiceSessionPanel)
+                }
             }
         }
     }

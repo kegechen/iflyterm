@@ -220,6 +220,7 @@ interface VoiceChatStreamListener {
     fun onDelta(text: String) {}
     fun onPendingDispatch(draft: VoicePendingDispatch) {}
     fun onAutoDispatched(deliveryMode: String, summary: String, reason: String = "") {}
+    fun onUiAction(action: io.qzz.ifly.agychat.voice.VoiceUiAction) {}
     fun onHangup(reason: String, farewell: String) {}
     fun onDone(fullText: String, deferredToPush: Boolean = false) {}
     fun onError(message: String, errorCode: String = "") {}
@@ -3515,6 +3516,14 @@ class AgyApiClient(
                             }
                             if (line.startsWith("data:")) {
                                 val data = line.removePrefix("data:").trim()
+                                if (currentEvent == "ui_action") {
+                                    val parsedAction = io.qzz.ifly.agychat.voice.VoiceUiActionLogic
+                                        .parseVoiceUiActionJson(data)
+                                    if (parsedAction != null) {
+                                        listener.onUiAction(parsedAction)
+                                    }
+                                    continue
+                                }
                                 val obj = runCatching { JSONObject(data) }.getOrNull() ?: continue
                                 when (currentEvent) {
                                     "meta" -> {

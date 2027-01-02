@@ -732,10 +732,21 @@ class VoiceSessionService : Service() {
     private var perfTraceEnabled: Boolean = false
     @Volatile
     private var micMutedFlag: Boolean = false
+    private data class PendingFocusSwitch(
+        val turnGen: Long,
+        val targetHostId: String,
+        val targetHostEpoch: Long,
+        val wtPid: Long,
+        val conversationId: String,
+        val title: String
+    )
+
     @Volatile
     private var hangupRequestedByServer: Boolean = false
     @Volatile
     private var hangupServerFarewell: String = ""
+    @Volatile
+    private var pendingFocusSwitch: PendingFocusSwitch? = null
 
     // Soft-mute speech-attempt reminder state (audio thread resets via mutedSpeechResetPending;
     // cooldowns & counters use atomics so UI/serviceScope and audio thread never race).
@@ -1207,6 +1218,7 @@ class VoiceSessionService : Service() {
         audioFocusLost = false
         hangupRequestedByServer = false
         hangupServerFarewell = ""
+        pendingFocusSwitch = null
         hangupWatchdogJob?.cancel()
         hangupWatchdogJob = null
         if (switchedSession || !_state.value.running) {
@@ -3901,6 +3913,7 @@ class VoiceSessionService : Service() {
         sseTurnDone.set(false)
         hangupRequestedByServer = false
         hangupServerFarewell = ""
+        pendingFocusSwitch = null
         val assistantName = VoiceModelPluginStore.getAssistantName(this)
         val thinkingHint = if (micMutedFlag) "$assistantName 思考中（麦已静音）..." else "$assistantName 思考中..."
         updateState {
@@ -4088,6 +4101,42 @@ class VoiceSessionService : Service() {
                     appendEntry("system", label)
                 }
 
+                override fun onUiAction(action: VoiceUiAction) {
+                    if (turnGen != ttsGeneration.get() || stopping.get() || autoConfirmedThisTurn.get()) return
+                    DiagLogStore.log(
+                        "Voice",
+                        "ui_action id=${action.actionId} type=${action.type} target=${action.targetId} kind=${action.targetKind} pid=${action.wtPid} switchFocus=${action.switchVoiceFocus}"
+                    )
+                    VoiceUiActionRouter.enqueueOrDispatch(
+                        context = applicationContext,
+                        action = action,
+                        boundHostId = boundHostId
+                    )
+                    if (VoiceUiActionLogic.shouldDeferVoiceFocusSwitch(action) &&
+                        !hangingUp.get() &&
+                        !hangupRequestedByServer
+                    ) {
+                        val isSameFocus = action.wtPid == focusWtPid &&
+                            (action.conversationId.isBlank() || focusConvId.isBlank() || action.conversationId == focusConvId)
+                        if (!isSameFocus) {
+                            val targetHost = boundHostId.ifBlank { AgyChatApp.instance.getActiveHostId() }
+                            val targetEpoch = if (boundHostEpoch > 0L) boundHostEpoch else AgyChatApp.instance.currentHostEpoch()
+                            synchronized(ttsLock) {
+                                if (turnGen == ttsGeneration.get() && !stopping.get() && !hangingUp.get() && !hangupRequestedByServer) {
+                                    pendingFocusSwitch = PendingFocusSwitch(
+                                        turnGen = turnGen,
+                                        targetHostId = targetHost,
+                                        targetHostEpoch = targetEpoch,
+                                        wtPid = action.wtPid,
+                                        conversationId = action.conversationId,
+                                        title = action.title
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
                 override fun onHangup(reason: String, farewell: String) {
                     if (turnGen != ttsGeneration.get() || stopping.get() || autoConfirmedThisTurn.get()) return
                     DiagLogStore.log("Voice", "server hangup reason=$reason")
@@ -4095,6 +4144,7 @@ class VoiceSessionService : Service() {
                     publishLiveMicLevel(0f)
                     hangupRequestedByServer = true
                     hangupServerFarewell = farewell.trim()
+                    pendingFocusSwitch = null
                     hangingUp.set(true)
                     updateState {
                         it.copy(
@@ -4141,6 +4191,7 @@ class VoiceSessionService : Service() {
                     }
                     if (allPlaybackDone) {
                         if (isHangingUp) {
+                            pendingFocusSwitch = null
                             turnPerf?.finishAndReport("hangup")
                             stopSessionAndSelf()
                         } else {
@@ -4152,18 +4203,21 @@ class VoiceSessionService : Service() {
                                 turnPerf?.finishAndReport("ok")
                                 activeTurnPerfRef.compareAndSet(turnPerf, null)
                             }
-                            val idleHint = if (deferredToPush && fullText.isBlank()) {
-                                if (micMutedFlag) "已发给主会话，回复后自动播报（麦已静音）" else "已发给主会话，回复后自动播报"
-                            } else {
-                                null
+                            if (!consumeAndTriggerPendingFocusSwitchIfReady()) {
+                                val idleHint = if (deferredToPush && fullText.isBlank()) {
+                                    if (micMutedFlag) "已发给主会话，回复后自动播报（麦已静音）" else "已发给主会话，回复后自动播报"
+                                } else {
+                                    null
+                                }
+                                enterListeningAfterTurn(customIdleHint = idleHint)
                             }
-                            enterListeningAfterTurn(customIdleHint = idleHint)
                         }
                     }
                 }
 
                 override fun onError(message: String, errorCode: String) {
                     if (turnGen != ttsGeneration.get() || stopping.get() || autoConfirmedThisTurn.get()) return
+                    pendingFocusSwitch = null
                     if (hangingUp.get()) {
                         turnPerf?.finishAndReport("hangup")
                         stopSessionAndSelf()
@@ -4459,6 +4513,7 @@ class VoiceSessionService : Service() {
                     if (finishedAll) {
                         releaseAudioFocus()
                         if (hangingUp.get() || _state.value.phase == Phase.HANGING_UP) {
+                            pendingFocusSwitch = null
                             if (sseTurnDone.get() && !stopping.get()) {
                                 item.perf?.finishAndReport("hangup")
                                 stopSessionAndSelf()
@@ -4473,7 +4528,11 @@ class VoiceSessionService : Service() {
                                 perfItem?.finishAndReport("ok")
                                 perfItem?.let { activeTurnPerfRef.compareAndSet(it, null) }
                             }
-                            enterListeningAfterTurn()
+                            if (!consumeAndTriggerPendingFocusSwitchIfReady()) {
+                                enterListeningAfterTurn()
+                            }
+                        } else if (sseTurnDone.get() && !stopping.get() && pendingFocusSwitch != null) {
+                            consumeAndTriggerPendingFocusSwitchIfReady()
                         }
                     }
                 }
@@ -5132,9 +5191,142 @@ class VoiceSessionService : Service() {
         releaseAudioFocus()
     }
 
+    private fun consumeAndTriggerPendingFocusSwitchIfReady(): Boolean {
+        val pending = synchronized(ttsLock) {
+            val p = pendingFocusSwitch ?: return false
+            if (stopping.get() || hangingUp.get() || hangupRequestedByServer) {
+                pendingFocusSwitch = null
+                return false
+            }
+            if (p.turnGen != ttsGeneration.get()) {
+                pendingFocusSwitch = null
+                return false
+            }
+            if (!sseTurnDone.get() || ttsPendingUtterances.get() > 0) {
+                return false
+            }
+            pendingFocusSwitch = null
+            p
+        }
+        DiagLogStore.log(
+            "Voice",
+            "deferred voice focus switch (in-process) host=${pending.targetHostId} pid=${pending.wtPid} conv=${pending.conversationId}"
+        )
+        serviceScope.launch(Dispatchers.Main.immediate) {
+            applyDeferredVoiceFocusSwitch(pending)
+        }
+        return true
+    }
+
+    /**
+     * In-process hot-switch for deferred `switch_voice_focus` after TTS drains.
+     * Avoids `startForegroundService(ACTION_START)` / `startForeground(MICROPHONE)` re-entry on
+     * Android 12+/14+ background/lockscreen calls and always restores listening state cleanly.
+     */
+    private fun applyDeferredVoiceFocusSwitch(pending: PendingFocusSwitch) {
+        if (!_state.value.running || stopping.get() || hangingUp.get()) return
+        val sameTarget = pending.wtPid <= 0L || (
+            pending.wtPid == focusWtPid &&
+                (pending.conversationId.isBlank() || pending.conversationId == focusConvId) &&
+                (pending.targetHostId.isBlank() || pending.targetHostId == boundHostId)
+            )
+        if (sameTarget) {
+            enterListeningAfterTurn()
+            return
+        }
+
+        val app = AgyChatApp.instance
+        val effHostId = pending.targetHostId.ifBlank { boundHostId }.ifBlank { app.getActiveHostId() }
+        val effHostEpoch = when {
+            pending.targetHostEpoch > 0L -> pending.targetHostEpoch
+            boundHostEpoch > 0L -> boundHostEpoch
+            else -> app.currentHostEpoch()
+        }
+        val prevVoiceSid = voiceSessionId
+        val prevHostId = boundHostId
+        val prevHostEpoch = boundHostEpoch
+
+        boundHostId = effHostId
+        boundHostEpoch = effHostEpoch
+        focusWtPid = pending.wtPid
+        focusConvId = pending.conversationId.trim()
+        focusTitle = pending.title.trim()
+        voiceSessionId = "v_" + UUID.randomUUID().toString().replace("-", "").take(12)
+        remindedPendingDispatchId = ""
+        pendingCancelSyncJob?.cancel()
+        pendingCancelSyncJob = null
+        resetMutedSpeechReminderState(hideBanner = true)
+
+        stopVoicePushStream()
+        interruptPlaybackAndUpstream()
+        cancelRevokeCountdown()
+        resetAssistantTurnTracking(clearPendingInterrupted = true)
+        activeTurnPerfRef.getAndSet(null)?.finishAndReport("cancelled")
+        pendingPushPerfByTrace.values.forEach { it.finishAndReport("cancelled") }
+        pendingPushPerfByTrace.clear()
+        resetUtterancePerfCounters()
+        synchronized(pushQueueLock) {
+            pushBroadcastInFlight = false
+            announcedPushKeys.clear()
+            pendingPushQueue.clear()
+        }
+        if (prevVoiceSid.isNotBlank() && prevHostId.isNotBlank()) {
+            app.deleteVoiceSessionAsync(prevVoiceSid, io.qzz.ifly.agychat.HostTag(prevHostId, prevHostEpoch))
+        }
+
+        val assistantName = VoiceModelPluginStore.getAssistantName(this)
+        val voiceOpt = VoiceModelPluginStore.getTtsVoiceOption(this)
+        val switchedHint = "已切换到会话：${focusTitle.ifBlank { "#$focusWtPid" }}"
+        updateState {
+            it.copy(
+                assistantName = assistantName,
+                ttsVoiceLabel = voiceOpt.shortLabel,
+                boundHostId = boundHostId,
+                focusConvId = focusConvId,
+                focusWtPid = focusWtPid,
+                focusTitle = focusTitle,
+                focusState = null,
+                voiceSessionId = voiceSessionId,
+                entries = emptyList(),
+                pendingDispatch = null,
+                revokeCountdownMs = 0L
+            )
+        }
+
+        val newSid = voiceSessionId
+        val newPid = focusWtPid
+        val startTag = io.qzz.ifly.agychat.HostTag(boundHostId, boundHostEpoch)
+        val engineMode = VoiceModelPluginStore.getEngineMode(this@VoiceSessionService)
+        serviceScope.launch {
+            val resp = runCatching {
+                app.api.startVoiceSession(
+                    voiceSessionId = newSid,
+                    focusWtPid = newPid,
+                    mode = currentMode,
+                    assistantName = assistantName,
+                    ttsVoice = voiceOpt.id,
+                    ttsVoiceLabel = voiceOpt.shortLabel,
+                    engineMode = engineMode,
+                    hostTag = startTag
+                )
+            }.getOrNull()
+            syncPerfToggleWithHostResponse(resp, startTag)
+            if (_state.value.running &&
+                !stopping.get() &&
+                !hangingUp.get() &&
+                voiceSessionId == newSid &&
+                boundHostId == startTag.hostId
+            ) {
+                startVoicePushStream()
+            }
+        }
+        enterListeningAfterTurn(customIdleHint = switchedHint)
+    }
+
     private fun interruptPlaybackAndUpstream() {
         val prevCall = synchronized(ttsLock) {
             ttsGeneration.incrementAndGet()
+            pendingFocusSwitch = null
             val c = activeSseCall
             activeSseCall = null
             c
@@ -5401,6 +5593,7 @@ class VoiceSessionService : Service() {
     private fun stopSessionAndSelf() {
         if (!stopping.compareAndSet(false, true)) return
         hangingUp.set(true)
+        pendingFocusSwitch = null
         activeTurnPerfRef.getAndSet(null)?.finishAndReport("hangup")
         pendingPushPerfByTrace.values.forEach { it.finishAndReport("hangup") }
         pendingPushPerfByTrace.clear()

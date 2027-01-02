@@ -85,6 +85,8 @@ class MainActivity : AppCompatActivity() {
         const val EXTRA_ROUTE_TITLE = "route_title"
         const val EXTRA_ROUTE_CWD = "route_cwd"
         const val EXTRA_ROUTE_FOCUS_REVIEW = "route_focus_review"
+        const val EXTRA_ROUTE_SESSION_PANEL = "route_session_panel"
+        const val EXTRA_ROUTE_MAIN_PANEL = "route_main_panel"
         private const val INITIAL_HISTORY_LIMIT = 8
         private const val HISTORY_EXPAND_BATCH = 12
         private const val TUNNEL_ERROR_GRACE_MS = 6_000L
@@ -844,6 +846,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    internal fun openVoiceRequestedMainPanel(targetId: String) {
+        if (isFinishing || isDestroyed) return
+        GlobalMoreSheetHelper.dismissAllMenuSheets(this)
+        when (targetId.trim()) {
+            io.qzz.ifly.agychat.voice.VoiceUiActionLogic.TARGET_HOST_MANAGER -> showHostManagerSheet()
+            io.qzz.ifly.agychat.voice.VoiceUiActionLogic.TARGET_HOST_CONNECTION -> showNetworkStatusSheet()
+        }
+    }
+
     private fun handleNotificationRoute(intent: Intent?) {
         if (intent == null) return
         val routeHostId = intent.getStringExtra(EXTRA_ROUTE_HOST_ID).orEmpty()
@@ -852,7 +863,9 @@ class MainActivity : AppCompatActivity() {
         val routeTitle = intent.getStringExtra(EXTRA_ROUTE_TITLE).orEmpty()
         val routeCwd = intent.getStringExtra(EXTRA_ROUTE_CWD).orEmpty()
         val routeFocusReview = intent.getBooleanExtra(EXTRA_ROUTE_FOCUS_REVIEW, false)
-        if (routeHostId.isBlank() && routeConvId.isBlank() && routeWtPid <= 0L) return
+        val routeSessionPanel = intent.getStringExtra(EXTRA_ROUTE_SESSION_PANEL).orEmpty().trim()
+        val routeMainPanel = intent.getStringExtra(EXTRA_ROUTE_MAIN_PANEL).orEmpty().trim()
+        if (routeHostId.isBlank() && routeConvId.isBlank() && routeWtPid <= 0L && routeMainPanel.isBlank()) return
 
         // Immediately clear extras so configuration changes / rotation never replay navigation.
         intent.removeExtra(EXTRA_ROUTE_HOST_ID)
@@ -861,6 +874,8 @@ class MainActivity : AppCompatActivity() {
         intent.removeExtra(EXTRA_ROUTE_TITLE)
         intent.removeExtra(EXTRA_ROUTE_CWD)
         intent.removeExtra(EXTRA_ROUTE_FOCUS_REVIEW)
+        intent.removeExtra(EXTRA_ROUTE_SESSION_PANEL)
+        intent.removeExtra(EXTRA_ROUTE_MAIN_PANEL)
 
         val app = AgyChatApp.instance
         if (routeHostId.isNotBlank()) {
@@ -872,6 +887,14 @@ class MainActivity : AppCompatActivity() {
             if (app.getActiveHostId() != routeHostId) {
                 app.switchActiveHost(routeHostId)
             }
+        }
+        if (routeMainPanel.isNotBlank() && routeConvId.isBlank() && routeWtPid <= 0L) {
+            binding.root.post {
+                if (!isFinishing && !isDestroyed) {
+                    openVoiceRequestedMainPanel(routeMainPanel)
+                }
+            }
+            return
         }
         val finalHostId = app.getActiveHostId()
         if (finalHostId.isNotBlank() && (routeConvId.isNotBlank() || routeWtPid > 0L)) {
@@ -900,6 +923,9 @@ class MainActivity : AppCompatActivity() {
                     putExtra(ChatActivity.EXTRA_CWD, routeCwd)
                     if (shouldFocusReview) {
                         putExtra(ChatActivity.EXTRA_FOCUS_REVIEW, true)
+                    }
+                    if (routeSessionPanel.isNotBlank()) {
+                        putExtra(ChatActivity.EXTRA_OPEN_SESSION_PANEL, routeSessionPanel)
                     }
                 }
             )
