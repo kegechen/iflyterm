@@ -669,6 +669,8 @@ func TestVoiceA1ReasoningEffortSkipInjectAndZeroLeak(t *testing.T) {
 	vc.skipIPCheckForTest = true
 	vc.httpClient = srv.Client()
 
+	// 2a. Default gated mode: injects reasoning_effort:"none", attaches stable compact Core tool set,
+	// and counts reasoning_content WITHOUT leaking to onDelta.
 	var spoken strings.Builder
 	var reasoningCount int
 	_, err := vc.callUpstreamStreamWithConfigTracked(
@@ -684,15 +686,51 @@ func TestVoiceA1ReasoningEffortSkipInjectAndZeroLeak(t *testing.T) {
 	if gotPayload["reasoning_effort"] != "none" {
 		t.Fatalf("expected reasoning_effort=none in payload, got %#v", gotPayload["reasoning_effort"])
 	}
-	tools, _ := gotPayload["tools"].([]any)
-	if len(tools) != len(voiceConciergeToolDefs()) {
-		t.Fatalf("tools slice must remain intact for KV Prefix Cache: got %d want %d", len(tools), len(voiceConciergeToolDefs()))
+	gatedTools1, _ := gotPayload["tools"].([]any)
+	wantCoreNames := []string{
+		"end_voice_call",
+		"propose_dispatch_to_agent",
+		"save_to_input_draft",
+		"remember_user_preference",
+	}
+	if len(gatedTools1) != len(wantCoreNames) {
+		t.Fatalf("default gated mode should attach compact Core set (%d), got %d", len(wantCoreNames), len(gatedTools1))
+	}
+	for i, wantName := range wantCoreNames {
+		td, _ := gatedTools1[i].(map[string]any)
+		fn, _ := td["function"].(map[string]any)
+		if gotName, _ := fn["name"].(string); gotName != wantName {
+			t.Fatalf("gated Core tool order[%d] = %q, want %q", i, gotName, wantName)
+		}
+	}
+	gatedJSON1, _ := json.Marshal(gatedTools1)
+
+	// Repeat gated call to verify byte-identical tool prefix for KV Prefix Cache stability.
+	gotPayload = nil
+	if _, err := vc.callUpstreamStreamWithConfigTracked(context.Background(), vc.currentConfig(), []voiceMessage{{Role: "user", Content: "再聊一句"}}, nil, nil); err != nil {
+		t.Fatalf("second gated call failed: %v", err)
+	}
+	gatedJSON2, _ := json.Marshal(gotPayload["tools"])
+	if string(gatedJSON1) != string(gatedJSON2) {
+		t.Fatalf("gated Core tool JSON must be byte-identical across turns for KV Prefix Cache")
 	}
 	if spoken.String() != "你好，已经收到。" {
 		t.Fatalf("reasoning content leaked or corrupted spoken delta: got %q", spoken.String())
 	}
 	if reasoningCount != len([]rune("内部思考步骤一"))+len([]rune("补充推理")) {
 		t.Fatalf("unexpected reasoning_chars count: got %d want %d", reasoningCount, len([]rune("内部思考步骤一"))+len([]rune("补充推理")))
+	}
+
+	// 2b. Explicit tool_mode="auto": preserves full 13 tools from voiceConciergeToolDefs().
+	gotPayload = nil
+	autoCfg := vc.currentConfig()
+	autoCfg.ToolMode = "auto"
+	if _, err := vc.callUpstreamStreamWithConfigTracked(context.Background(), autoCfg, []voiceMessage{{Role: "user", Content: "你好"}}, nil, nil); err != nil {
+		t.Fatalf("auto mode call failed: %v", err)
+	}
+	autoTools, _ := gotPayload["tools"].([]any)
+	if len(autoTools) != len(voiceConciergeToolDefs()) {
+		t.Fatalf("tool_mode=auto must preserve full 13 tools: got %d want %d", len(autoTools), len(voiceConciergeToolDefs()))
 	}
 
 	// 3. Skip model (gpt-4o) must NOT send reasoning_effort.

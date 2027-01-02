@@ -509,8 +509,8 @@ func TestVoiceWave1_StreamOptionsOrthogonalAndPerfTelemetry(t *testing.T) {
 		if !reflect.DeepEqual(sv.ToolNames, []string{"lookup_iflyterm_help"}) {
 			t.Fatalf("unexpected tool_names: %v", sv.ToolNames)
 		}
-		if sv.ToolMode != "auto" {
-			t.Fatalf("expected tool_mode=auto, got %q", sv.ToolMode)
+		if sv.ToolMode != "gated" {
+			t.Fatalf("expected default tool_mode=gated, got %q", sv.ToolMode)
 		}
 		if sv.FinishReason != "length" {
 			t.Fatalf("expected finish_reason=length, got %q", sv.FinishReason)

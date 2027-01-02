@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,16 +28,17 @@ var (
 )
 
 type voiceReadGitArgs struct {
-	WTPID         uint32 `json:"wt_pid"`
-	TargetSession string `json:"target_session,omitempty"`
-	Action        string `json:"action,omitempty"`
-	Limit         int    `json:"limit,omitempty"`
-	Since         string `json:"since,omitempty"`
-	Author        string `json:"author,omitempty"`
-	Ref           string `json:"ref,omitempty"`
-	RelPath       string `json:"rel_path,omitempty"`
-	IncludeStat   *bool  `json:"include_stat,omitempty"`
-	Staged        bool   `json:"staged,omitempty"`
+	WTPID           uint32 `json:"wt_pid"`
+	TargetSession   string `json:"target_session,omitempty"`
+	Action          string `json:"action,omitempty"`
+	Limit           int    `json:"limit,omitempty"`
+	Since           string `json:"since,omitempty"`
+	Author          string `json:"author,omitempty"`
+	Ref             string `json:"ref,omitempty"`
+	RelPath         string `json:"rel_path,omitempty"`
+	IncludeStat     *bool  `json:"include_stat,omitempty"`
+	Staged          bool   `json:"staged,omitempty"`
+	SkipBranchProbe bool   `json:"-"` // internal: avoid spawning a 2nd git subprocess for rev-parse
 }
 
 type cappedBuffer struct {
@@ -169,6 +171,7 @@ func runReadOnlyGitCmd(ctx context.Context, cwd string, gitArgs ...string) (stri
 
 	cmd := exec.CommandContext(runCtx, "git", fullArgs...)
 	cmd.Dir = cwd
+	cmd.WaitDelay = 250 * time.Millisecond
 	cmd.Env = append(os.Environ(),
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_OPTIONAL_LOCKS=0",
@@ -343,8 +346,13 @@ func (vc *voiceConciergeManager) toolReadProjectGit(ctx context.Context, args vo
 
 	branchName := ""
 	if action == "log" || action == "diff" || action == "show" {
-		if b, _, berr := runReadOnlyGitCmd(ctx, canonCwd, "rev-parse", "--abbrev-ref", "HEAD"); berr == nil {
-			branchName = strings.TrimSpace(b)
+		// Fast O(1) .git/HEAD read eliminates spawning a 2nd git subprocess on Windows repos.
+		branchName = readGitHeadBranchFast(canonCwd)
+		skipRevParse := args.SkipBranchProbe || (action == "log" && args.IncludeStat != nil && !*args.IncludeStat)
+		if branchName == "" && !skipRevParse {
+			if b, _, berr := runReadOnlyGitCmd(ctx, canonCwd, "rev-parse", "--abbrev-ref", "HEAD"); berr == nil {
+				branchName = strings.TrimSpace(b)
+			}
 		}
 	}
 
@@ -371,4 +379,128 @@ func (vc *voiceConciergeManager) toolReadProjectGit(ctx context.Context, args vo
 		}
 	}
 	return marshalToolJSON(res)
+}
+
+// readGitHeadBranchFast reads the current branch directly from .git/HEAD (supporting both
+// standard repositories and git worktree/submodule .git pointer files) without spawning a
+// second git child process. Returns "" if unreadable so callers may fall back when desired.
+func readGitHeadBranchFast(cwd string) string {
+	dir := filepath.Clean(strings.TrimSpace(cwd))
+	if dir == "" {
+		return ""
+	}
+	for depth := 0; depth < 16; depth++ {
+		dotGit := filepath.Join(dir, ".git")
+		info, err := os.Stat(dotGit)
+		if err == nil {
+			gitDir := dotGit
+			if !info.IsDir() {
+				if !info.Mode().IsRegular() {
+					return ""
+				}
+				// Git worktree or submodule pointer file: "gitdir: <path>"
+				rawPtr, rerr := readFileBounded(dotGit, 1024)
+				if rerr != nil {
+					return ""
+				}
+				line := strings.TrimSpace(string(rawPtr))
+				if idx := strings.IndexAny(line, "\r\n"); idx >= 0 {
+					line = strings.TrimSpace(line[:idx])
+				}
+				low := strings.ToLower(line)
+				if !strings.HasPrefix(low, "gitdir:") {
+					return ""
+				}
+				target := strings.TrimSpace(line[len("gitdir:"):])
+				if target == "" || strings.ContainsFunc(target, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+					return ""
+				}
+				if filepath.IsAbs(target) {
+					gitDir = filepath.Clean(target)
+				} else {
+					gitDir = filepath.Clean(filepath.Join(dir, filepath.FromSlash(target)))
+				}
+			}
+			headPath := filepath.Join(gitDir, "HEAD")
+			if isBlockedDownloadFile(gitDir) || isBlockedDownloadFile(headPath) {
+				return ""
+			}
+			headRaw, herr := readFileBounded(headPath, 512)
+			if herr != nil {
+				return ""
+			}
+			headLine := strings.TrimSpace(string(headRaw))
+			if idx := strings.IndexAny(headLine, "\r\n"); idx >= 0 {
+				headLine = strings.TrimSpace(headLine[:idx])
+			}
+			if strings.HasPrefix(headLine, "ref:") {
+				ref := strings.TrimSpace(strings.TrimPrefix(headLine, "ref:"))
+				if strings.HasPrefix(ref, "refs/heads/") {
+					ref = strings.TrimPrefix(ref, "refs/heads/")
+				}
+				if isSafeVoiceGitBranchName(ref) {
+					return ref
+				}
+				return ""
+			}
+			if isHexCommitHash(headLine) {
+				return "HEAD"
+			}
+			return ""
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return ""
+}
+
+func readFileBounded(path string, maxBytes int64) ([]byte, error) {
+	st, err := os.Stat(path)
+	if err != nil || !st.Mode().IsRegular() {
+		if err != nil {
+			return nil, err
+		}
+		return nil, os.ErrInvalid
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fst, err := f.Stat()
+	if err != nil || !fst.Mode().IsRegular() {
+		if err != nil {
+			return nil, err
+		}
+		return nil, os.ErrInvalid
+	}
+	return io.ReadAll(io.LimitReader(f, maxBytes))
+}
+
+func isHexCommitHash(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeVoiceGitBranchName(name string) bool {
+	if name == "" || len([]rune(name)) > 128 {
+		return false
+	}
+	for _, r := range name {
+		if r <= 0x20 || r == 0x7f || r == '<' || r == '>' || r == '"' || r == '\'' || r == '`' || r == '\\' {
+			return false
+		}
+	}
+	return true
 }

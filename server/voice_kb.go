@@ -968,3 +968,109 @@ func lookupIFlyTermHelp(args voiceKBQueryArgs, env voiceClientEnv) string {
 		Items:      items,
 	}, voiceKBMaxOutputRunes)
 }
+
+var voiceKBExplicitHelpPhrases = []string{
+	"怎么开", "怎么用", "怎么升", "怎么换",
+	"如何使用", "怎么使用", "怎么设置", "怎么开启", "怎么关闭", "怎么发起",
+	"快捷键", "圆桌", "配对", "中转", "语音怎么", "声纹", "防打断",
+	"跨机", "体验版", "beta版", "iflyterm", "支持ios", "支持 ios", "ios怎么", "ios 怎么",
+}
+
+// voiceKBPrecheckMatch performs a 0ms in-memory check (explicit product-help phrases or BM25 score >= voiceKBMinScore)
+// to decide whether lookup_iflyterm_help should be dynamically attached in gated tool mode.
+func voiceKBPrecheckMatch(query string) bool {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return false
+	}
+	idx := getVoiceKBIndex()
+	normQuery := idx.applyOneWayASR(q)
+	if normQuery == "" {
+		return false
+	}
+	for _, phrase := range voiceKBExplicitHelpPhrases {
+		if strings.Contains(normQuery, phrase) {
+			return true
+		}
+	}
+	if idx.loadErr != nil || len(idx.docs) == 0 {
+		return false
+	}
+
+	targetPlatform, _ := resolveEffectiveTargetPlatform("auto", normQuery, voiceClientEnv{ClientPlatform: "android"})
+	qTerms, origCompounds := idx.buildWeightedQueryTerms(normQuery)
+	origTermCount := 0
+	for _, qw := range qTerms {
+		if qw >= 1.0 {
+			origTermCount++
+		}
+	}
+
+	for i := range idx.docs {
+		d := &idx.docs[i]
+		sAlias := bm25FieldScore(d.aliasesField, idx.avgAliasLen, qTerms, idx.idf)
+		sTitle := bm25FieldScore(d.titleField, idx.avgTitleLen, qTerms, idx.idf)
+		sKey := bm25FieldScore(d.keywordsField, idx.avgKeyLen, qTerms, idx.idf)
+		sBody := bm25FieldScore(d.bodyField, idx.avgBodyLen, qTerms, idx.idf)
+
+		lexical := 3.5*sAlias + 3.0*sTitle + 2.5*sKey + 1.0*sBody
+		boost := 0.0
+		hasExactSignal := false
+
+		for _, code := range d.lowerTSCodes {
+			if len(code) >= 3 && strings.Contains(normQuery, code) {
+				boost += 8.0
+				hasExactSignal = true
+				break
+			}
+		}
+		if !hasExactSignal {
+			for _, al := range d.lowerAliases {
+				if utf8.RuneCountInString(al) >= 2 && strings.Contains(normQuery, al) {
+					boost += 5.0
+					hasExactSignal = true
+					break
+				}
+			}
+		}
+		if !hasExactSignal {
+			for ct := range origCompounds {
+				if d.lowerKeywords[ct] {
+					boost += 3.5
+					hasExactSignal = true
+					break
+				}
+			}
+		}
+		if d.entry.ID == "ios_platform_support" && targetPlatform == "ios" && isGenericIOSUsageQuery(normQuery) {
+			boost += 6.0
+			hasExactSignal = true
+		}
+		if !hasExactSignal {
+			matchedOrig := 0
+			matchedTitleOrKey := false
+			for term, qw := range qTerms {
+				if qw < 1.0 || strings.HasPrefix(term, "么") {
+					continue
+				}
+				inTK := d.titleField.tf[term] > 0 || d.keywordsField.tf[term] > 0
+				if inTK {
+					matchedTitleOrKey = true
+				}
+				if inTK || d.aliasesField.tf[term] > 0 || d.bodyField.tf[term] > 0 {
+					matchedOrig++
+				}
+			}
+			// Skip incidental single-term hits on raw conversational speech (e.g. "挂了吧" hitting
+			// one bigram inside alias "后台服务挂了怎么办", or "连接池怎么配" hitting only "连接")
+			// unless at least 2 substantive original terms matched (or 1 for very short title/keyword queries).
+			if (origTermCount >= 3 && matchedOrig <= 1) || (matchedOrig <= 1 && !matchedTitleOrKey) {
+				continue
+			}
+		}
+		if lexical+boost >= voiceKBMinScore {
+			return true
+		}
+	}
+	return false
+}
