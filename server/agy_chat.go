@@ -8239,6 +8239,27 @@ func (pol *downloadFilePolicy) isUploadedImageFile(canonicalPath string) bool {
 	return false
 }
 
+// isInUploadsDir checks whether canonicalPath lies within the pre-expanded uploads directory
+// regardless of file extension. Security allowlists MUST continue to use isUploadedImageFile
+// (strict image extension check); this helper is exclusively for clean-view classification.
+func (pol *downloadFilePolicy) isInUploadsDir(canonicalPath string) bool {
+	if strings.TrimSpace(canonicalPath) == "" {
+		return false
+	}
+	var roots []string
+	if pol != nil {
+		roots = pol.uploadsRoots
+	} else {
+		roots = expandPathWithSymlinks([]string{uploadsRootDirPath()})
+	}
+	for _, r := range roots {
+		if pathWithinDir(canonicalPath, r) {
+			return true
+		}
+	}
+	return false
+}
+
 func (pol *downloadFilePolicy) exemptDirSetFor(canonicalPath string) map[string]bool {
 	if pol == nil || pol.home == "" {
 		return nil
@@ -9035,6 +9056,7 @@ func registerAgyChatRoutes(
 		convID := strings.TrimSpace(r.URL.Query().Get("conversation_id"))
 		pidNum, _ := strconv.Atoi(r.URL.Query().Get("pid"))
 		category := normalizeSessionFileCategoryParam(r.URL.Query().Get("category"))
+		scope := r.URL.Query().Get("scope")
 		query := r.URL.Query().Get("q")
 		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
 		if offset < 0 {
@@ -9114,6 +9136,7 @@ func registerAgyChatRoutes(
 			ConversationID:  convID,
 			BoundPID:        boundPID,
 			Category:        category,
+			Scope:           scope,
 			Query:           query,
 			Offset:          offset,
 			Limit:           limit,

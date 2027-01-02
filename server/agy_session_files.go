@@ -25,6 +25,21 @@ const (
 	sessionFilesMaxQueryTokens  = 5
 	sessionFilesMaxRecentSeqs   = 5
 	sessionFilesIndexCacheLimit = 64
+	sessionFilesScopeClean      = "clean"
+	sessionFilesScopeAll        = "all"
+)
+
+type sessionFileSourceFlags uint32
+
+const (
+	sfUserUpload        sessionFileSourceFlags = 1 << iota // uploads/ dir (any role), human explicit [附图路径/本地路径/附件:], or Attachment.LocalPath
+	sfAStudioAttachment                                    // AStudio cloud attachment
+	sfUserMsgRef                                           // Human (non-protocol) user message body reference (after stripping leading [引用消息] block)
+	sfPeerMsgRef                                           // Inter-agent protocol message ([REQ/ACK/DONE/PING/PROGRESS/NOTE/RT]) reference
+	sfAssistantMsgRef                                      // Assistant message body mention / deliverable
+	sfToolGenerated                                        // Image generation / export / render tool output
+	sfToolWrite                                            // write_file / edit_file / apply_patch write
+	sfToolRead                                             // read_file / view pure read
 )
 
 // SessionFileCounts summarizes the 5 category tabs after security filtering, dedup, and query matching.
@@ -84,6 +99,7 @@ type rawSessionFileEntry struct {
 	attSizeBytes int64
 	isCloudOnly  bool
 	sourceKind   string
+	sourceFlag   sessionFileSourceFlags
 	toolName     string
 	seq          int
 	msgID        string
@@ -188,6 +204,7 @@ type sessionFileAccessResult struct {
 	ErrorMessage  string
 	WebRootMatch  string
 	InUploadsDir  bool
+	InUploadsRoot bool
 }
 
 func (m *agyManager) collectWebGatewayAllowedRoots(getCachedTitle func(uint32) string) []string {
@@ -429,6 +446,7 @@ func checkSessionFileAccessWithPolicy(
 			FileInfo:      fi,
 			WebRootMatch:  matchedRoot,
 			InUploadsDir:  inUploads,
+			InUploadsRoot: inUploads || pol.isInUploadsDir(canonicalPath),
 		}
 	}
 
@@ -451,6 +469,7 @@ func checkSessionFileAccessWithPolicy(
 			MtimeMs:       fi.ModTime().UnixMilli(),
 			FileInfo:      fi,
 			InUploadsDir:  pol.isUploadedImageFile(canonicalPath),
+			InUploadsRoot: pol.isInUploadsDir(canonicalPath),
 		}
 	}
 	if os.IsNotExist(evalErr) {
@@ -470,6 +489,7 @@ func checkSessionFileAccessWithPolicy(
 			StatusCode:    http.StatusNotFound,
 			ErrorMessage:  "文件不存在: " + filepath.Base(absPath),
 			InUploadsDir:  pol.isUploadedImageFile(absPath),
+			InUploadsRoot: pol.isInUploadsDir(absPath),
 		}
 	}
 	return sessionFileAccessResult{
@@ -517,6 +537,20 @@ var (
 	lineNumSuffixRe       = regexp.MustCompile(`:\d+(?:-\d+)?$`)
 	markdownLineFragRe    = regexp.MustCompile(`(?i)#L\d+(?:-L?\d+)?$`)
 	validFileExtRe        = regexp.MustCompile(`^\.[a-zA-Z0-9]{1,12}$`)
+
+	// Voice directive / leading quote block / inter-agent protocol matchers (strictly linear-time).
+	sfVoiceInlinePrefixRe = regexp.MustCompile(`^[ \t]*【语音输入[^】\r\n]*】[ \t]*`)
+	sfQuoteHeaderRe       = regexp.MustCompile(`^\[引用消息(?:[ \t]*#(\d+))?(?:(?:[ \t]*[·•|\-][ \t]*|[ \t]+)([^\s·•|\-\]][^\]]*?))?(?:[ \t]*[·•|\-])?[ \t]*\]$`)
+	sfQuoteFooterRe       = regexp.MustCompile(`^\[/引用消息\]\s*$`)
+	sfPeerSingleTagRe     = regexp.MustCompile(`(?i)^\[\s*(?:(ACK|DONE|PING|PROGRESS|PROG|NOTE)\s+)?(REQ-[A-Za-z0-9][A-Za-z0-9_-]{1,59})(?:\s+@[^\]\r\n]{1,64})?\s*\]`)
+	sfPeerPlaceholderRe   = regexp.MustCompile(`(?i)^REQ-(?:XXXX|0000)(?:-|$)`)
+	sfRTBracketTagRe      = regexp.MustCompile(`(?i)^\[\s*(?:(?:REQ|DONE|ACK|PING|PROGRESS|NOTE)\s+)?(RT-[A-Za-z0-9][A-Za-z0-9_-]{2,48}|RTFF(?:[-_A-Za-z0-9]{1,48})?)(?:\s+@[^\]\r\n]{1,64})?\s*\]`)
+	sfRTBareRTFFRe        = regexp.MustCompile(`(?i)^(?:(?:REQ|DONE)\s+)?RTFF(?:[-_][A-Za-z0-9_-]{1,48}|[A-Za-z0-9]{2,48})?(?:\s*[:：\-]|\s|$)`)
+	sfRTCommentRe         = regexp.MustCompile(`(?i)^<!--\s*RT:[^>\r\n]{1,160}-->`)
+
+	// Clean-view noise file name matchers (E1 Agent IPC, E2 Git commit/patch).
+	sfAgentIPCNoiseNameRe = regexp.MustCompile(`^(?:(?:msg|ack|done|ping|note|prog|progress|reply|notify|peer|send[_-]?(?:done|ack|msg|note|ping))(?:[_.-].*)?|(?:req|rt)[_-][0-9a-f]+(?:[_.-].*)?)$`)
+	sfCommitNoiseNameRe   = regexp.MustCompile(`^(?:commit(?:[_.-].*)?|commit_editmsg|merge_msg|squash_msg)$`)
 )
 
 // unquoteToolArgString unwraps single- or double-JSON-encoded string arguments produced by
@@ -728,13 +762,145 @@ func isLikelyWindowsFileCandidate(p string) bool {
 	return true
 }
 
+func stripLeadingVoiceDirectiveForSessionFiles(normalized string) string {
+	s := strings.TrimLeft(normalized, " \t\n")
+	if strings.HasPrefix(s, "[语音模式指令]") {
+		rest := s[len("[语音模式指令]"):]
+		if endIdx := strings.Index(rest, "[/语音模式指令]"); endIdx >= 0 {
+			s = strings.TrimLeft(rest[endIdx+len("[/语音模式指令]"):], " \t\n")
+		}
+	}
+	for {
+		loc := sfVoiceInlinePrefixRe.FindStringIndex(s)
+		if loc == nil {
+			break
+		}
+		s = strings.TrimLeft(s[loc[1]:], " \t\n")
+	}
+	return s
+}
+
+// isInterAgentProtocolUserMessage detects cross-session/roundtable protocol messages persisted
+// as role=="user" (aligned with peer_state.go, collab_roundtable.go, and agent_protocol.js).
+func isInterAgentProtocolUserMessage(content string) bool {
+	if strings.TrimSpace(content) == "" {
+		return false
+	}
+	head := content
+	if len(head) > 4096 {
+		head = head[:4096]
+	}
+	normalized := strings.ReplaceAll(strings.ReplaceAll(head, "\r\n", "\n"), "\r", "\n")
+	trimmed := stripLeadingVoiceDirectiveForSessionFiles(normalized)
+	if trimmed == "" || strings.HasPrefix(trimmed, "[引用消息") {
+		return false
+	}
+	firstLine := trimmed
+	if nl := strings.IndexByte(firstLine, '\n'); nl >= 0 {
+		firstLine = firstLine[:nl]
+	}
+	firstLine = strings.TrimSpace(firstLine)
+	if firstLine == "" {
+		return false
+	}
+
+	// Roundtable bracket / bare RTFF / HTML comment protocol tags.
+	if sfRTBracketTagRe.MatchString(firstLine) || sfRTBareRTFFRe.MatchString(firstLine) || sfRTCommentRe.MatchString(firstLine) {
+		return true
+	}
+
+	// Standard 6-state peer protocol tags on the first line (bounded loop, rejecting REQ-XXXX/REQ-0000 placeholders).
+	if !strings.HasPrefix(firstLine, "[") {
+		return false
+	}
+	cursor := 0
+	for count := 0; count < 8 && cursor < len(firstLine); count++ {
+		for cursor < len(firstLine) && (firstLine[cursor] == ' ' || firstLine[cursor] == '\t') {
+			cursor++
+		}
+		if cursor >= len(firstLine) || firstLine[cursor] != '[' {
+			break
+		}
+		end := cursor + 160
+		if end > len(firstLine) {
+			end = len(firstLine)
+		}
+		slice := firstLine[cursor:end]
+		m := sfPeerSingleTagRe.FindStringSubmatchIndex(slice)
+		if m == nil {
+			break
+		}
+		reqID := slice[m[4]:m[5]]
+		cursor += m[1]
+		if !sfPeerPlaceholderRe.MatchString(reqID) {
+			return true
+		}
+	}
+	return false
+}
+
+// stripLeadingUserQuoteBlock implements the exact line-by-line quote block state machine
+// from ChatQuoteHelper.kt / markdown.js: strips ONLY a leading `[引用消息 ...]` block that has
+// an explicit closing `[/引用消息]` line; if unclosed, returns content verbatim.
+func stripLeadingUserQuoteBlock(content string) string {
+	if !strings.Contains(content, "[引用消息") {
+		return content
+	}
+	normalized := strings.ReplaceAll(strings.ReplaceAll(content, "\r\n", "\n"), "\r", "\n")
+	afterVoice := stripLeadingVoiceDirectiveForSessionFiles(normalized)
+	if !strings.Contains(afterVoice, "[引用消息") {
+		return content
+	}
+	lines := strings.Split(afterVoice, "\n")
+	idx := 0
+	for idx < len(lines) && strings.TrimSpace(lines[idx]) == "" {
+		idx++
+	}
+	if idx >= len(lines) || !sfQuoteHeaderRe.MatchString(strings.TrimSpace(lines[idx])) {
+		return content
+	}
+	closeIdx := -1
+	for j := idx + 1; j < len(lines); j++ {
+		if sfQuoteFooterRe.MatchString(strings.TrimSpace(lines[j])) {
+			closeIdx = j
+			break
+		}
+	}
+	if closeIdx <= idx {
+		return content
+	}
+	if closeIdx+1 >= len(lines) {
+		return ""
+	}
+	return strings.Join(lines[closeIdx+1:], "\n")
+}
+
 func extractContentFileCandidates(content, role string) []rawSessionFileEntry {
 	if strings.TrimSpace(content) == "" {
 		return nil
 	}
+	isUserRole := strings.EqualFold(strings.TrimSpace(role), "user")
+	isPeerProto := isUserRole && isInterAgentProtocolUserMessage(content)
+	scanContent := content
+	if isUserRole && !isPeerProto {
+		scanContent = stripLeadingUserQuoteBlock(content)
+	}
+	if strings.TrimSpace(scanContent) == "" {
+		return nil
+	}
+
+	bodyFlag := sfAssistantMsgRef
+	if isUserRole {
+		if isPeerProto {
+			bodyFlag = sfPeerMsgRef
+		} else {
+			bodyFlag = sfUserMsgRef
+		}
+	}
+
 	var out []rawSessionFileEntry
 	seen := make(map[string]bool)
-	add := func(raw string, sourceKind string) {
+	add := func(raw string, sourceKind string, flag sessionFileSourceFlags) {
 		p := cleanExtractedPathCandidate(raw)
 		if p == "" || hasTrailingPathSeparator(p) {
 			return
@@ -746,11 +912,12 @@ func extractContentFileCandidates(content, role string) []rawSessionFileEntry {
 		out = append(out, rawSessionFileEntry{
 			rawPath:    p,
 			sourceKind: sourceKind,
+			sourceFlag: flag,
 		})
 	}
 
 	// 1. Explicit tags: [附图路径: ...], [本地路径: ...], [附件: ...]
-	for _, m := range explicitFileTagRe.FindAllStringSubmatch(content, -1) {
+	for _, m := range explicitFileTagRe.FindAllStringSubmatch(scanContent, -1) {
 		if len(m) < 3 {
 			continue
 		}
@@ -760,14 +927,20 @@ func extractContentFileCandidates(content, role string) []rawSessionFileEntry {
 			continue
 		}
 		sk := "message_ref"
+		flag := bodyFlag
 		if tag == "附图路径" {
 			sk = "user_upload"
+			flag = sfUserUpload
+		} else if isUserRole && !isPeerProto {
+			// Human user explicit [本地路径: ...] / [附件: ...] counts as user upload and is exempt from E1/E2.
+			sk = "user_upload"
+			flag = sfUserUpload
 		}
-		add(cand, sk)
+		add(cand, sk, flag)
 	}
 
 	// 2. Markdown links/images: [label](file:///...) or ![alt](<abs_path with spaces>)
-	for _, m := range markdownLinkTargetRe.FindAllStringSubmatch(content, -1) {
+	for _, m := range markdownLinkTargetRe.FindAllStringSubmatch(scanContent, -1) {
 		if len(m) < 3 {
 			continue
 		}
@@ -787,46 +960,46 @@ func extractContentFileCandidates(content, role string) []rawSessionFileEntry {
 			continue
 		}
 		if strings.HasPrefix(low, "file:///") {
-			add(target, "message_ref")
+			add(target, "message_ref", bodyFlag)
 			continue
 		}
 		if len(target) >= 3 && ((target[0] >= 'A' && target[0] <= 'Z') || (target[0] >= 'a' && target[0] <= 'z')) && target[1] == ':' && (target[2] == '\\' || target[2] == '/') {
 			if isLikelyWindowsFileCandidate(target) {
-				add(target, "message_ref")
+				add(target, "message_ref", bodyFlag)
 			}
 			continue
 		}
 		if hasControlledPosixRootPrefix(target) && hasValidControlledPosixExt(target) {
-			add(target, "message_ref")
+			add(target, "message_ref", bodyFlag)
 		}
 	}
 
 	// 3. Inline file:/// URIs (leading boundary anchored so https://example.com/file:///... never matches)
-	for _, m := range inlineFileURIRe.FindAllStringSubmatch(content, -1) {
+	for _, m := range inlineFileURIRe.FindAllStringSubmatch(scanContent, -1) {
 		if len(m) >= 2 {
-			add(m[1], "message_ref")
+			add(m[1], "message_ref", bodyFlag)
 		}
 	}
 
 	// 4. Bare Windows absolute paths & controlled POSIX absolute paths (clean line suffixes/punctuation
 	// BEFORE checking extension so POSIX paths like /tmp/.../issue#42.md#L10-L20 or /home/u/a.go:12 are preserved).
-	for _, m := range windowsAbsPathRe.FindAllStringSubmatch(content, -1) {
+	for _, m := range windowsAbsPathRe.FindAllStringSubmatch(scanContent, -1) {
 		if len(m) >= 2 {
 			if cand := cleanExtractedPathCandidate(m[1]); cand != "" && isLikelyWindowsFileCandidate(cand) {
-				add(cand, "message_ref")
+				add(cand, "message_ref", bodyFlag)
 			}
 		}
 	}
-	for _, m := range posixAbsPathRe.FindAllStringSubmatch(content, -1) {
+	for _, m := range posixAbsPathRe.FindAllStringSubmatch(scanContent, -1) {
 		if len(m) >= 2 {
 			if cand := cleanExtractedPathCandidate(m[1]); cand != "" && hasValidControlledPosixExt(cand) {
-				add(cand, "message_ref")
+				add(cand, "message_ref", bodyFlag)
 			}
 		}
 	}
 
-	// Zero syscalls in L1 index build: uploads-directory upgrade to user_upload happens in Step 2
-	// using acc.InUploadsDir.
+	// Zero syscalls in L1 index build: uploads-directory upgrade to sfUserUpload happens in Step 2
+	// using acc.InUploadsRoot.
 	return out
 }
 
@@ -839,6 +1012,17 @@ func hasControlledPosixRootPrefix(p string) bool {
 	return false
 }
 
+func toolSourceKindToFlag(sourceKind string) sessionFileSourceFlags {
+	switch sourceKind {
+	case "tool_generated":
+		return sfToolGenerated
+	case "tool_write":
+		return sfToolWrite
+	default:
+		return sfToolRead
+	}
+}
+
 func buildRawSessionFileEntries(items []AgyChatItem, cwd string) []rawSessionFileEntry {
 	var entries []rawSessionFileEntry
 	for _, it := range items {
@@ -848,6 +1032,7 @@ func buildRawSessionFileEntries(items []AgyChatItem, cwd string) []rawSessionFil
 				continue
 			}
 			sk := classifyToolSourceKind(tool.Name)
+			sf := toolSourceKindToFlag(sk)
 			for _, rawP := range tool.FilePaths {
 				resolvedRaw := resolveToolPathWithCwd(rawP, cwd)
 				if resolvedRaw == "" {
@@ -856,6 +1041,7 @@ func buildRawSessionFileEntries(items []AgyChatItem, cwd string) []rawSessionFil
 				entries = append(entries, rawSessionFileEntry{
 					rawPath:    resolvedRaw,
 					sourceKind: sk,
+					sourceFlag: sf,
 					toolName:   tool.Name,
 					seq:        it.Seq,
 					msgID:      it.ID,
@@ -886,6 +1072,7 @@ func buildRawSessionFileEntries(items []AgyChatItem, cwd string) []rawSessionFil
 					attMimeType:  strings.TrimSpace(att.MimeType),
 					attSizeBytes: att.SizeBytes,
 					sourceKind:   "user_upload",
+					sourceFlag:   sfUserUpload,
 					seq:          it.Seq,
 					msgID:        it.ID,
 					role:         it.Role,
@@ -898,6 +1085,7 @@ func buildRawSessionFileEntries(items []AgyChatItem, cwd string) []rawSessionFil
 					attSizeBytes: att.SizeBytes,
 					isCloudOnly:  true,
 					sourceKind:   "astudio_attachment",
+					sourceFlag:   sfAStudioAttachment,
 					seq:          it.Seq,
 					msgID:        it.ID,
 					role:         it.Role,
@@ -993,7 +1181,7 @@ func formatSessionFileDisplayPath(acc sessionFileAccessResult, cwdRoots []string
 		return base
 	}
 
-	if acc.InUploadsDir {
+	if acc.InUploadsDir || acc.InUploadsRoot {
 		return "uploads/" + base
 	}
 	for _, root := range cwdRoots {
@@ -1176,24 +1364,289 @@ func scoreCompactFuzzySubsequence(lowerName, tok string) int {
 }
 
 // ============================================================================
+// Clean View Noise Filter (E1..E5 Exclusions, R1..R3 Retentions, 4 Guardrails)
+// ============================================================================
+
+func normalizeSessionFilesScopeParam(raw string, isWebGateway bool) string {
+	// Public Temp Web gateway is unconditionally locked to clean view.
+	if isWebGateway {
+		return sessionFilesScopeClean
+	}
+	if strings.EqualFold(strings.TrimSpace(raw), sessionFilesScopeAll) {
+		return sessionFilesScopeAll
+	}
+	return sessionFilesScopeClean
+}
+
+type sessionFilesCleanFilterCtx struct {
+	cwdRoots    []string
+	tempRoots   []string
+	geminiRoots []string
+}
+
+func isCleanMarkdownExt(ext string) bool {
+	switch ext {
+	case ".md", ".markdown", ".mdx":
+		return true
+	default:
+		return false
+	}
+}
+
+func isCleanImageExt(ext string) bool {
+	switch ext {
+	case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".heic", ".avif":
+		return true
+	default:
+		return false
+	}
+}
+
+func isCleanDeliverableExt(ext string) bool {
+	switch ext {
+	case ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".csv", ".epub",
+		".zip", ".tar", ".gz", ".apk", ".exe", ".dmg", ".deb",
+		".mp3", ".wav", ".m4a", ".mp4":
+		return true
+	default:
+		return false
+	}
+}
+
+func isBuildDeliverableArtifactExt(ext string) bool {
+	if isCleanMarkdownExt(ext) || isCleanImageExt(ext) {
+		return true
+	}
+	switch ext {
+	case ".apk", ".exe", ".dmg", ".deb", ".zip":
+		return true
+	default:
+		return false
+	}
+}
+
+func isNoiseCandidateTextOrScriptExt(ext string) bool {
+	switch ext {
+	case "", ".txt", ".py", ".mjs", ".cjs", ".js", ".ts", ".json", ".jsonl",
+		".sh", ".ps1", ".bat", ".cmd", ".log", ".patch", ".diff":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAgentIPCNoiseFile(name, ext string) bool {
+	if !isNoiseCandidateTextOrScriptExt(ext) {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	return sfAgentIPCNoiseNameRe.MatchString(lower)
+}
+
+func isCommitOrPatchNoiseFile(name, ext string) bool {
+	if !isNoiseCandidateTextOrScriptExt(ext) {
+		return false
+	}
+	if ext == ".patch" || ext == ".diff" {
+		return true
+	}
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	return sfCommitNoiseNameRe.MatchString(lower)
+}
+
+func isTempOrMetaSuffix(name, ext string) bool {
+	switch ext {
+	case ".tmp", ".bak", ".part", ".swp", ".jsonl":
+		return true
+	}
+	lower := strings.ToLower(strings.TrimSpace(name))
+	return strings.HasSuffix(lower, ".metadata.json") || strings.Contains(lower, ".old.")
+}
+
+func normalizedParentDirSlashLower(canonicalPath string) string {
+	dir := filepath.ToSlash(filepath.Dir(filepath.Clean(canonicalPath)))
+	return "/" + strings.ToLower(strings.Trim(dir, "/")) + "/"
+}
+
+func isInUnconditionalNoiseDir(canonicalPath string) bool {
+	if strings.TrimSpace(canonicalPath) == "" {
+		return false
+	}
+	d := normalizedParentDirSlashLower(canonicalPath)
+	for _, seg := range []string{
+		"/.agents/skills/",
+		"/.claude/rules/",
+		"/.gemini/config/",
+		"/node_modules/",
+		"/.git/",
+		"/__pycache__/",
+	} {
+		if strings.Contains(d, seg) {
+			return true
+		}
+	}
+	return false
+}
+
+func isInBuildCacheDir(canonicalPath string) bool {
+	if strings.TrimSpace(canonicalPath) == "" {
+		return false
+	}
+	d := normalizedParentDirSlashLower(canonicalPath)
+	return strings.Contains(d, "/build/") || strings.Contains(d, "/dist/") || strings.Contains(d, "/target/")
+}
+
+func isPathWithinAnyDir(canonicalPath string, roots []string) bool {
+	if strings.TrimSpace(canonicalPath) == "" || len(roots) == 0 {
+		return false
+	}
+	for _, r := range roots {
+		if r != "" && pathWithinDir(canonicalPath, r) {
+			return true
+		}
+	}
+	return false
+}
+
+// isInGeminiBrainScratch matches `<geminiRoot>/<conv_id>/scratch/...` strictly anchored under
+// pre-expanded pol.geminiRoots so user repo directories like `repo/scratch/` are never misclassified.
+func isInGeminiBrainScratch(canonicalPath string, geminiRoots []string) bool {
+	if strings.TrimSpace(canonicalPath) == "" || len(geminiRoots) == 0 {
+		return false
+	}
+	cleanTarget := filepath.Clean(canonicalPath)
+	for _, root := range geminiRoots {
+		if root == "" || !pathWithinDir(cleanTarget, root) {
+			continue
+		}
+		rel, err := filepath.Rel(root, cleanTarget)
+		if err != nil || rel == "" || rel == "." || strings.HasPrefix(rel, "..") {
+			continue
+		}
+		parts := strings.Split(filepath.ToSlash(rel), "/")
+		if len(parts) >= 3 && parts[0] != "" && parts[0] != "." && parts[0] != ".." && strings.EqualFold(parts[1], "scratch") {
+			return true
+		}
+	}
+	return false
+}
+
+func shouldKeepSessionFileInCleanView(agg *aggregatedSessionFile, ctx sessionFilesCleanFilterCtx) bool {
+	if agg == nil {
+		return false
+	}
+	src := agg.sources
+	hasUserUpload := src&sfUserUpload != 0
+	hasAStudio := src&sfAStudioAttachment != 0
+	hasUserMsgRef := src&sfUserMsgRef != 0
+	hasPeerMsgRef := src&sfPeerMsgRef != 0
+	hasAssistantMsgRef := src&sfAssistantMsgRef != 0
+	hasToolGenerated := src&sfToolGenerated != 0
+	hasToolWrite := src&sfToolWrite != 0
+
+	// R1-②: AStudio cloud attachments are always kept.
+	if agg.isCloudOnly || hasAStudio {
+		return true
+	}
+
+	// E5-②: Non-existent local ghost paths are hidden in clean view.
+	if !agg.item.Exists {
+		return false
+	}
+
+	// R1-①: User uploads (uploads/ dir regardless of role, human explicit tags, Attachment.LocalPath)
+	// are 100% preserved and exempt from E1/E2/E3/E4.
+	if hasUserUpload {
+		return true
+	}
+
+	// E4-①: Pure internal tool_read (no user upload/attachment/message ref/write/generate).
+	if !hasUserMsgRef && !hasPeerMsgRef && !hasAssistantMsgRef && !hasToolGenerated && !hasToolWrite {
+		return false
+	}
+
+	name := agg.item.Name
+	ext := agg.lowerExt
+	canon := agg.canonicalPath
+
+	// E4-②: Unconditional noise directories (.agents/skills/, .claude/rules/, .gemini/config/,
+	// node_modules/, .git/, __pycache__/).
+	if isInUnconditionalNoiseDir(canon) {
+		return false
+	}
+
+	// E1 & E2: Agent IPC files & Git commit/patch temp files (strictly text/script/data/patch/no-ext).
+	if isAgentIPCNoiseFile(name, ext) || isCommitOrPatchNoiseFile(name, ext) {
+		return false
+	}
+
+	// E4-③: build/ / dist/ / target/ cache dirs, exempting deliverable artifacts (.apk/.exe/.dmg/.deb/.zip/.md/images).
+	if isInBuildCacheDir(canon) {
+		isDeliverable := isBuildDeliverableArtifactExt(ext) &&
+			(hasUserMsgRef || hasAssistantMsgRef || hasPeerMsgRef || hasToolGenerated || hasToolWrite)
+		if !isDeliverable {
+			return false
+		}
+	}
+
+	// R1-③: Human (non-protocol) user message body reference.
+	if hasUserMsgRef {
+		return true
+	}
+
+	// Precompute E3 location flags (inCwd takes precedence over inSystemTemp).
+	inScratch := isInGeminiBrainScratch(canon, ctx.geminiRoots)
+	inCwd := isPathWithinAnyDir(canon, ctx.cwdRoots)
+	inSystemTemp := !inCwd && isPathWithinAnyDir(canon, ctx.tempRoots)
+
+	// R2: Core deliverables — Markdown & Images (kept even in brain/<id>/scratch/ or system temp).
+	if isCleanMarkdownExt(ext) || isCleanImageExt(ext) {
+		return true
+	}
+
+	// E3-③: Temp/metadata suffixes always excluded for non-userUpload/non-userMsgRef non-MD/non-image.
+	if isTempOrMetaSuffix(name, ext) {
+		return false
+	}
+
+	// R3: Explicit deliverable non-code formats (.pdf/.docx/.xlsx/.pptx/.csv/.epub/.zip/.tar/.gz/.apk/.exe/.dmg/.deb/.mp3/.wav/.m4a/.mp4).
+	if isCleanDeliverableExt(ext) {
+		return hasAssistantMsgRef || hasPeerMsgRef || hasToolGenerated || (hasToolWrite && !inScratch && !inSystemTemp)
+	}
+
+	// E3-①/② & E5-①: Non-deliverable intermediate/source/script/config files.
+	return false
+}
+
+// ============================================================================
 // Query Execution Pipeline (with injectable statFn for deferred-Lstat testing)
 // ============================================================================
 
 type sessionFilesQueryParams struct {
-	ConversationID string
-	BoundPID       uint32
-	Category       string
-	Query          string
-	Offset         int
-	Limit          int
-	IsWebGateway   bool
+	ConversationID  string
+	BoundPID        uint32
+	Category        string
+	Scope           string
+	Query           string
+	Offset          int
+	Limit           int
+	IsWebGateway    bool
 	WebAllowedRoots []string
-	Cwd            string
-	StatFn         func(string) (os.FileInfo, error)
+	Cwd             string
+	StatFn          func(string) (os.FileInfo, error)
 }
 
 type aggregatedSessionFile struct {
 	dedupKey         string
+	canonicalPath    string
+	isCloudOnly      bool
+	sources          sessionFileSourceFlags
 	item             SessionFileItem
 	lowerName        string
 	lowerDisplayPath string
@@ -1236,6 +1689,7 @@ func (c *SessionFileCounts) add(category string, delta int) {
 
 func (m *agyManager) querySessionFiles(parsed cachedTranscript, params sessionFilesQueryParams) SessionFilesResponse {
 	category := normalizeSessionFileCategoryParam(params.Category)
+	scope := normalizeSessionFilesScopeParam(params.Scope, params.IsWebGateway)
 	normQuery, tokens := parseSessionFileQueryTokens(params.Query)
 	offset := params.Offset
 	if offset < 0 {
@@ -1267,6 +1721,12 @@ func (m *agyManager) querySessionFiles(parsed cachedTranscript, params sessionFi
 	if c := strings.TrimSpace(params.Cwd); c != "" && filepath.IsAbs(c) {
 		cwdRoots = expandPathWithSymlinks([]string{c})
 	}
+	var tempRoots []string
+	if scope == sessionFilesScopeClean {
+		if td := strings.TrimSpace(os.TempDir()); td != "" {
+			tempRoots = expandPathWithSymlinks([]string{td})
+		}
+	}
 	accessCache := make(map[string]sessionFileAccessResult, 32)
 	byKey := make(map[string]*aggregatedSessionFile, 32)
 
@@ -1282,7 +1742,8 @@ func (m *agyManager) querySessionFiles(parsed cachedTranscript, params sessionFi
 			agg, exists := byKey[dedupKey]
 			if !exists {
 				agg = &aggregatedSessionFile{
-					dedupKey: dedupKey,
+					dedupKey:    dedupKey,
+					isCloudOnly: true,
 					item: SessionFileItem{
 						ID:           makeSessionFileID(dedupKey),
 						Path:         "",
@@ -1296,11 +1757,6 @@ func (m *agyManager) querySessionFiles(parsed cachedTranscript, params sessionFi
 						Exists:       false,
 						Downloadable: false,
 						Previewable:  false,
-						SourceKind:   "astudio_attachment",
-						LatestSeq:    raw.seq,
-						LatestMsgID:  raw.msgID,
-						LatestRole:   raw.role,
-						LatestAt:     raw.createdAt,
 					},
 					lowerName:        strings.ToLower(name),
 					lowerDisplayPath: strings.ToLower(name),
@@ -1335,16 +1791,13 @@ func (m *agyManager) querySessionFiles(parsed cachedTranscript, params sessionFi
 			ext := strings.ToLower(filepath.Ext(name))
 			cat, catPreviewable := classifySessionFileCategory(ext)
 			displayPath := formatSessionFileDisplayPath(acc, cwdRoots, pol.homeCandidates, params.IsWebGateway)
-			sourceKind := raw.sourceKind
-			if acc.InUploadsDir && strings.EqualFold(raw.role, "user") {
-				sourceKind = "user_upload"
-			}
 			sizeBytes := acc.SizeBytes
 			if !acc.Exists && raw.attSizeBytes > 0 {
 				sizeBytes = raw.attSizeBytes
 			}
 			agg = &aggregatedSessionFile{
-				dedupKey: dedupKey,
+				dedupKey:      dedupKey,
+				canonicalPath: acc.CanonicalPath,
 				item: SessionFileItem{
 					ID:           makeSessionFileID(dedupKey),
 					Path:         acc.CanonicalPath,
@@ -1358,12 +1811,6 @@ func (m *agyManager) querySessionFiles(parsed cachedTranscript, params sessionFi
 					Exists:       acc.Exists,
 					Downloadable: acc.Exists,
 					Previewable:  acc.Exists && catPreviewable,
-					SourceKind:   sourceKind,
-					ToolName:     raw.toolName,
-					LatestSeq:    raw.seq,
-					LatestMsgID:  raw.msgID,
-					LatestRole:   raw.role,
-					LatestAt:     raw.createdAt,
 				},
 				lowerName:        strings.ToLower(name),
 				lowerDisplayPath: strings.ToLower(displayPath),
@@ -1372,7 +1819,21 @@ func (m *agyManager) querySessionFiles(parsed cachedTranscript, params sessionFi
 			}
 			byKey[dedupKey] = agg
 		}
-		agg.mergeOccurrence(raw, acc.InUploadsDir)
+		agg.mergeOccurrence(raw, acc.InUploadsRoot)
+	}
+
+	// Step 2.5: Clean-view noise filter (zero additional os.Lstat; uses Step 2 acc.Exists & lossless source bitmask).
+	if scope == sessionFilesScopeClean {
+		filterCtx := sessionFilesCleanFilterCtx{
+			cwdRoots:    cwdRoots,
+			tempRoots:   tempRoots,
+			geminiRoots: pol.geminiRoots,
+		}
+		for k, agg := range byKey {
+			if !shouldKeepSessionFileInCleanView(agg, filterCtx) {
+				delete(byKey, k)
+			}
+		}
 	}
 
 	// Step 3: Full-history search filtering + counts (after security & dedup & q, before category).
@@ -1445,24 +1906,97 @@ func (m *agyManager) querySessionFiles(parsed cachedTranscript, params sessionFi
 	}
 }
 
-func (a *aggregatedSessionFile) mergeOccurrence(raw rawSessionFileEntry, inUploadsDir bool) {
+func sessionFileSourceKindPriority(sk string) int {
+	switch sk {
+	case "user_upload":
+		return 6
+	case "astudio_attachment":
+		return 5
+	case "tool_generated":
+		return 4
+	case "tool_write":
+		return 3
+	case "message_ref":
+		return 2
+	case "tool_read":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func isToolSourceKind(sk string) bool {
+	return sk == "tool_generated" || sk == "tool_write" || sk == "tool_read"
+}
+
+func inferSourceFlagFromRaw(raw rawSessionFileEntry) sessionFileSourceFlags {
+	switch raw.sourceKind {
+	case "user_upload":
+		return sfUserUpload
+	case "astudio_attachment":
+		return sfAStudioAttachment
+	case "tool_generated":
+		return sfToolGenerated
+	case "tool_write":
+		return sfToolWrite
+	case "tool_read":
+		return sfToolRead
+	case "message_ref":
+		if strings.EqualFold(strings.TrimSpace(raw.role), "user") {
+			return sfUserMsgRef
+		}
+		return sfAssistantMsgRef
+	default:
+		return sfToolRead
+	}
+}
+
+func (a *aggregatedSessionFile) mergeOccurrence(raw rawSessionFileEntry, inUploadsRoot bool) {
+	isFirst := a.item.OccurrenceCount == 0
 	a.item.OccurrenceCount++
 	if raw.seq > 0 {
 		a.seqSet[raw.seq] = true
 	}
-	if raw.seq > a.item.LatestSeq {
+
+	// 1. Unconditionally accumulate lossless source bitmask (outside LatestSeq guard).
+	flag := raw.sourceFlag
+	if flag == 0 {
+		flag = inferSourceFlagFromRaw(raw)
+	}
+	if inUploadsRoot {
+		flag |= sfUserUpload
+	}
+	a.sources |= flag
+
+	// 2. Pick SourceKind strictly by semantic priority and keep ToolName synchronized.
+	sk := raw.sourceKind
+	if inUploadsRoot {
+		sk = "user_upload"
+	}
+	curPrio := sessionFileSourceKindPriority(a.item.SourceKind)
+	newPrio := sessionFileSourceKindPriority(sk)
+	if newPrio > curPrio {
+		a.item.SourceKind = sk
+		if isToolSourceKind(sk) {
+			a.item.ToolName = raw.toolName
+		} else {
+			a.item.ToolName = ""
+		}
+	} else if newPrio == curPrio && newPrio > 0 && isToolSourceKind(sk) {
+		if isFirst || raw.seq >= a.item.LatestSeq {
+			a.item.ToolName = raw.toolName
+		}
+	}
+	if !isToolSourceKind(a.item.SourceKind) {
+		a.item.ToolName = ""
+	}
+
+	// 3. Advance latest message pointer strictly on newer seq (or first occurrence).
+	if isFirst || raw.seq > a.item.LatestSeq {
 		a.item.LatestSeq = raw.seq
 		a.item.LatestMsgID = raw.msgID
 		a.item.LatestRole = raw.role
 		a.item.LatestAt = raw.createdAt
-		sk := raw.sourceKind
-		if inUploadsDir && strings.EqualFold(raw.role, "user") {
-			sk = "user_upload"
-		}
-		if sk != "" {
-			a.item.SourceKind = sk
-		}
-		a.item.ToolName = raw.toolName
 	}
 }
 

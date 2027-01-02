@@ -176,6 +176,7 @@ func TestSessionFiles_01_LongContentTruncationResistance(t *testing.T) {
 	resp := mgr.querySessionFiles(cachedTranscript{items: allItems, lastSeq: 4}, sessionFilesQueryParams{
 		ConversationID: "conv-01",
 		Cwd:            workDir,
+		Scope:          sessionFilesScopeAll,
 	})
 	if resp.Total != 5 {
 		t.Fatalf("expected 5 aggregated files, got %d: %+v", resp.Total, resp.Items)
@@ -222,6 +223,7 @@ func TestSessionFiles_02_MultiSourceContentExtractionAndNoFalsePositives(t *test
 	resp := mgr.querySessionFiles(cachedTranscript{items: items, lastSeq: 2}, sessionFilesQueryParams{
 		ConversationID: "conv-02",
 		Cwd:            workDir,
+		Scope:          sessionFilesScopeAll,
 	})
 	if resp.Total != 3 {
 		t.Fatalf("expected exactly 3 valid files (no /api/agy/chat, /clear, or URL false positives), got %d: %+v", resp.Total, resp.Items)
@@ -327,6 +329,7 @@ func TestSessionFiles_04_ZeroSideChannelSensitiveFilesAndJunction(t *testing.T) 
 	allResp := mgr.querySessionFiles(cachedTranscript{items: items, lastSeq: 10}, sessionFilesQueryParams{
 		ConversationID: "conv-04",
 		Cwd:            workDir,
+		Scope:          sessionFilesScopeAll,
 	})
 	if allResp.Total != 1 || allResp.Counts.All != 1 || len(allResp.Items) != 1 || allResp.Items[0].Name != "readme.md" {
 		t.Fatalf("SIDE-CHANNEL VIOLATION: sensitive files leaked into items/counts/total: %+v", allResp)
@@ -336,10 +339,36 @@ func TestSessionFiles_04_ZeroSideChannelSensitiveFilesAndJunction(t *testing.T) 
 		qResp := mgr.querySessionFiles(cachedTranscript{items: items, lastSeq: 10}, sessionFilesQueryParams{
 			ConversationID: "conv-04",
 			Cwd:            workDir,
+			Scope:          sessionFilesScopeAll,
 			Query:          probe,
 		})
 		if qResp.Total != 0 || qResp.Counts.All != 0 || len(qResp.Items) != 0 {
 			t.Fatalf("SIDE-CHANNEL VIOLATION: query %q leaked blocked file: %+v", probe, qResp)
+		}
+	}
+
+	// Companion scope=clean assertions: write_file readme.md visible, sensitive files/junction/symlink remain zero side-channel.
+	cleanItems := append(items, AgyChatItem{
+		Seq:   11,
+		ID:    "t11",
+		Role:  "tool",
+		Tools: []AgyChatTool{{Name: "write_file", FilePaths: toolPaths}},
+	})
+	cleanResp := mgr.querySessionFiles(cachedTranscript{items: cleanItems, lastSeq: 11}, sessionFilesQueryParams{
+		ConversationID: "conv-04-clean",
+		Cwd:            workDir,
+	})
+	if cleanResp.Total != 1 || cleanResp.Counts.All != 1 || len(cleanResp.Items) != 1 || cleanResp.Items[0].Name != "readme.md" {
+		t.Fatalf("SIDE-CHANNEL VIOLATION (scope=clean): expected only readme.md, got %+v", cleanResp)
+	}
+	for _, probe := range []string{".env", "web.json", "id_rsa", "disguised"} {
+		qResp := mgr.querySessionFiles(cachedTranscript{items: cleanItems, lastSeq: 11}, sessionFilesQueryParams{
+			ConversationID: "conv-04-clean",
+			Cwd:            workDir,
+			Query:          probe,
+		})
+		if qResp.Total != 0 || qResp.Counts.All != 0 || len(qResp.Items) != 0 {
+			t.Fatalf("SIDE-CHANNEL VIOLATION (scope=clean): query %q leaked blocked file: %+v", probe, qResp)
 		}
 	}
 }
@@ -350,47 +379,68 @@ func TestSessionFiles_05_06_WebGatewaySandboxAndNoCrossContextCacheLeak(t *testi
 	outsideDir := filepath.Join(t.TempDir(), "secret_other_repo")
 
 	insideFile := mustWriteSessionFile(t, filepath.Join(workDir, "server", "agy_chat.go"), "package main")
+	insideDoc := mustWriteSessionFile(t, filepath.Join(workDir, "server", "guide.md"), "# guide")
 	uploadFile := mustWriteSessionFile(t, filepath.Join(uploadsDir, "pic.png"), "png")
 	outsideExisting := mustWriteSessionFile(t, filepath.Join(outsideDir, "payroll.xlsx"), "secret")
 	outsideDeleted := filepath.Join(outsideDir, "deleted_secret.md") // does not exist
 
-	items := []AgyChatItem{{
-		Seq:   5,
-		ID:    "m5",
-		Role:  "tool",
-		Tools: []AgyChatTool{{Name: "read_file", FilePaths: []string{insideFile, uploadFile, outsideExisting, outsideDeleted}}},
-	}}
-	ct := cachedTranscript{items: items, lastSeq: 5, size: 123, modNano: 456}
+	items := []AgyChatItem{
+		{
+			Seq:   5,
+			ID:    "m5",
+			Role:  "tool",
+			Tools: []AgyChatTool{{Name: "read_file", FilePaths: []string{insideFile, uploadFile, outsideExisting, outsideDeleted}}},
+		},
+		{
+			Seq:   6,
+			ID:    "m6",
+			Role:  "tool",
+			Tools: []AgyChatTool{{Name: "write_file", FilePaths: []string{insideDoc}}},
+		},
+	}
+	ct := cachedTranscript{items: items, lastSeq: 6, size: 123, modNano: 456}
 	mgr := newAgyManager()
 
-	// Step A: Local caller warms L1 raw index cache -> sees all 4 files (outsideDeleted with exists=false).
+	// Step A: Local caller (scope=all) warms L1 raw index cache -> sees all 5 files (outsideDeleted with exists=false).
 	localResp := mgr.querySessionFiles(ct, sessionFilesQueryParams{
 		ConversationID: "conv-05",
 		Cwd:            workDir,
+		Scope:          sessionFilesScopeAll,
 		IsWebGateway:   false,
 	})
-	if localResp.Total != 4 {
-		t.Fatalf("local caller expected 4 items (including deleted local history), got %d: %+v", localResp.Total, localResp.Items)
+	if localResp.Total != 5 {
+		t.Fatalf("local caller (scope=all) expected 5 items (including deleted local history), got %d: %+v", localResp.Total, localResp.Items)
 	}
 
-	// Step B: Immediately query SAME conversation via RelayTransportWeb (hitting same L1 cache!).
+	// Step B: Immediately query SAME conversation via RelayTransportWeb (hitting same L1 cache!),
+	// even attempting Scope=all -> MUST enforce Web sandbox AND lock scope=clean (guide.md + uploads/pic.png only).
 	webRoots := expandPathWithSymlinks([]string{workDir})
 	webResp := mgr.querySessionFiles(ct, sessionFilesQueryParams{
 		ConversationID:  "conv-05",
 		Cwd:             workDir,
+		Scope:           sessionFilesScopeAll,
 		IsWebGateway:    true,
 		WebAllowedRoots: webRoots,
 	})
 	if webResp.Total != 2 || webResp.Counts.All != 2 || len(webResp.Items) != 2 {
-		t.Fatalf("WEB SANDBOX / CACHE ISOLATION VIOLATION: expected 2 allowed files, got %+v", webResp)
+		t.Fatalf("WEB SANDBOX / CACHE ISOLATION VIOLATION: expected 2 allowed clean files (guide.md & pic.png), got %+v", webResp)
 	}
 	for _, it := range webResp.Items {
-		if it.Name == "payroll.xlsx" || it.Name == "deleted_secret.md" {
-			t.Fatalf("outside-workspace file leaked to RelayTransportWeb: %+v", it)
+		if it.Name == "payroll.xlsx" || it.Name == "deleted_secret.md" || it.Name == "agy_chat.go" {
+			t.Fatalf("disallowed or pure-read noise file leaked to RelayTransportWeb: %+v", it)
 		}
 		if strings.Contains(strings.ToLower(it.DisplayPath), "home") || filepath.IsAbs(it.DisplayPath) {
 			t.Fatalf("RelayTransportWeb display_path leaked host absolute path: %q", it.DisplayPath)
 		}
+	}
+	// Companion local scope=clean on SAME L1 cache must also isolate properly (keeps guide.md & pic.png; drops read-only agy_chat.go, payroll.xlsx, deleted_secret.md).
+	localCleanResp := mgr.querySessionFiles(ct, sessionFilesQueryParams{
+		ConversationID: "conv-05",
+		Cwd:            workDir,
+		IsWebGateway:   false,
+	})
+	if localCleanResp.Total != 2 || localCleanResp.Counts.All != 2 {
+		t.Fatalf("local scope=clean expected 2 items (guide.md & pic.png), got %+v", localCleanResp)
 	}
 	// Querying outside file name under RelayTransportWeb must return total=0
 	probeResp := mgr.querySessionFiles(ct, sessionFilesQueryParams{
@@ -425,6 +475,7 @@ func TestSessionFiles_07_DeferredLstatPerformanceCap(t *testing.T) {
 	resp := mgr.querySessionFiles(cachedTranscript{items: items, lastSeq: 3}, sessionFilesQueryParams{
 		ConversationID: "conv-07",
 		Cwd:            workDir,
+		Scope:          sessionFilesScopeAll,
 		Offset:         0,
 		Limit:          20,
 		StatFn: func(p string) (os.FileInfo, error) {
@@ -440,6 +491,36 @@ func TestSessionFiles_07_DeferredLstatPerformanceCap(t *testing.T) {
 	}
 	if n := statCalls.Load(); n != 200 {
 		t.Fatalf("DUPLICATE LSTAT VIOLATION: expected exactly 200 single-pass statFn calls across 600 refs (zero duplicate Step-6 stat), got %d", n)
+	}
+
+	// Companion scope=clean assertion: 100 written .md + 100 read-only .go (600 raw refs) ->
+	// clean view returns Total=100 while still invoking statFn EXACTLY 200 times (zero extra Lstat).
+	var cleanMDPaths, cleanGoPaths []string
+	for i := 0; i < 100; i++ {
+		cleanMDPaths = append(cleanMDPaths, mustWriteSessionFile(t, filepath.Join(workDir, fmt.Sprintf("doc_%03d.md", i)), "# doc"))
+		cleanGoPaths = append(cleanGoPaths, mustWriteSessionFile(t, filepath.Join(workDir, fmt.Sprintf("src_%03d.go", i)), "package s"))
+	}
+	cleanItems := []AgyChatItem{
+		{Seq: 1, ID: "cm1", Role: "tool", Tools: []AgyChatTool{{Name: "write_file", FilePaths: cleanMDPaths}, {Name: "read_file", FilePaths: cleanGoPaths}}},
+		{Seq: 2, ID: "cm2", Role: "tool", Tools: []AgyChatTool{{Name: "read_file", FilePaths: cleanMDPaths}, {Name: "read_file", FilePaths: cleanGoPaths}}},
+		{Seq: 3, ID: "cm3", Role: "tool", Tools: []AgyChatTool{{Name: "read_file", FilePaths: cleanMDPaths}, {Name: "read_file", FilePaths: cleanGoPaths}}},
+	}
+	var cleanStatCalls atomic.Int32
+	cleanResp := mgr.querySessionFiles(cachedTranscript{items: cleanItems, lastSeq: 3}, sessionFilesQueryParams{
+		ConversationID: "conv-07-clean",
+		Cwd:            workDir,
+		Offset:         0,
+		Limit:          20,
+		StatFn: func(p string) (os.FileInfo, error) {
+			cleanStatCalls.Add(1)
+			return os.Lstat(p)
+		},
+	})
+	if cleanResp.Total != 100 || cleanResp.Counts.All != 100 || cleanResp.Counts.Doc != 100 || cleanResp.Counts.Code != 0 || len(cleanResp.Items) != 20 || !cleanResp.HasMore {
+		t.Fatalf("unexpected scope=clean paging/counts response: %+v", cleanResp)
+	}
+	if n := cleanStatCalls.Load(); n != 200 {
+		t.Fatalf("DUPLICATE LSTAT VIOLATION (scope=clean): expected exactly 200 statFn calls, got %d", n)
 	}
 }
 
@@ -463,6 +544,7 @@ func TestSessionFiles_08_SamePathDedupAndRecentSeqs(t *testing.T) {
 	resp := mgr.querySessionFiles(cachedTranscript{items: items, lastSeq: 120}, sessionFilesQueryParams{
 		ConversationID: "conv-08",
 		Cwd:            workDir,
+		Scope:          sessionFilesScopeAll,
 	})
 	if resp.Total != 1 || len(resp.Items) != 1 {
 		t.Fatalf("expected 1 deduplicated item, got %+v", resp)
@@ -503,6 +585,7 @@ func TestSessionFiles_09_CategoriesAndQuerySyncedCounts(t *testing.T) {
 	resp := mgr.querySessionFiles(cachedTranscript{items: items, lastSeq: 1}, sessionFilesQueryParams{
 		ConversationID: "conv-09",
 		Cwd:            workDir,
+		Scope:          sessionFilesScopeAll,
 		Category:       "doc",
 		Query:          "arch",
 	})
@@ -546,28 +629,28 @@ func TestSessionFiles_10_FullHistoryExtensionAndFuzzySearch(t *testing.T) {
 	mgr := newAgyManager()
 
 	// Unfiltered page 1 (limit=10) only contains newest filler files, NOT seq 5 or 6.
-	page1 := mgr.querySessionFiles(ct, sessionFilesQueryParams{ConversationID: "conv-10", Cwd: workDir, Limit: 10})
+	page1 := mgr.querySessionFiles(ct, sessionFilesQueryParams{ConversationID: "conv-10", Cwd: workDir, Scope: sessionFilesScopeAll, Limit: 10})
 	if page1.Total != 100 || len(page1.Items) != 10 || !page1.HasMore {
 		t.Fatalf("unexpected page 1: total=%d len=%d hasMore=%v", page1.Total, len(page1.Items), page1.HasMore)
 	}
 
 	// Search ".md" hits seq 5
-	rMD := mgr.querySessionFiles(ct, sessionFilesQueryParams{ConversationID: "conv-10", Cwd: workDir, Query: ".md", Limit: 10})
+	rMD := mgr.querySessionFiles(ct, sessionFilesQueryParams{ConversationID: "conv-10", Cwd: workDir, Scope: sessionFilesScopeAll, Query: ".md", Limit: 10})
 	if rMD.Total != 1 || rMD.Items[0].Name != "voice_barge_in_arch.md" {
 		t.Fatalf("search '.md' failed: %+v", rMD)
 	}
 	// Search dotless "pdf" hits seq 6
-	rPDF := mgr.querySessionFiles(ct, sessionFilesQueryParams{ConversationID: "conv-10", Cwd: workDir, Query: "pdf", Limit: 10})
+	rPDF := mgr.querySessionFiles(ct, sessionFilesQueryParams{ConversationID: "conv-10", Cwd: workDir, Scope: sessionFilesScopeAll, Query: "pdf", Limit: 10})
 	if rPDF.Total != 1 || rPDF.Items[0].Name != "quarterly_report.pdf" {
 		t.Fatalf("search 'pdf' failed: %+v", rPDF)
 	}
 	// Compact fuzzy "vbi" hits voice_barge_in_arch.md and MUST NOT match sparseNoise
-	rVBI := mgr.querySessionFiles(ct, sessionFilesQueryParams{ConversationID: "conv-10", Cwd: workDir, Query: "vbi", Limit: 10})
+	rVBI := mgr.querySessionFiles(ct, sessionFilesQueryParams{ConversationID: "conv-10", Cwd: workDir, Scope: sessionFilesScopeAll, Query: "vbi", Limit: 10})
 	if rVBI.Total != 1 || rVBI.Items[0].Name != "voice_barge_in_arch.md" {
 		t.Fatalf("fuzzy search 'vbi' failed or matched sparse noise: %+v", rVBI)
 	}
 	// Multi-token AND "voice .md"
-	rMulti := mgr.querySessionFiles(ct, sessionFilesQueryParams{ConversationID: "conv-10", Cwd: workDir, Query: "voice .md", Limit: 10})
+	rMulti := mgr.querySessionFiles(ct, sessionFilesQueryParams{ConversationID: "conv-10", Cwd: workDir, Scope: sessionFilesScopeAll, Query: "voice .md", Limit: 10})
 	if rMulti.Total != 1 || rMulti.Items[0].Name != "voice_barge_in_arch.md" {
 		t.Fatalf("multi-token search 'voice .md' failed: %+v", rMulti)
 	}
@@ -628,6 +711,7 @@ func TestSessionFiles_12_DirectoriesAndUNCSilentlyDropped(t *testing.T) {
 	resp := mgr.querySessionFiles(cachedTranscript{items: items, lastSeq: 1}, sessionFilesQueryParams{
 		ConversationID: "conv-12",
 		Cwd:            workDir,
+		Scope:          sessionFilesScopeAll,
 	})
 	if !resp.OK || resp.Total != 1 || resp.Counts.All != 1 || len(resp.Items) != 1 || resp.Items[0].Name != "ok.txt" {
 		t.Fatalf("expected only ok.txt after dropping dirs & UNC, got %+v", resp)
@@ -822,10 +906,10 @@ func TestSessionFiles_14_RedTeamFixesRegressions(t *testing.T) {
 	}
 	// Pagination with leading Dir0 dropped in Step 2 -> page1=[f3, f2] (has_more=true), page2=[f1] (has_more=false), zero duplicates!
 	p1 := mgr.querySessionFiles(cachedTranscript{items: itemsP0, lastSeq: 4}, sessionFilesQueryParams{
-		ConversationID: "conv-p0", Cwd: workDir, Offset: 0, Limit: 2,
+		ConversationID: "conv-p0", Cwd: workDir, Scope: sessionFilesScopeAll, Offset: 0, Limit: 2,
 	})
 	p2 := mgr.querySessionFiles(cachedTranscript{items: itemsP0, lastSeq: 4}, sessionFilesQueryParams{
-		ConversationID: "conv-p0", Cwd: workDir, Offset: 2, Limit: 2,
+		ConversationID: "conv-p0", Cwd: workDir, Scope: sessionFilesScopeAll, Offset: 2, Limit: 2,
 	})
 	if p1.Total != 3 || !p1.HasMore || len(p1.Items) != 2 || p1.Items[0].Name != "f3.go" || p1.Items[1].Name != "f2.go" {
 		t.Fatalf("P0 PAGING VIOLATION page1: %+v", p1)
@@ -873,6 +957,7 @@ func TestSessionFiles_14_RedTeamFixesRegressions(t *testing.T) {
 	}, sessionFilesQueryParams{
 		ConversationID: "conv-p12",
 		Cwd:            workDir,
+		Scope:          sessionFilesScopeAll,
 	})
 	gotNames := make(map[string]bool)
 	for _, it := range respP12.Items {
@@ -896,5 +981,631 @@ func TestSessionFiles_14_RedTeamFixesRegressions(t *testing.T) {
 	}
 	if !posixGot["/tmp/work/C#/issue#42.md"] || !posixGot["/home/alice/spec.md"] {
 		t.Fatalf("POSIX line-anchor extraction failed: got %+v", posixCands)
+	}
+}
+
+func sessionFileNamesSet(items []SessionFileItem) map[string]SessionFileItem {
+	out := make(map[string]SessionFileItem, len(items))
+	for _, it := range items {
+		out[it.Name] = it
+	}
+	return out
+}
+
+// T1. E1 Agent IPC noise filtering (including hex alpha short codes like req_edcd_01.txt).
+func TestSessionFiles_T1_AgentIPCNoiseFiltering(t *testing.T) {
+	workDir, _ := setupSessionFilesTestEnv(t)
+	noiseNames := []string{
+		"msg_req644_arch.txt",
+		"ack_610.py",
+		"done_501.json",
+		"ping_631.txt",
+		"note_req_1a2b_01.txt",
+		"prog_431_1.json",
+		"progress_02.txt",
+		"reply_0358.txt",
+		"notify_task_01.txt",
+		"send_done_508.mjs",
+		"req_edcd_01.txt",
+		"rt_abcd1234_r1.json",
+		"peer_sync.txt",
+	}
+	var paths []string
+	for _, n := range noiseNames {
+		paths = append(paths, mustWriteSessionFile(t, filepath.Join(workDir, n), "ipc"))
+	}
+	keepMD := mustWriteSessionFile(t, filepath.Join(workDir, "final_report.md"), "# report")
+	paths = append(paths, keepMD)
+
+	items := []AgyChatItem{
+		{Seq: 1, ID: "t1", Role: "tool", Tools: []AgyChatTool{{Name: "write_file", FilePaths: paths}}},
+		{Seq: 2, ID: "a1", Role: "assistant", Content: strings.Join(paths, "\n")},
+	}
+	mgr := newAgyManager()
+	resp := mgr.querySessionFiles(cachedTranscript{items: items, lastSeq: 2}, sessionFilesQueryParams{
+		ConversationID: "conv-t1",
+		Cwd:            workDir,
+	})
+	got := sessionFileNamesSet(resp.Items)
+	if resp.Total != 1 || len(got) != 1 {
+		t.Fatalf("T1 FAILED: expected only final_report.md, got total=%d items=%+v", resp.Total, resp.Items)
+	}
+	if _, ok := got["final_report.md"]; !ok {
+		t.Fatalf("T1 FAILED: final_report.md missing from %+v", resp.Items)
+	}
+}
+
+// T2. E2 Git commit message & patch temp file filtering.
+func TestSessionFiles_T2_CommitAndPatchNoiseFiltering(t *testing.T) {
+	workDir, _ := setupSessionFilesTestEnv(t)
+	noiseNames := []string{
+		"commit_rt3.txt",
+		"COMMIT_EDITMSG",
+		"MERGE_MSG",
+		"SQUASH_MSG",
+		"fix.patch",
+		"changes.diff",
+	}
+	var paths []string
+	for _, n := range noiseNames {
+		paths = append(paths, mustWriteSessionFile(t, filepath.Join(workDir, n), "commit"))
+	}
+	keepMD := mustWriteSessionFile(t, filepath.Join(workDir, "release_notes.md"), "# release")
+	paths = append(paths, keepMD)
+
+	items := []AgyChatItem{
+		{Seq: 1, ID: "t1", Role: "tool", Tools: []AgyChatTool{{Name: "write_file", FilePaths: paths}}},
+		{Seq: 2, ID: "a1", Role: "assistant", Content: strings.Join(paths, "\n")},
+	}
+	mgr := newAgyManager()
+	resp := mgr.querySessionFiles(cachedTranscript{items: items, lastSeq: 2}, sessionFilesQueryParams{
+		ConversationID: "conv-t2",
+		Cwd:            workDir,
+	})
+	if resp.Total != 1 || len(resp.Items) != 1 || resp.Items[0].Name != "release_notes.md" {
+		t.Fatalf("T2 FAILED: expected only release_notes.md, got %+v", resp)
+	}
+}
+
+// T3. Anti-overkill guardrail: non-text deliverables with E1/E2 prefixes AND user uploads (uploads/ or explicit human tags) are 100% preserved.
+func TestSessionFiles_T3_AntiOverkillPrefixAndUserUploadExemption(t *testing.T) {
+	workDir, uploadsDir := setupSessionFilesTestEnv(t)
+	deliverables := []string{
+		mustWriteSessionFile(t, filepath.Join(workDir, "commit_guidelines.md"), "# commit guide"),
+		mustWriteSessionFile(t, filepath.Join(workDir, "msg_protocol_design.md"), "# protocol"),
+		mustWriteSessionFile(t, filepath.Join(workDir, "progress_report.docx"), "docx"),
+		mustWriteSessionFile(t, filepath.Join(workDir, "note_summary.pdf"), "%PDF"),
+		mustWriteSessionFile(t, filepath.Join(workDir, "peer_review.pdf"), "%PDF"),
+		mustWriteSessionFile(t, filepath.Join(workDir, "msg_export.csv"), "a,b\n1,2"),
+		mustWriteSessionFile(t, filepath.Join(workDir, "commit_audit.pdf"), "%PDF"),
+	}
+	uploadMsgTxt := mustWriteSessionFile(t, filepath.Join(uploadsDir, "msg_sample.txt"), "user uploaded txt")
+	humanLocalCommitTxt := mustWriteSessionFile(t, filepath.Join(workDir, "commit_notes.txt"), "human explicit local path")
+
+	items := []AgyChatItem{
+		{Seq: 1, ID: "t1", Role: "tool", Tools: []AgyChatTool{{Name: "write_file", FilePaths: deliverables}}},
+		{Seq: 2, ID: "t2", Role: "tool", Tools: []AgyChatTool{{Name: "read_file", FilePaths: []string{uploadMsgTxt}}}},
+		{Seq: 3, ID: "u1", Role: "user", Content: fmt.Sprintf("[本地路径: %s]\n请帮我整理这份提交说明", humanLocalCommitTxt)},
+	}
+	mgr := newAgyManager()
+	resp := mgr.querySessionFiles(cachedTranscript{items: items, lastSeq: 3}, sessionFilesQueryParams{
+		ConversationID: "conv-t3",
+		Cwd:            workDir,
+	})
+	got := sessionFileNamesSet(resp.Items)
+	want := []string{
+		"commit_guidelines.md",
+		"msg_protocol_design.md",
+		"progress_report.docx",
+		"note_summary.pdf",
+		"peer_review.pdf",
+		"msg_export.csv",
+		"commit_audit.pdf",
+		"msg_sample.txt",
+		"commit_notes.txt",
+	}
+	if resp.Total != len(want) {
+		t.Fatalf("T3 FAILED: expected %d preserved files, got %d: %+v", len(want), resp.Total, resp.Items)
+	}
+	for _, name := range want {
+		if _, ok := got[name]; !ok {
+			t.Fatalf("T3 FAILED: false-positive filtered %q; got=%+v", name, resp.Items)
+		}
+	}
+	if got["msg_sample.txt"].SourceKind != "user_upload" || got["msg_sample.txt"].ToolName != "" {
+		t.Fatalf("T3 FAILED: uploads/msg_sample.txt must have source_kind=user_upload tool_name='', got %+v", got["msg_sample.txt"])
+	}
+	if got["commit_notes.txt"].SourceKind != "user_upload" || got["commit_notes.txt"].ToolName != "" {
+		t.Fatalf("T3 FAILED: human [本地路径: commit_notes.txt] must have source_kind=user_upload tool_name='', got %+v", got["commit_notes.txt"])
+	}
+}
+
+// T4. Lossless source bitmask, compaction-resilient uploads/ classification, ToolName sync, and same-seq read+write merge.
+func TestSessionFiles_T4_SourceBitmaskCompactionAndSameSeqMerge(t *testing.T) {
+	workDir, uploadsDir := setupSessionFilesTestEnv(t)
+	shotA := mustWriteSessionFile(t, filepath.Join(uploadsDir, "shot.jpg"), "jpg")
+	shotCompacted := mustWriteSessionFile(t, filepath.Join(uploadsDir, "compacted_shot.jpg"), "jpg")
+	sameSeqDoc := mustWriteSessionFile(t, filepath.Join(workDir, "same_seq_spec.md"), "# spec")
+
+	items := []AgyChatItem{
+		// Uploaded by user at seq 1, then read_file at seq 5 -> must NOT degrade to tool_read or carry ToolName.
+		{Seq: 1, ID: "u1", Role: "user", Content: fmt.Sprintf("[附图路径: %s]", shotA)},
+		{Seq: 5, ID: "t5", Role: "tool", Tools: []AgyChatTool{{Name: "read_file", FilePaths: []string{shotA}}}},
+		// Compaction scenario: original user message truncated; only tool read_file remains for uploads/ file -> still sfUserUpload!
+		{Seq: 6, ID: "t6", Role: "tool", Tools: []AgyChatTool{{Name: "read_file", FilePaths: []string{shotCompacted}}}},
+		// Same seq: read_file first, write_file second -> must preserve sfToolWrite & SourceKind=tool_write & ToolName=write_file!
+		{Seq: 7, ID: "t7", Role: "tool", Tools: []AgyChatTool{
+			{Name: "read_file", FilePaths: []string{sameSeqDoc}},
+			{Name: "write_file", FilePaths: []string{sameSeqDoc}},
+		}},
+	}
+	mgr := newAgyManager()
+	resp := mgr.querySessionFiles(cachedTranscript{items: items, lastSeq: 7}, sessionFilesQueryParams{
+		ConversationID: "conv-t4",
+		Cwd:            workDir,
+	})
+	got := sessionFileNamesSet(resp.Items)
+	if resp.Total != 3 {
+		t.Fatalf("T4 FAILED: expected 3 preserved files, got %d: %+v", resp.Total, resp.Items)
+	}
+	for _, imgName := range []string{"shot.jpg", "compacted_shot.jpg"} {
+		it, ok := got[imgName]
+		if !ok {
+			t.Fatalf("T4 FAILED: missing %s in %+v", imgName, resp.Items)
+		}
+		if it.SourceKind != "user_upload" || it.ToolName != "" {
+			t.Fatalf("T4 FAILED: %s expected source_kind=user_upload tool_name='', got %+v", imgName, it)
+		}
+	}
+	spec, ok := got["same_seq_spec.md"]
+	if !ok {
+		t.Fatalf("T4 FAILED: same_seq_spec.md dropped after same-seq read+write")
+	}
+	if spec.SourceKind != "tool_write" || spec.ToolName != "write_file" {
+		t.Fatalf("T4 FAILED: same_seq_spec.md expected tool_write/write_file, got %+v", spec)
+	}
+}
+
+// T5. Inter-agent protocol user messages ([REQ-...]/[DONE ...]/[RT-...]) route to sfPeerMsgRef:
+// .md reports & images are kept, while listed .go/.kt source files are filtered.
+func TestSessionFiles_T5_InterAgentProtocolUserMessageRouting(t *testing.T) {
+	workDir, _ := setupSessionFilesTestEnv(t)
+	archMD := mustWriteSessionFile(t, filepath.Join(workDir, "arch_v2.md"), "# arch")
+	mockupPNG := mustWriteSessionFile(t, filepath.Join(workDir, "mockup_ui.png"), "png")
+	goSrc := mustWriteSessionFile(t, filepath.Join(workDir, "handler.go"), "package main")
+	ktSrc := mustWriteSessionFile(t, filepath.Join(workDir, "MainActivity.kt"), "class MainActivity")
+	humanGo := mustWriteSessionFile(t, filepath.Join(workDir, "human_sent.go"), "package main")
+
+	items := []AgyChatItem{
+		{
+			Seq:     1,
+			ID:      "p1",
+			Role:    "user",
+			Content: fmt.Sprintf("[REQ-1a2b-01] 请评审 %s 和 %s，涉及源码 %s", archMD, mockupPNG, goSrc),
+		},
+		{
+			Seq:     2,
+			ID:      "p2",
+			Role:    "user",
+			Content: fmt.Sprintf("[DONE RT-abcd1234-R1-S1] 结论见 %s，排查过 %s", archMD, ktSrc),
+		},
+		// Placeholder REQ-XXXX in human message must NOT be classified as peer protocol.
+		{
+			Seq:     3,
+			ID:      "u3",
+			Role:    "user",
+			Content: fmt.Sprintf("[REQ-XXXX-01] 模板示例，请顺便看下我发的 %s", humanGo),
+		},
+	}
+	mgr := newAgyManager()
+	resp := mgr.querySessionFiles(cachedTranscript{items: items, lastSeq: 3}, sessionFilesQueryParams{
+		ConversationID: "conv-t5",
+		Cwd:            workDir,
+	})
+	got := sessionFileNamesSet(resp.Items)
+	for _, keep := range []string{"arch_v2.md", "mockup_ui.png", "human_sent.go"} {
+		if _, ok := got[keep]; !ok {
+			t.Fatalf("T5 FAILED: expected %q kept, got %+v", keep, resp.Items)
+		}
+	}
+	for _, drop := range []string{"handler.go", "MainActivity.kt"} {
+		if _, bad := got[drop]; bad {
+			t.Fatalf("T5 FAILED: peer protocol source code %q leaked into clean view: %+v", drop, resp.Items)
+		}
+	}
+}
+
+// T6. Leading [引用消息 ...] line-by-line state machine: strips closed quote block (incl. optional leading 【语音输入...】),
+// and preserves content verbatim if closing [/引用消息] line is missing.
+func TestSessionFiles_T6_LeadingQuoteBlockStateMachineStrip(t *testing.T) {
+	workDir, _ := setupSessionFilesTestEnv(t)
+	quotedKT := mustWriteSessionFile(t, filepath.Join(workDir, "QuotedOnly.kt"), "class Q")
+	userBodyMD := mustWriteSessionFile(t, filepath.Join(workDir, "user_real_doc.md"), "# real")
+	unclosedKT := mustWriteSessionFile(t, filepath.Join(workDir, "UnclosedBody.kt"), "class U")
+
+	items := []AgyChatItem{
+		{
+			Seq:  1,
+			ID:   "u1",
+			Role: "user",
+			Content: fmt.Sprintf(
+				"【语音输入】\n[引用消息 #10 | AI 助手]\n> 请查看 %s\n[/引用消息]\n\n请帮我更新 %s",
+				quotedKT, userBodyMD,
+			),
+		},
+		{
+			Seq:  2,
+			ID:   "u2",
+			Role: "user",
+			Content: fmt.Sprintf(
+				"[引用消息 #11 | AI 助手]\n> 没有闭合行，用户正文里提了 %s",
+				unclosedKT,
+			),
+		},
+	}
+	mgr := newAgyManager()
+	resp := mgr.querySessionFiles(cachedTranscript{items: items, lastSeq: 2}, sessionFilesQueryParams{
+		ConversationID: "conv-t6",
+		Cwd:            workDir,
+	})
+	got := sessionFileNamesSet(resp.Items)
+	if _, bad := got["QuotedOnly.kt"]; bad {
+		t.Fatalf("T6 FAILED: quoted .kt inside closed [引用消息] block leaked: %+v", resp.Items)
+	}
+	if _, ok := got["user_real_doc.md"]; !ok {
+		t.Fatalf("T6 FAILED: user body file after closed quote block lost: %+v", resp.Items)
+	}
+	if _, ok := got["UnclosedBody.kt"]; !ok {
+		t.Fatalf("T6 FAILED: unclosed [引用消息] mistakenly stripped user body file: %+v", resp.Items)
+	}
+}
+
+// T7. Precise directory boundaries: pol.geminiRoots/<id>/scratch/ vs user repo/scratch/,
+// unconditional noise dirs, and build/outputs/apk deliverable exemption.
+func TestSessionFiles_T7_PreciseDirectoryBoundariesAndBuildDeliverables(t *testing.T) {
+	workDir, _ := setupSessionFilesTestEnv(t)
+	homeDir := os.Getenv("HOME")
+	brainScratch := filepath.Join(homeDir, ".gemini", "antigravity-cli", "brain", "conv-t7-id", "scratch")
+
+	// Inside brain/<id>/scratch/: .md & .png kept; .html/.mjs/.json/.tmp/.metadata.json filtered.
+	scratchArchMD := mustWriteSessionFile(t, filepath.Join(brainScratch, "arch.md"), "# arch")
+	scratchMockupPNG := mustWriteSessionFile(t, filepath.Join(brainScratch, "mockup.png"), "png")
+	scratchHTML := mustWriteSessionFile(t, filepath.Join(brainScratch, "mockup.html"), "<html>")
+	scratchMJS := mustWriteSessionFile(t, filepath.Join(brainScratch, "render.mjs"), "console.log(1)")
+	scratchJSON := mustWriteSessionFile(t, filepath.Join(brainScratch, "trace.json"), "{}")
+	scratchTmp := mustWriteSessionFile(t, filepath.Join(brainScratch, "draft.tmp"), "tmp")
+	scratchMeta := mustWriteSessionFile(t, filepath.Join(brainScratch, "arch.md.metadata.json"), "{}")
+
+	// User repository repo/scratch/: NOT brain scratch -> .md & .pdf written here MUST be preserved!
+	repoScratchMD := mustWriteSessionFile(t, filepath.Join(workDir, "scratch", "notes.md"), "# repo scratch notes")
+	repoScratchPDF := mustWriteSessionFile(t, filepath.Join(workDir, "scratch", "handout.pdf"), "%PDF")
+
+	// Android build/ deliverable APK kept; build/intermediates/ cache filtered.
+	releaseAPK := mustWriteSessionFile(t, filepath.Join(workDir, "android", "app", "build", "outputs", "apk", "release", "app.apk"), "apk")
+	buildInterm := mustWriteSessionFile(t, filepath.Join(workDir, "android", "app", "build", "intermediates", "classes.dex"), "dex")
+
+	// Unconditional noise dir (.agents/skills/ & node_modules/) filtered even on write_file.
+	skillMD := mustWriteSessionFile(t, filepath.Join(workDir, ".agents", "skills", "demo", "SKILL.md"), "# skill")
+	nodeModMD := mustWriteSessionFile(t, filepath.Join(workDir, "node_modules", "pkg", "README.md"), "# nm")
+
+	allPaths := []string{
+		scratchArchMD, scratchMockupPNG, scratchHTML, scratchMJS, scratchJSON, scratchTmp, scratchMeta,
+		repoScratchMD, repoScratchPDF, releaseAPK, buildInterm, skillMD, nodeModMD,
+	}
+	items := []AgyChatItem{
+		{Seq: 1, ID: "t1", Role: "tool", Tools: []AgyChatTool{{Name: "write_file", FilePaths: allPaths}}},
+		{Seq: 2, ID: "a1", Role: "assistant", Content: fmt.Sprintf("产物：%s", releaseAPK)},
+	}
+	mgr := newAgyManager()
+	resp := mgr.querySessionFiles(cachedTranscript{items: items, lastSeq: 2}, sessionFilesQueryParams{
+		ConversationID: "conv-t7",
+		Cwd:            workDir,
+	})
+	got := sessionFileNamesSet(resp.Items)
+	wantKeep := []string{"arch.md", "mockup.png", "notes.md", "handout.pdf", "app.apk"}
+	wantDrop := []string{"mockup.html", "render.mjs", "trace.json", "draft.tmp", "arch.md.metadata.json", "classes.dex", "SKILL.md", "README.md"}
+
+	for _, k := range wantKeep {
+		if _, ok := got[k]; !ok {
+			t.Fatalf("T7 FAILED: expected %q kept, got %+v", k, resp.Items)
+		}
+	}
+	for _, d := range wantDrop {
+		if _, bad := got[d]; bad {
+			t.Fatalf("T7 FAILED: expected %q filtered, got %+v", d, resp.Items)
+		}
+	}
+}
+
+// T8. Cross-platform Temp & cwd precedence guardrail: inCwd takes precedence over inSystemTemp
+// (protects legitimate deliverables under t.TempDir() workspace while still filtering non-cwd system temp intermediates).
+func TestSessionFiles_T8_CrossPlatformTempAndCwdPrecedenceGuardrail(t *testing.T) {
+	workDir, _ := setupSessionFilesTestEnv(t) // workDir itself sits inside os.TempDir() via t.TempDir()!
+	outsideTempDir := t.TempDir()             // inside os.TempDir(), OUTSIDE workDir
+
+	// Inside cwd (which is under os.TempDir()): write_file .pdf/.md/.png MUST be preserved because inCwd > inSystemTemp.
+	cwdPDF := mustWriteSessionFile(t, filepath.Join(workDir, "delivery_in_cwd.pdf"), "%PDF")
+	cwdMD := mustWriteSessionFile(t, filepath.Join(workDir, "plan_in_cwd.md"), "# plan")
+	cwdPNG := mustWriteSessionFile(t, filepath.Join(workDir, "diagram_in_cwd.png"), "png")
+
+	// Outside cwd inside os.TempDir(): write_file intermediate .pdf/.html/.tmp filtered; .md/.png still allowed by R2.
+	tempPDF := mustWriteSessionFile(t, filepath.Join(outsideTempDir, "temp_write_only.pdf"), "%PDF")
+	tempHTML := mustWriteSessionFile(t, filepath.Join(outsideTempDir, "temp_preview.html"), "<html>")
+	tempTmp := mustWriteSessionFile(t, filepath.Join(outsideTempDir, "scratch.tmp"), "tmp")
+	tempMD := mustWriteSessionFile(t, filepath.Join(outsideTempDir, "temp_report.md"), "# md")
+
+	items := []AgyChatItem{{
+		Seq:  1,
+		ID:   "t1",
+		Role: "tool",
+		Tools: []AgyChatTool{{
+			Name:      "write_file",
+			FilePaths: []string{cwdPDF, cwdMD, cwdPNG, tempPDF, tempHTML, tempTmp, tempMD},
+		}},
+	}}
+	mgr := newAgyManager()
+	resp := mgr.querySessionFiles(cachedTranscript{items: items, lastSeq: 1}, sessionFilesQueryParams{
+		ConversationID: "conv-t8",
+		Cwd:            workDir,
+	})
+	got := sessionFileNamesSet(resp.Items)
+	for _, keep := range []string{"delivery_in_cwd.pdf", "plan_in_cwd.md", "diagram_in_cwd.png", "temp_report.md"} {
+		if _, ok := got[keep]; !ok {
+			t.Fatalf("T8 FAILED: expected %q preserved (inCwd > inSystemTemp or R2), got %+v", keep, resp.Items)
+		}
+	}
+	for _, drop := range []string{"temp_write_only.pdf", "temp_preview.html", "scratch.tmp"} {
+		if _, bad := got[drop]; bad {
+			t.Fatalf("T8 FAILED: expected non-cwd system temp intermediate %q filtered, got %+v", drop, resp.Items)
+		}
+	}
+}
+
+// T9. R3 deliverable formats (.pdf/.docx/.apk/.exe) are preserved while incidental assistant source code refs (.go/.kt/.js) are filtered.
+func TestSessionFiles_T9_DeliverableFormatsVsIncidentalSourceCode(t *testing.T) {
+	workDir, _ := setupSessionFilesTestEnv(t)
+	delivPDF := mustWriteSessionFile(t, filepath.Join(workDir, "architecture.pdf"), "%PDF")
+	delivDOCX := mustWriteSessionFile(t, filepath.Join(workDir, "proposal.docx"), "docx")
+	delivAPK := mustWriteSessionFile(t, filepath.Join(workDir, "client_release.apk"), "apk")
+	delivEXE := mustWriteSessionFile(t, filepath.Join(workDir, "server_cli.exe"), "exe")
+	srcGo := mustWriteSessionFile(t, filepath.Join(workDir, "router.go"), "package main")
+	srcKT := mustWriteSessionFile(t, filepath.Join(workDir, "ViewModel.kt"), "class VM")
+	srcJS := mustWriteSessionFile(t, filepath.Join(workDir, "app.js"), "console.log(1)")
+
+	items := []AgyChatItem{
+		{Seq: 1, ID: "t1", Role: "tool", Tools: []AgyChatTool{{Name: "write_file", FilePaths: []string{delivDOCX, delivEXE, srcGo}}}},
+		{Seq: 2, ID: "a1", Role: "assistant", Content: fmt.Sprintf("交付件：%s %s；顺手引用源码 %s %s %s", delivPDF, delivAPK, srcGo, srcKT, srcJS)},
+	}
+	mgr := newAgyManager()
+	resp := mgr.querySessionFiles(cachedTranscript{items: items, lastSeq: 2}, sessionFilesQueryParams{
+		ConversationID: "conv-t9",
+		Cwd:            workDir,
+	})
+	got := sessionFileNamesSet(resp.Items)
+	for _, keep := range []string{"architecture.pdf", "proposal.docx", "client_release.apk", "server_cli.exe"} {
+		if _, ok := got[keep]; !ok {
+			t.Fatalf("T9 FAILED: expected deliverable %q preserved, got %+v", keep, resp.Items)
+		}
+	}
+	for _, drop := range []string{"router.go", "ViewModel.kt", "app.js"} {
+		if _, bad := got[drop]; bad {
+			t.Fatalf("T9 FAILED: incidental source code %q leaked into clean view: %+v", drop, resp.Items)
+		}
+	}
+}
+
+// T10. Local non-existent ghost paths are hidden in clean view while AStudio cloud attachments remain visible.
+func TestSessionFiles_T10_GhostPathsHiddenWhileAStudioCloudKept(t *testing.T) {
+	workDir, _ := setupSessionFilesTestEnv(t)
+	ghostMD := filepath.Join(workDir, "deleted_draft.md") // intentionally not created
+	ghostNoExt := filepath.Join(workDir, "iflyterm-rt3-fake-src")
+	realMD := mustWriteSessionFile(t, filepath.Join(workDir, "alive_spec.md"), "# alive")
+
+	items := []AgyChatItem{
+		{Seq: 1, ID: "a1", Role: "assistant", Content: fmt.Sprintf("旧草稿 %s 与 %s，当前文档 %s", ghostMD, ghostNoExt, realMD)},
+		{
+			Seq:  2,
+			ID:   "u2",
+			Role: "user",
+			Attachments: []AgyChatAttachment{{
+				Name:      "cloud_design.pdf",
+				MimeType:  "application/pdf",
+				SizeBytes: 8192,
+			}},
+		},
+	}
+	mgr := newAgyManager()
+	resp := mgr.querySessionFiles(cachedTranscript{items: items, lastSeq: 2}, sessionFilesQueryParams{
+		ConversationID: "conv-t10",
+		Cwd:            workDir,
+	})
+	got := sessionFileNamesSet(resp.Items)
+	if resp.Total != 2 || len(got) != 2 {
+		t.Fatalf("T10 FAILED: expected 2 items (alive_spec.md + cloud_design.pdf), got %+v", resp)
+	}
+	if _, ok := got["alive_spec.md"]; !ok {
+		t.Fatalf("T10 FAILED: alive_spec.md missing")
+	}
+	if cloud, ok := got["cloud_design.pdf"]; !ok || cloud.SourceKind != "astudio_attachment" || cloud.Downloadable {
+		t.Fatalf("T10 FAILED: AStudio cloud attachment missing or malformed: %+v", cloud)
+	}
+	if _, bad := got["deleted_draft.md"]; bad {
+		t.Fatalf("T10 FAILED: deleted ghost path leaked into clean view")
+	}
+}
+
+// T11. Clean-view counts/total/has_more consistency & strict 200-file single-pass Lstat budget (zero extra Lstat).
+func TestSessionFiles_T11_CleanViewCountsPagingAnd200FileLstatBudget(t *testing.T) {
+	workDir, _ := setupSessionFilesTestEnv(t)
+	var mdPaths, pngPaths, goPaths []string
+	for i := 0; i < 40; i++ {
+		mdPaths = append(mdPaths, mustWriteSessionFile(t, filepath.Join(workDir, fmt.Sprintf("spec_%02d.md", i)), "# spec"))
+	}
+	for i := 0; i < 15; i++ {
+		pngPaths = append(pngPaths, mustWriteSessionFile(t, filepath.Join(workDir, fmt.Sprintf("fig_%02d.png", i)), "png"))
+	}
+	for i := 0; i < 145; i++ {
+		goPaths = append(goPaths, mustWriteSessionFile(t, filepath.Join(workDir, fmt.Sprintf("impl_%03d.go", i)), "package p"))
+	}
+	items := []AgyChatItem{
+		{Seq: 1, ID: "m1", Role: "tool", Tools: []AgyChatTool{
+			{Name: "write_file", FilePaths: mdPaths},
+			{Name: "generate_image", FilePaths: pngPaths},
+			{Name: "read_file", FilePaths: goPaths},
+		}},
+		{Seq: 2, ID: "m2", Role: "tool", Tools: []AgyChatTool{
+			{Name: "read_file", FilePaths: mdPaths},
+			{Name: "read_file", FilePaths: goPaths},
+		}},
+	}
+
+	var statCalls atomic.Int32
+	mgr := newAgyManager()
+	resp := mgr.querySessionFiles(cachedTranscript{items: items, lastSeq: 2}, sessionFilesQueryParams{
+		ConversationID: "conv-t11",
+		Cwd:            workDir,
+		Offset:         0,
+		Limit:          20,
+		StatFn: func(p string) (os.FileInfo, error) {
+			statCalls.Add(1)
+			return os.Lstat(p)
+		},
+	})
+	if resp.Counts.All != 55 || resp.Counts.Doc != 40 || resp.Counts.Image != 15 || resp.Counts.Code != 0 || resp.Counts.Other != 0 {
+		t.Fatalf("T11 FAILED: counts mismatch: %+v", resp.Counts)
+	}
+	if resp.Total != 55 || len(resp.Items) != 20 || !resp.HasMore {
+		t.Fatalf("T11 FAILED: paging mismatch: total=%d len=%d hasMore=%v", resp.Total, len(resp.Items), resp.HasMore)
+	}
+	if n := statCalls.Load(); n != 200 {
+		t.Fatalf("T11 FAILED: expected exactly 200 single-pass Lstat calls across 200 unique files, got %d", n)
+	}
+}
+
+// T12. Public Temp Web gateway locks scope=clean even when scope=all is requested,
+// preserves 403-vs-404 zero existence side-channel, and allows local scope=all over HTTP.
+func TestSessionFiles_T12_WebGatewayLocksCleanScopeAndZeroOracle(t *testing.T) {
+	workDir, uploadsDir := setupSessionFilesTestEnv(t)
+	outsideDir := filepath.Join(t.TempDir(), "outside_vault")
+	convID := "22222222-3333-4444-5555-666666666666"
+
+	keepMD := mustWriteSessionFile(t, filepath.Join(workDir, "public_spec.md"), "# spec")
+	readOnlyGo := mustWriteSessionFile(t, filepath.Join(workDir, "internal.go"), "package main")
+	uploadImg := mustWriteSessionFile(t, filepath.Join(uploadsDir, "preview.png"), "png")
+	outsideSecret := mustWriteSessionFile(t, filepath.Join(outsideDir, "secret.md"), "# secret")
+	outsideMissing := filepath.Join(outsideDir, "ghost_secret.md")
+
+	brainDir := filepath.Join(os.Getenv("HOME"), ".gemini", "antigravity-cli", "brain", convID, ".system_generated", "logs")
+	if err := os.MkdirAll(brainDir, 0o700); err != nil {
+		t.Fatalf("mkdir brainDir: %v", err)
+	}
+	rec, _ := json.Marshal(map[string]any{
+		"step_index": 1,
+		"type":       "PLANNER_RESPONSE",
+		"status":     "DONE",
+		"created_at": time.Now().UTC().Format(time.RFC3339),
+		"tool_calls": []map[string]any{
+			{"name": "write_file", "args": map[string]any{"Path": keepMD, "Content": "# spec"}},
+			{"name": "read_file", "args": map[string]any{"Path": readOnlyGo}},
+			{"name": "read_file", "args": map[string]any{"Path": uploadImg}},
+			{"name": "write_file", "args": map[string]any{"Path": outsideSecret, "Content": "# secret"}},
+			{"name": "read_file", "args": map[string]any{"Path": outsideMissing}},
+		},
+	})
+	mustWriteSessionFile(t, filepath.Join(brainDir, "transcript.jsonl"), string(rec)+"\n")
+
+	mux := http.NewServeMux()
+	rootCtx, rootCancel := context.WithCancel(context.Background())
+	defer rootCancel()
+	checkAuth := func(w http.ResponseWriter, r *http.Request) bool { return true }
+	_ = registerAgyChatRoutes(rootCtx, mux, checkAuth, func(uint32) string { return "" })
+
+	// 1. Local HTTP request with scope=all sees all 5 local files (including readOnlyGo & outsideMissing).
+	localAllReq := httptest.NewRequest(http.MethodGet, "/api/agy/session-files?conversation_id="+convID+"&scope=all", nil)
+	localAllRec := httptest.NewRecorder()
+	mux.ServeHTTP(localAllRec, localAllReq)
+	if localAllRec.Code != http.StatusOK {
+		t.Fatalf("T12 local scope=all failed: %d %s", localAllRec.Code, localAllRec.Body.String())
+	}
+	var localAllResp SessionFilesResponse
+	if err := json.Unmarshal(localAllRec.Body.Bytes(), &localAllResp); err != nil {
+		t.Fatalf("decode localAllResp: %v", err)
+	}
+	if localAllResp.Total != 5 {
+		t.Fatalf("T12 local scope=all expected 5 items, got %+v", localAllResp)
+	}
+
+	// 2. Local HTTP request with default scope (clean) hides readOnlyGo & outsideMissing, keeps keepMD, uploadImg, outsideSecret.
+	localCleanReq := httptest.NewRequest(http.MethodGet, "/api/agy/session-files?conversation_id="+convID, nil)
+	localCleanRec := httptest.NewRecorder()
+	mux.ServeHTTP(localCleanRec, localCleanReq)
+	var localCleanResp SessionFilesResponse
+	if err := json.Unmarshal(localCleanRec.Body.Bytes(), &localCleanResp); err != nil {
+		t.Fatalf("decode localCleanResp: %v", err)
+	}
+	if localCleanResp.Total != 3 {
+		t.Fatalf("T12 local default clean expected 3 items, got %+v", localCleanResp)
+	}
+
+	// 3. Public Temp Web gateway HTTP request with scope=all MUST ignore scope=all (lock clean) AND enforce sandbox.
+	webReq := httptest.NewRequest(http.MethodGet, "/api/agy/session-files?conversation_id="+convID+"&scope=all", nil)
+	webReq = webReq.WithContext(context.WithValue(webReq.Context(), relayDeviceCtxKey, RelayAuthContext{
+		Transport: RelayTransportWeb,
+	}))
+	webRec := httptest.NewRecorder()
+	mux.ServeHTTP(webRec, webReq)
+	if webRec.Code != http.StatusOK {
+		t.Fatalf("T12 web gateway request failed: %d %s", webRec.Code, webRec.Body.String())
+	}
+	var webResp SessionFilesResponse
+	if err := json.Unmarshal(webRec.Body.Bytes(), &webResp); err != nil {
+		t.Fatalf("decode webResp: %v", err)
+	}
+	// With no live tabs in this isolated mux, only uploads/preview.png is in the WebGateway allowlist.
+	if webResp.Total != 1 || len(webResp.Items) != 1 || webResp.Items[0].Name != "preview.png" {
+		t.Fatalf("T12 WEB GATEWAY LOCK VIOLATION: expected only uploads/preview.png, got %+v", webResp)
+	}
+
+	// 4. Direct querySessionFiles with workDir in WebAllowedRoots + Scope=all still locks clean (drops readOnlyGo & outside files).
+	webRoots := expandPathWithSymlinks([]string{workDir})
+	mgr := newAgyManager()
+	directWebResp := mgr.querySessionFiles(cachedTranscript{
+		items: []AgyChatItem{{
+			Seq:  1,
+			ID:   "m1",
+			Role: "tool",
+			Tools: []AgyChatTool{
+				{Name: "write_file", FilePaths: []string{keepMD, outsideSecret}},
+				{Name: "read_file", FilePaths: []string{readOnlyGo, uploadImg, outsideMissing}},
+			},
+		}},
+		lastSeq: 1,
+	}, sessionFilesQueryParams{
+		ConversationID:  convID,
+		Cwd:             workDir,
+		Scope:           sessionFilesScopeAll,
+		IsWebGateway:    true,
+		WebAllowedRoots: webRoots,
+	})
+	directGot := sessionFileNamesSet(directWebResp.Items)
+	if directWebResp.Total != 2 || len(directGot) != 2 {
+		t.Fatalf("T12 FAILED: web gateway scope=all must stay clean (keepMD + preview.png), got %+v", directWebResp)
+	}
+	if _, ok := directGot["public_spec.md"]; !ok {
+		t.Fatalf("T12 FAILED: public_spec.md missing")
+	}
+	if _, ok := directGot["preview.png"]; !ok {
+		t.Fatalf("T12 FAILED: preview.png missing")
+	}
+	if _, bad := directGot["internal.go"]; bad {
+		t.Fatalf("T12 FAILED: read-only internal.go leaked despite WebGateway clean lock")
+	}
+
+	// 5. Verify 403-vs-404 zero existence oracle remains intact for outside existing vs non-existing paths.
+	if acc := checkSessionFileAccess(outsideSecret, true, webRoots); acc.Allowed || acc.StatusCode != http.StatusForbidden {
+		t.Fatalf("T12 ORACLE VIOLATION: outside existing file must return 403, got %+v", acc)
+	}
+	if acc := checkSessionFileAccess(outsideMissing, true, webRoots); acc.Allowed || acc.StatusCode != http.StatusForbidden {
+		t.Fatalf("T12 ORACLE VIOLATION: outside missing file must return 403 (never 404), got %+v", acc)
 	}
 }
