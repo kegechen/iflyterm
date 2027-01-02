@@ -447,6 +447,7 @@ func (vc *voiceConciergeManager) runReadOnlyAnalysisJob(
 	ev := voiceMainReplyEvent{
 		MessageKey:        "ro_analysis:" + jobID,
 		TraceID:           traceID,
+		Source:            voicePushSourceReadOnlyAnalysis,
 		WTPID:             tab.WTPID,
 		ConversationID:    tab.ConversationID,
 		RunState:          normalizeVoiceFiveState(tab.RunState),

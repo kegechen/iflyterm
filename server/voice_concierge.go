@@ -1192,6 +1192,8 @@ type voiceSession struct {
 	PendingDispatchedWatch   bool
 	PendingTraceID           string
 	PendingTraceDispatchedAt time.Time
+	ActiveDialogTurns        int
+	LastDialogEndAt          time.Time
 	eventsStopCh             chan struct{}
 	draftEventsCh            chan voiceDraftUpdatedEvent
 	asyncPushQueue           []voiceMainReplyEvent
@@ -1260,10 +1262,11 @@ type voiceConciergeManager struct {
 	analysisTimeout      time.Duration
 	polishTimeout        time.Duration
 	sttTimeout           time.Duration
-	nowFn                func() time.Time
-	pingInterval         time.Duration
-	pushPollInterval     time.Duration
-	focusStateThrottle   time.Duration
+	nowFn                 func() time.Time
+	pingInterval          time.Duration
+	pushPollInterval      time.Duration
+	pushServerDeferWindow time.Duration
+	focusStateThrottle    time.Duration
 	habitsPath           string
 	habitsMu             sync.Mutex
 	memoryPath           string
@@ -2434,6 +2437,28 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 		return
 	}
 
+	// Track active dialog turn strictly after ensureSessionRoute and sem admission
+	// (non-direct_main only; never polluted by 429 rejections or 60s SSE UpdatedAt pings).
+	var trackedSess *voiceSession
+	vc.mu.Lock()
+	if cur, ok := vc.sessions[req.VoiceSessionID]; ok && cur != nil {
+		cur.ActiveDialogTurns++
+		trackedSess = cur
+	}
+	vc.mu.Unlock()
+	if trackedSess != nil {
+		defer func() {
+			vc.mu.Lock()
+			if cur, ok := vc.sessions[req.VoiceSessionID]; ok && cur == trackedSess {
+				if cur.ActiveDialogTurns > 0 {
+					cur.ActiveDialogTurns--
+				}
+				cur.LastDialogEndAt = vc.now()
+			}
+			vc.mu.Unlock()
+		}()
+	}
+
 	// Immediately write SSE headers & flush to beat tsnet-bridge 30s ResponseHeaderTimeout.
 	sw := newSSEWriter(w)
 	if vc.tts != nil && !vc.skipIPCheckForTest {
@@ -3118,6 +3143,14 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 	var pendingCriticalReceipt *voiceDeterministicActionReceipt
 	emittedUIAction := false
 	pendingUIHint := ""
+	commitTurnWatermark := func() {
+		if turnActions.pendingWatermark == nil {
+			return
+		}
+		preservePendingDispatch := autoDispatchedEv != nil && autoDispatchedEv.TargetWTPID == turnActions.pendingWatermark.WTPID
+		vc.commitPendingReplyWatermark(req.VoiceSessionID, turnActions.pendingWatermark, preservePendingDispatch)
+		turnActions.pendingWatermark = nil
+	}
 	emitUIActionOnce := func() {
 		if emittedUIAction || turnActions.pendingUIAction == nil {
 			return
@@ -3147,6 +3180,9 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 		sw.writeEvent("delta", map[string]any{"text": chunk})
 	}
 	defer func() {
+		if turnFinished {
+			commitTurnWatermark()
+		}
 		// Preserve prior multi-turn exploration chain on transient upstream errors or client disconnects;
 		// only update/clear LastHeavyTools when the turn completes normally or executed heavy tools.
 		if !turnFinished && len(usedHeavyToolsSet) == 0 {
@@ -3369,6 +3405,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 				spoken = cur
 			}
 			turnFinished = true
+			commitTurnWatermark()
 			vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
 			if req.TurnID != "" {
 				vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, autoDispatchedEv, pendingHangup, turnActions.pendingUIAction)
@@ -3527,6 +3564,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			ensurePendingUIHintSpoken()
 			spoken := strings.TrimSpace(finalSpoken.String())
 			turnFinished = true
+			commitTurnWatermark()
 			vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
 			if req.TurnID != "" {
 				vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, spoken, nil, nil, nil, turnActions.pendingUIAction)
@@ -3592,6 +3630,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			ensurePendingUIHintSpoken()
 			spoken := strings.TrimSpace(finalSpoken.String())
 			turnFinished = true
+			commitTurnWatermark()
 			vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
 			if req.TurnID != "" {
 				vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, spoken, nil, nil, nil, turnActions.pendingUIAction)
@@ -3642,6 +3681,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			ensurePendingUIHintSpoken()
 			spoken := strings.TrimSpace(finalSpoken.String())
 			turnFinished = true
+			commitTurnWatermark()
 			vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
 			if req.TurnID != "" {
 				vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, autoDispatchedEv, nil, turnActions.pendingUIAction)
@@ -3711,6 +3751,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			ensurePendingUIHintSpoken()
 			spoken := strings.TrimSpace(finalSpoken.String())
 			turnFinished = true
+			commitTurnWatermark()
 			vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
 			if req.TurnID != "" {
 				vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, autoDispatchedEv, pendingHangup, turnActions.pendingUIAction)
@@ -3804,6 +3845,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			ensurePendingUIHintSpoken()
 			spoken := dedupSpokenRepeats(strings.TrimSpace(finalSpoken.String()))
 			turnFinished = true
+			commitTurnWatermark()
 			vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
 			if req.TurnID != "" {
 				vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, autoDispatchedEv, pendingHangup, turnActions.pendingUIAction)
@@ -3852,6 +3894,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 					}
 					spoken := strings.TrimSpace(finalSpoken.String())
 					turnFinished = true
+					commitTurnWatermark()
 					vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
 					if req.TurnID != "" {
 						vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, autoDispatchedEv, nil, turnActions.pendingUIAction)
@@ -3937,6 +3980,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			}
 			spoken := dedupSpokenRepeats(strings.TrimSpace(finalSpoken.String()))
 			turnFinished = true
+			commitTurnWatermark()
 			vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
 			if req.TurnID != "" {
 				vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, autoDispatchedEv, pendingHangup, turnActions.pendingUIAction)
@@ -3961,6 +4005,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 
 	// Exceeded max tool loop rounds; conclude cleanly.
 	fallback := strings.TrimSpace(finalSpoken.String())
+	usedLimitFallback := false
 	if pendingCriticalReceipt != nil && !pendingCriticalReceipt.Emitted {
 		pendingCriticalReceipt.Emitted = true
 		corr := pendingCriticalReceipt.Receipt
@@ -3976,6 +4021,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			fallback = cleanSpokenText(pendingHangup.Farewell)
 		} else {
 			fallback = "工具查询次数已达本轮上限，请再告诉我你想聚焦哪个会话。"
+			usedLimitFallback = true
 		}
 		finalSpoken.WriteString(fallback)
 		sw.writeEvent("delta", map[string]any{"text": fallback})
@@ -3985,6 +4031,11 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 		fallback = cur
 	}
 	turnFinished = true
+	if usedLimitFallback {
+		turnActions.pendingWatermark = nil
+	} else {
+		commitTurnWatermark()
+	}
 	vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, fallback)
 	if req.TurnID != "" {
 		vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, fallback, pendingDraft, autoDispatchedEv, pendingHangup, turnActions.pendingUIAction)
@@ -4770,7 +4821,7 @@ func (vc *voiceConciergeManager) executeToolWithTurnState(
 				return marshalToolJSON(map[string]any{"error": "invalid read_session_conversation arguments"}), nil, nil, nil, nil, nil
 			}
 		}
-		return vc.toolReadSessionConversation(ctx, args), nil, nil, nil, nil, nil
+		return vc.toolReadSessionConversationWithTurnState(ctx, voiceSessionID, args, turnActions), nil, nil, nil, nil, nil
 	case "get_session_queue_status":
 		var args struct {
 			WTPID uint32 `json:"wt_pid"`
@@ -4786,7 +4837,7 @@ func (vc *voiceConciergeManager) executeToolWithTurnState(
 		if err := json.Unmarshal([]byte(rawArgs), &args); err != nil || args.WTPID == 0 {
 			return marshalToolJSON(map[string]any{"error": "missing or invalid wt_pid"}), nil, nil, nil, nil, nil
 		}
-		return vc.toolGetSessionDigest(args.WTPID), nil, nil, nil, nil, nil
+		return vc.toolGetSessionDigestWithTurnState(voiceSessionID, args.WTPID, turnActions), nil, nil, nil, nil, nil
 	case "read_project_context":
 		var args voiceReadProjectContextArgs
 		if err := json.Unmarshal([]byte(rawArgs), &args); err != nil {
@@ -5101,6 +5152,14 @@ func (vc *voiceConciergeManager) toolGetSessionQueueStatus(wtPID uint32) string 
 }
 
 func (vc *voiceConciergeManager) toolGetSessionDigest(wtPID uint32) string {
+	return vc.toolGetSessionDigestWithTurnState("", wtPID, nil)
+}
+
+func (vc *voiceConciergeManager) toolGetSessionDigestWithTurnState(
+	voiceSessionID string,
+	wtPID uint32,
+	turnActions *voiceTurnActionState,
+) string {
 	tab, ok := vc.findTabByPID(wtPID)
 	if !ok {
 		return marshalToolJSON(map[string]any{"error": fmt.Sprintf("未找到 wt_pid=%d 的活跃会话", wtPID)})
@@ -5111,14 +5170,18 @@ func (vc *voiceConciergeManager) toolGetSessionDigest(wtPID uint32) string {
 		Content string `json:"content"`
 	}
 	var turns []turnDigest
+	var latestItem AgyChatItem
+	latestIdx := -1
+	includedLatest := false
 	if tab.ConversationID != "" {
 		if parsed, err := vc.getTranscript(tab.ConversationID); err == nil {
+			latestItem, latestIdx = latestCompletedAssistantItemIndex(parsed.items)
 			start := len(parsed.items) - 8
 			if start < 0 {
 				start = 0
 			}
 			totalBytes := 0
-			for _, it := range parsed.items[start:] {
+			for i, it := range parsed.items[start:] {
 				if it.Role != "user" && it.Role != "assistant" {
 					continue
 				}
@@ -5142,8 +5205,14 @@ func (vc *voiceConciergeManager) toolGetSessionDigest(wtPID uint32) string {
 					Status:  it.Status,
 					Content: cleaned,
 				})
+				if latestIdx >= 0 && start+i == latestIdx {
+					includedLatest = true
+				}
 			}
 		}
+	}
+	if latestIdx >= 0 && includedLatest {
+		vc.recordPendingReplyWatermark(turnActions, voiceSessionID, tab, latestItem)
 	}
 	return marshalToolJSON(map[string]any{
 		"wt_pid":          tab.WTPID,

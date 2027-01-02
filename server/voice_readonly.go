@@ -996,6 +996,15 @@ type voiceReadConversationArgs struct {
 }
 
 func (vc *voiceConciergeManager) toolReadSessionConversation(ctx context.Context, args voiceReadConversationArgs) string {
+	return vc.toolReadSessionConversationWithTurnState(ctx, "", args, nil)
+}
+
+func (vc *voiceConciergeManager) toolReadSessionConversationWithTurnState(
+	ctx context.Context,
+	voiceSessionID string,
+	args voiceReadConversationArgs,
+	turnActions *voiceTurnActionState,
+) string {
 	mode := strings.ToLower(strings.TrimSpace(args.Mode))
 	if mode == "" {
 		if strings.TrimSpace(args.Query) != "" {
@@ -1007,7 +1016,7 @@ func (vc *voiceConciergeManager) toolReadSessionConversation(ctx context.Context
 
 	switch mode {
 	case "recent":
-		return vc.toolReadSessionConversationRecent(ctx, args)
+		return vc.toolReadSessionConversationRecent(ctx, voiceSessionID, args, turnActions)
 	case "search":
 		return vc.toolReadSessionConversationSearch(ctx, args)
 	default:
@@ -1015,7 +1024,12 @@ func (vc *voiceConciergeManager) toolReadSessionConversation(ctx context.Context
 	}
 }
 
-func (vc *voiceConciergeManager) toolReadSessionConversationRecent(ctx context.Context, args voiceReadConversationArgs) string {
+func (vc *voiceConciergeManager) toolReadSessionConversationRecent(
+	ctx context.Context,
+	voiceSessionID string,
+	args voiceReadConversationArgs,
+	turnActions *voiceTurnActionState,
+) string {
 	tab, _, errMsg := vc.resolveVoiceTargetTab(ctx, args.WTPID, args.TargetSession)
 	if errMsg != "" {
 		return marshalToolJSON(map[string]any{"error": errMsg})
@@ -1045,9 +1059,16 @@ func (vc *voiceConciergeManager) toolReadSessionConversationRecent(ctx context.C
 	}
 
 	var parsedItems []AgyChatItem
+	var latestItem AgyChatItem
+	latestIdx := -1
+	latestKey := ""
 	if tab.ConversationID != "" {
 		if parsed, err := vc.getTranscript(tab.ConversationID); err == nil {
 			parsedItems = parsed.items
+			latestItem, latestIdx = latestCompletedAssistantItemIndex(parsedItems)
+			if latestIdx >= 0 {
+				latestKey = buildMainReplyMessageKey(tab.ConversationID, latestItem)
+			}
 		}
 	}
 
@@ -1076,6 +1097,7 @@ func (vc *voiceConciergeManager) toolReadSessionConversationRecent(ctx context.C
 
 	sliced, hasMore := sliceChatItems(filtered, args.BeforeSeq, turns)
 	outItems := make([]convTurnItem, 0, len(sliced))
+	latestOutIdx := -1
 	for _, it := range sliced {
 		var entry convTurnItem
 		entry.Seq = it.Seq
@@ -1128,6 +1150,11 @@ func (vc *voiceConciergeManager) toolReadSessionConversationRecent(ctx context.C
 			}
 		}
 		outItems = append(outItems, entry)
+		if latestIdx >= 0 && latestKey != "" && it.Role == "assistant" &&
+			it.Status == latestItem.Status &&
+			buildMainReplyMessageKey(tab.ConversationID, it) == latestKey {
+			latestOutIdx = len(outItems) - 1
+		}
 	}
 
 	// Always surface unanswered ask_question options (with question_hash) so the user can answer by voice.
@@ -1177,6 +1204,7 @@ func (vc *voiceConciergeManager) toolReadSessionConversationRecent(ctx context.C
 	resJSON := buildPayload(outItems)
 	for len(resJSON) > voiceReadConvMaxBytes && len(outItems) > 1 {
 		outItems = outItems[1:]
+		latestOutIdx--
 		truncated = true
 		resJSON = buildPayload(outItems)
 	}
@@ -1184,6 +1212,9 @@ func (vc *voiceConciergeManager) toolReadSessionConversationRecent(ctx context.C
 		outItems[0].Content = truncateRunes(outItems[0].Content, 160)
 		truncated = true
 		resJSON = buildPayload(outItems)
+	}
+	if args.BeforeSeq == 0 && latestIdx >= 0 && latestOutIdx >= 0 {
+		vc.recordPendingReplyWatermark(turnActions, voiceSessionID, tab, latestItem)
 	}
 	return resJSON
 }
@@ -2162,14 +2193,20 @@ type voiceSaveDraftResult struct {
 	CountedAction        bool // true when save_to_input_draft completed a valid call (saved, undone, or need_replace_confirm)
 }
 
+type voicePendingWatermarkAdvance struct {
+	WTPID      uint32
+	MessageKey string
+}
+
 type voiceTurnActionState struct {
-	proposesUsed    int
-	saveDraftsUsed  int
-	answersUsed     int
-	authsUsed       int
-	analysesUsed    int
-	uiActionsUsed   int
-	pendingUIAction *voiceUIActionEvent
+	proposesUsed     int
+	saveDraftsUsed   int
+	answersUsed      int
+	authsUsed        int
+	analysesUsed     int
+	uiActionsUsed    int
+	pendingUIAction  *voiceUIActionEvent
+	pendingWatermark *voicePendingWatermarkAdvance
 }
 
 func (st *voiceTurnActionState) hasWriteActionUsed() bool {

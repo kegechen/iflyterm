@@ -19,10 +19,15 @@ import (
 )
 
 const (
-	voicePushDefaultPollInterval = 2 * time.Second
-	voicePushSummaryTimeout      = 12 * time.Second
-	voicePushMaxAnnouncedKeys    = 64
-	voicePushMaxInputRunes       = 3200
+	voicePushDefaultPollInterval      = 2 * time.Second
+	voicePushDefaultServerDeferWindow = 20 * time.Second
+	voicePushSummaryTimeout           = 12 * time.Second
+	voicePushMaxAnnouncedKeys         = 64
+	voicePushMaxInputRunes            = 3200
+
+	voicePushSourceMainSession      = "main_session"
+	voicePushSourceReadOnlyAnalysis = "readonly_analysis"
+	voicePushSourceDirectMainReply  = "direct_main_reply"
 )
 
 var (
@@ -43,6 +48,7 @@ var (
 type voiceMainReplyEvent struct {
 	MessageKey        string `json:"message_key"`
 	TraceID           string `json:"trace_id,omitempty"`
+	Source            string `json:"source,omitempty"`
 	WTPID             uint32 `json:"wt_pid"`
 	ConversationID    string `json:"conversation_id,omitempty"`
 	RunState          string `json:"run_state"`
@@ -51,6 +57,108 @@ type voiceMainReplyEvent struct {
 	HasDecision       bool   `json:"has_decision"`
 	HasMoreDetails    bool   `json:"has_more_details"`
 	SpokenSummary     string `json:"spoken_summary"`
+}
+
+func (vc *voiceConciergeManager) serverPushDeferWindow() time.Duration {
+	if vc != nil && vc.pushServerDeferWindow > 0 {
+		return vc.pushServerDeferWindow
+	}
+	return voicePushDefaultServerDeferWindow
+}
+
+// isMainReplyPushDeferredLocked reports whether a main-session proactive push should be
+// deferred on the server (during an active non-direct_main dialog turn or within 20s of
+// LastDialogEndAt) so we neither claim the reply watermark nor waste upstream LLM calls.
+// Caller MUST hold vc.mu.
+func (vc *voiceConciergeManager) isMainReplyPushDeferredLocked(s *voiceSession) bool {
+	if s == nil || s.EngineMode == voiceEngineDirectMain {
+		return false
+	}
+	if s.ActiveDialogTurns > 0 {
+		return true
+	}
+	if !s.LastDialogEndAt.IsZero() && vc.now().Sub(s.LastDialogEndAt) < vc.serverPushDeferWindow() {
+		return true
+	}
+	return false
+}
+
+func (vc *voiceConciergeManager) recordPendingReplyWatermark(
+	turnActions *voiceTurnActionState,
+	voiceSessionID string,
+	tab AgyTabSummary,
+	latestItem AgyChatItem,
+) {
+	if vc == nil || turnActions == nil || voiceSessionID == "" || tab.WTPID == 0 || strings.TrimSpace(tab.ConversationID) == "" {
+		return
+	}
+	if normalizeVoiceFiveState(tab.RunState) == stateRunning {
+		return
+	}
+	vc.mu.Lock()
+	s, ok := vc.sessions[voiceSessionID]
+	isFocus := ok && s != nil && s.TargetWTPID == tab.WTPID
+	vc.mu.Unlock()
+	if !isFocus {
+		return
+	}
+	msgKey := buildMainReplyMessageKey(tab.ConversationID, latestItem)
+	if msgKey == "" {
+		return
+	}
+	turnActions.pendingWatermark = &voicePendingWatermarkAdvance{
+		WTPID:      tab.WTPID,
+		MessageKey: msgKey,
+	}
+}
+
+func (vc *voiceConciergeManager) commitPendingReplyWatermark(
+	sid string,
+	adv *voicePendingWatermarkAdvance,
+	preservePendingDispatch bool,
+) {
+	if vc == nil || sid == "" || adv == nil || adv.WTPID == 0 || adv.MessageKey == "" {
+		return
+	}
+	vc.mu.Lock()
+	defer vc.mu.Unlock()
+	s, ok := vc.sessions[sid]
+	if !ok || s == nil {
+		return
+	}
+	if s.TargetWTPID != adv.WTPID {
+		return
+	}
+	if s.WatermarkSeeded && s.WatermarkWTPID != 0 && s.WatermarkWTPID != adv.WTPID {
+		return
+	}
+	if !s.WatermarkSeeded {
+		s.WatermarkSeeded = true
+		s.WatermarkWTPID = adv.WTPID
+	}
+	// Never regress watermark or clear a newer PendingDispatchedWatch when the explicit read
+	// only observed an already-notified/seeded historical reply.
+	if s.LastNotifiedReplyKey == adv.MessageKey {
+		return
+	}
+	if s.AnnouncedReplyKeys != nil {
+		if _, already := s.AnnouncedReplyKeys[adv.MessageKey]; already {
+			return
+		}
+	}
+	if s.AnnouncedReplyKeys == nil {
+		s.AnnouncedReplyKeys = make(map[string]struct{})
+	}
+	if len(s.AnnouncedReplyKeys) >= voicePushMaxAnnouncedKeys {
+		s.AnnouncedReplyKeys = make(map[string]struct{}, 8)
+	}
+	s.AnnouncedReplyKeys[adv.MessageKey] = struct{}{}
+	s.LastNotifiedReplyKey = adv.MessageKey
+	if !preservePendingDispatch {
+		s.PendingDispatchedWatch = false
+		s.PendingTraceID = ""
+		s.PendingTraceDispatchedAt = time.Time{}
+	}
 }
 
 func (vc *voiceConciergeManager) markSessionPendingDispatchReply(sid string) {
@@ -110,6 +218,11 @@ func (vc *voiceConciergeManager) seedSessionReplyWatermark(sid string, focusWTPI
 }
 
 func latestCompletedAssistantItem(items []AgyChatItem) (AgyChatItem, bool) {
+	it, idx := latestCompletedAssistantItemIndex(items)
+	return it, idx >= 0
+}
+
+func latestCompletedAssistantItemIndex(items []AgyChatItem) (AgyChatItem, int) {
 	for i := len(items) - 1; i >= 0; i-- {
 		it := items[i]
 		if it.Role != "assistant" {
@@ -121,9 +234,9 @@ func latestCompletedAssistantItem(items []AgyChatItem) (AgyChatItem, bool) {
 		if strings.TrimSpace(it.Content) == "" && len(it.Questions) == 0 {
 			continue
 		}
-		return it, true
+		return it, i
 	}
-	return AgyChatItem{}, false
+	return AgyChatItem{}, -1
 }
 
 func buildMainReplyMessageKey(convID string, item AgyChatItem) string {
@@ -431,6 +544,15 @@ func (vc *voiceConciergeManager) prepareNewMainSessionReply(
 	if ctx.Err() != nil || focusWTPID == 0 {
 		return nil, noop, noop
 	}
+	// Pre-check server-side dialog-idle defer gate before reading transcript or invoking LLM.
+	vc.mu.Lock()
+	preSess, preExists := vc.sessions[sid]
+	if !preExists || vc.isMainReplyPushDeferredLocked(preSess) {
+		vc.mu.Unlock()
+		return nil, noop, noop
+	}
+	vc.mu.Unlock()
+
 	tab, ok := vc.findTabByPID(focusWTPID)
 	if !ok || strings.TrimSpace(tab.ConversationID) == "" {
 		return nil, noop, noop
@@ -455,7 +577,7 @@ func (vc *voiceConciergeManager) prepareNewMainSessionReply(
 	// keep prior state so disconnect/write failure during summarization can cleanly roll back.
 	vc.mu.Lock()
 	s, exists := vc.sessions[sid]
-	if !exists {
+	if !exists || vc.isMainReplyPushDeferredLocked(s) {
 		vc.mu.Unlock()
 		return nil, noop, noop
 	}
@@ -538,9 +660,14 @@ func (vc *voiceConciergeManager) prepareNewMainSessionReply(
 		}
 	}
 
+	source := voicePushSourceMainSession
+	if engineMode == voiceEngineDirectMain {
+		source = voicePushSourceDirectMainReply
+	}
 	return &voiceMainReplyEvent{
 		MessageKey:        msgKey,
 		TraceID:           pendingTraceID,
+		Source:            source,
 		WTPID:             tab.WTPID,
 		ConversationID:    tab.ConversationID,
 		RunState:          runState,
