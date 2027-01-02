@@ -2163,11 +2163,13 @@ type voiceSaveDraftResult struct {
 }
 
 type voiceTurnActionState struct {
-	proposesUsed   int
-	saveDraftsUsed int
-	answersUsed    int
-	authsUsed      int
-	analysesUsed   int
+	proposesUsed    int
+	saveDraftsUsed  int
+	answersUsed     int
+	authsUsed       int
+	analysesUsed    int
+	uiActionsUsed   int
+	pendingUIAction *voiceUIActionEvent
 }
 
 func (st *voiceTurnActionState) hasWriteActionUsed() bool {

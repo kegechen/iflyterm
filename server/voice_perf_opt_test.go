@@ -692,6 +692,7 @@ func TestVoiceA1ReasoningEffortSkipInjectAndZeroLeak(t *testing.T) {
 		"propose_dispatch_to_agent",
 		"save_to_input_draft",
 		"remember_user_preference",
+		voiceToolNameNavigateAppUI,
 	}
 	if len(gatedTools1) != len(wantCoreNames) {
 		t.Fatalf("default gated mode should attach compact Core set (%d), got %d", len(wantCoreNames), len(gatedTools1))
@@ -721,7 +722,7 @@ func TestVoiceA1ReasoningEffortSkipInjectAndZeroLeak(t *testing.T) {
 		t.Fatalf("unexpected reasoning_chars count: got %d want %d", reasoningCount, len([]rune("内部思考步骤一"))+len([]rune("补充推理")))
 	}
 
-	// 2b. Explicit tool_mode="auto": preserves full 13 tools from voiceConciergeToolDefs().
+	// 2b. Explicit tool_mode="auto": preserves full 14 tools from voiceConciergeToolDefs().
 	gotPayload = nil
 	autoCfg := vc.currentConfig()
 	autoCfg.ToolMode = "auto"
@@ -730,7 +731,7 @@ func TestVoiceA1ReasoningEffortSkipInjectAndZeroLeak(t *testing.T) {
 	}
 	autoTools, _ := gotPayload["tools"].([]any)
 	if len(autoTools) != len(voiceConciergeToolDefs()) {
-		t.Fatalf("tool_mode=auto must preserve full 13 tools: got %d want %d", len(autoTools), len(voiceConciergeToolDefs()))
+		t.Fatalf("tool_mode=auto must preserve full 14 tools: got %d want %d", len(autoTools), len(voiceConciergeToolDefs()))
 	}
 
 	// 3. Skip model (gpt-4o) must NOT send reasoning_effort.

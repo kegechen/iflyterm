@@ -20,15 +20,15 @@ const (
 	// summary step) to 320-380 tokens while turns with any tool attached keep >= voiceMaxTokens (850).
 	voiceZeroToolMaxTokens = 360
 
-	// Reserved core action slot for future voice UI navigation (omitted until registered).
+	// Always-on core action slot for read-only voice UI navigation.
 	voiceToolNameNavigateAppUI = "navigate_app_ui"
 
 	// Short timeout for 1-RTT focus git log/status prefetch; exceeding this falls back seamlessly
 	// to mounting read_project_git on the normal 5s slow path.
 	voiceGitPrefetchTimeout = 800 * time.Millisecond
 
-	voiceToolOffConstraintPrompt = "【纯对话模式硬约束（最高优先级）】当前为纯对话模式（tool_mode=off），未挂载任何执行、派单、草稿保存、记忆写入、审批或挂断工具。" +
-		"严禁谎称已经执行、已经发送、已经派单、已经存入草稿、已经记住偏好、已经审批或已经挂断；" +
+	voiceToolOffConstraintPrompt = "【纯对话模式硬约束（最高优先级）】当前为纯对话模式（tool_mode=off），未挂载任何执行、派单、草稿保存、记忆写入、审批、界面跳转或挂断工具。" +
+		"严禁谎称已经执行、已经发送、已经派单、已经存入草稿、已经记住偏好、已经审批、已经打开页面或已经挂断；" +
 		"你只能给出口头建议，或简短提示用户手动操作。"
 )
 
@@ -39,7 +39,7 @@ var (
 		"propose_dispatch_to_agent",
 		"save_to_input_draft",
 		"remember_user_preference",
-		voiceToolNameNavigateAppUI, // reserved slot; only emitted when explicitly registered
+		voiceToolNameNavigateAppUI,
 	}
 
 	voiceStateBoundToolOrder = []string{
@@ -148,7 +148,7 @@ func voiceFullToolDefsByName() map[string]map[string]any {
 	return byName
 }
 
-// voiceCoreCompactToolDefs returns slimmed-down schemas for the 4 always-on core action tools.
+// voiceCoreCompactToolDefs returns slimmed-down schemas for the 5 always-on core action tools.
 // Parameter names, JSON types, enums, and required lists MUST remain 100% identical to
 // voiceConciergeToolDefs() and the tool executors.
 func voiceCoreCompactToolDefs() map[string]map[string]any {
@@ -225,6 +225,30 @@ func voiceCoreCompactToolDefs() map[string]map[string]any {
 				},
 			},
 		},
+		voiceToolNameNavigateAppUI: {
+			"type": "function",
+			"function": map[string]any{
+				"name":        voiceToolNameNavigateAppUI,
+				"description": "只读界面导航：打开应用设置页/功能面板或切换到指定活跃会话（绝不修改任何配置）。",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"action": map[string]any{
+							"type": "string",
+							"enum": []string{voiceUIActionTypeOpenSettings, voiceUIActionTypeOpenSession},
+						},
+						"target_id": map[string]any{
+							"type": "string",
+							"enum": cloneVoiceNavAllowedTargetIDs(),
+						},
+						"target_session":     map[string]any{"type": "string", "description": "会话别名/短码/标题/recent"},
+						"wt_pid":             map[string]any{"type": "integer", "description": "可选目标 wt_pid"},
+						"switch_voice_focus": map[string]any{"type": "boolean", "description": "默认 false"},
+					},
+					"required": []string{"action"},
+				},
+			},
+		},
 	}
 }
 
@@ -247,10 +271,10 @@ type voiceToolSelectInput struct {
 // selectVoiceToolsForTurn selects the per-turn tool list in deterministic declaration order
 // following the 3-layer declarative registry:
 //   - tool_mode="off" or ForceNoTools => nil
-//   - tool_mode="auto" => full 13 tools from voiceConciergeToolDefs()
+//   - tool_mode="auto" => full 14 tools from voiceConciergeToolDefs()
 //   - tool_mode="gated" (default):
 //     (a) 0ms RAM state-bound tools (propose_dispatch_to_agent / approve_session_auth / answer_session_question)
-//     (b) compact always-on Core actions (+ optional registered navigate_app_ui) + 0ms BM25 lookup_iflyterm_help
+//     (b) 5 compact always-on Core actions (incl. navigate_app_ui) + 0ms BM25 lookup_iflyterm_help
 //     (c) explicit gated subset of the 6 heavy read-only exploration tools
 func selectVoiceToolsForTurn(in voiceToolSelectInput) ([]map[string]any, string) {
 	mode := normalizeVoiceToolMode(in.ToolMode)
@@ -295,10 +319,10 @@ func selectVoiceToolsForTurn(in voiceToolSelectInput) ([]map[string]any, string)
 	// Note: propose_dispatch_to_agent is also Layer (a) state-bound for UserConfirmedSend /
 	// HasPendingDispatch / BufferConfirmStep, so placing it in Core guarantees it is always present.
 	for _, name := range voiceCoreToolOrder {
-		if name == voiceToolNameNavigateAppUI {
-			if _, ok := getOptionalCoreVoiceTool(name); !ok {
-				continue
-			}
+		if td, ok := getOptionalCoreVoiceTool(name); ok && td != nil {
+			selected = append(selected, td)
+			added[name] = true
+			continue
 		}
 		appendTool(name, true)
 	}

@@ -34,6 +34,23 @@ func voiceTurnMetaFromContext(ctx context.Context) voiceTurnContextMeta {
 	return m
 }
 
+type voiceTurnIDContextKey struct{}
+
+func withVoiceTurnID(ctx context.Context, turnID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, voiceTurnIDContextKey{}, strings.TrimSpace(turnID))
+}
+
+func voiceTurnIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	id, _ := ctx.Value(voiceTurnIDContextKey{}).(string)
+	return strings.TrimSpace(id)
+}
+
 type voiceClientEnvContextKey struct{}
 
 func withVoiceClientEnv(ctx context.Context, env voiceClientEnv) context.Context {

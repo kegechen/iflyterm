@@ -1226,6 +1226,7 @@ type voiceTurnCacheEntry struct {
 	ReplyText      string
 	Pending        *voicePendingDispatch
 	AutoDispatched *voiceAutoDispatchEvent
+	UIAction       *voiceUIActionEvent
 	Hangup         *voiceHangupEvent
 	CompletedAt    time.Time
 }
@@ -2397,6 +2398,9 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			if cached.Pending != nil {
 				sw.writeEvent("pending_dispatch", cached.Pending)
 			}
+			if cached.UIAction != nil {
+				sw.writeEvent("ui_action", cached.UIAction)
+			}
 			if cached.Hangup != nil {
 				sw.writeEvent("hangup", cached.Hangup)
 			}
@@ -2456,6 +2460,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 		turnCtx = context.WithValue(turnCtx, voiceTraceIDContextKey{}, traceID)
 	}
 	turnCtx = withVoiceTurnMeta(turnCtx, req.FocusWTPID, req.Text)
+	turnCtx = withVoiceTurnID(turnCtx, req.TurnID)
 	clientEnv := resolveVoiceClientEnv(r, req.ClientPlatform, req.ClientVersion, req.ClientFlavor)
 	vc.setSessionClientEnv(req.VoiceSessionID, clientEnv)
 	turnCtx = withVoiceClientEnv(turnCtx, clientEnv)
@@ -2700,11 +2705,12 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 		span.MarkUpstreamEnd()
 		if berr == nil {
 			span.MarkFirstToken()
-			// Evaluate dispatch policy BEFORE emitting reply delta so downgraded/rejected proposals
-			// never emit contradictory "already sent" speech (P1-8).
+			// Evaluate dispatch & UI navigation policy BEFORE emitting reply delta so downgraded/rejected
+			// proposals or invalid UI actions never emit contradictory speech (P1-8 & P1-4).
 			var pendingDraft *voicePendingDispatch
 			var autoDispatchedEv *voiceAutoDispatchEvent
 			var bridgeDraftUpdatedEv *voiceDraftUpdatedEvent
+			var bridgeUIAction *voiceUIActionEvent
 			replyText := dedupSpokenRepeats(strings.TrimSpace(reply.Text))
 			hasBridgePropose := strings.TrimSpace(reply.ProposePrompt) != ""
 			bridgeDraftMode := strings.ToLower(strings.TrimSpace(reply.SaveDraftMode))
@@ -2714,8 +2720,16 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 				bridgeDraftMode == "undo" ||
 				reply.SaveDraftWTPID > 0 ||
 				strings.TrimSpace(reply.SaveDraftTarget) != ""
+			hasBridgeUIAction := strings.TrimSpace(reply.UIAction) != "" ||
+				strings.TrimSpace(reply.UITargetID) != "" ||
+				strings.TrimSpace(reply.UITargetSession) != "" ||
+				reply.UIWTPID > 0 ||
+				reply.UISwitchVoiceFocus
+			bridgeActionBlocked := false
+			bridgeHasActionReceipt := false
 			if hasBridgePropose && hasBridgeSaveDraft {
 				replyText = "单轮回复中不能同时写入草稿和发起派单，已拒绝本次操作，请告诉我你要先存草稿还是直接派单。"
+				bridgeActionBlocked = true
 			} else if hasBridgeSaveDraft {
 				saveRes := vc.executeSaveToInputDraft(turnCtx, req.VoiceSessionID, voiceSaveToInputDraftArgs{
 					WTPID:         reply.SaveDraftWTPID,
@@ -2726,6 +2740,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 				switch saveRes.Status {
 				case "draft_saved":
 					bridgeDraftUpdatedEv = saveRes.DraftEvent
+					bridgeHasActionReceipt = true
 					if replyText == "" || looksLikeAssistantAskedToSend(replyText) {
 						if req.FocusWTPID > 0 && saveRes.TargetWTPID != req.FocusWTPID && saveRes.TargetSpokenName != "" {
 							replyText = fmt.Sprintf("已经帮你存进%s的输入框草稿了，随时可以接着改或让我发。", saveRes.TargetSpokenName)
@@ -2735,10 +2750,12 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 					}
 				case "draft_undone":
 					bridgeDraftUpdatedEv = saveRes.DraftEvent
+					bridgeHasActionReceipt = true
 					if replyText == "" || looksLikeAssistantAskedToSend(replyText) {
 						replyText = "已经帮你撤销刚才的草稿改动，恢复到上一版草稿了。"
 					}
 				case "need_replace_confirm":
+					bridgeActionBlocked = true
 					if saveRes.ShrinkGuardTriggered {
 						replyText = "修订后的新草稿比原草稿缩短了超过 80%，为防漏掉原有内容已暂停覆盖，你确认要覆盖原草稿吗？"
 					} else if saveRes.ExistingDraftPreview != "" {
@@ -2747,6 +2764,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 						replyText = "当前输入框里已有草稿，你想追加在后面，还是直接覆盖？"
 					}
 				default:
+					bridgeActionBlocked = true
 					if saveRes.ErrorMessage != "" {
 						replyText = truncateRunes(cleanSpokenText(saveRes.ErrorMessage), 120)
 					} else {
@@ -2770,6 +2788,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 				switch {
 				case autoEv != nil:
 					autoDispatchedEv = autoEv
+					bridgeHasActionReceipt = true
 					if replyText == "" {
 						targetName := "电脑"
 						isCrossTarget := req.FocusWTPID > 0 && autoEv.TargetWTPID != req.FocusWTPID
@@ -2799,6 +2818,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 				case draft != nil:
 					pendingDraft = draft
 					if reply.ProposeReadOnly {
+						bridgeActionBlocked = true
 						targetName := "电脑"
 						if req.FocusWTPID > 0 && draft.TargetWTPID != req.FocusWTPID {
 							if strings.TrimSpace(draft.TargetAlias) != "" {
@@ -2808,8 +2828,11 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 							}
 						}
 						replyText = fmt.Sprintf("这条指令按安全规则需要先确认一下：发给%s「%s」，直接发吗？", targetName, draft.Summary)
+					} else {
+						bridgeHasActionReceipt = true
 					}
 				default:
+					bridgeActionBlocked = true
 					var errDoc struct {
 						Error string `json:"error"`
 					}
@@ -2817,6 +2840,49 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 						replyText = truncateRunes(cleanSpokenText(errDoc.Error), 120)
 					} else {
 						replyText = "这条指令被安全策略拦截了，没有发给电脑，请换个方式说明。"
+					}
+				}
+			}
+			if hasBridgeUIAction && !bridgeActionBlocked {
+				applyNavFailure := func(reason string) {
+					reason = ensureSpokenCNEndPunct(truncateRunes(cleanSpokenText(reason), 120))
+					if bridgeHasActionReceipt && strings.TrimSpace(replyText) != "" {
+						replyText = strings.TrimSpace(replyText) + " 另外，" + reason
+					} else {
+						replyText = reason
+					}
+					reply.Hangup = false
+				}
+				if effectiveToolMode == voiceToolModeOff {
+					applyNavFailure("当前为纯对话模式，暂不支持自动打开界面或切换会话，请手动操作")
+				} else {
+					navRes := vc.buildValidatedUIAction(turnCtx, voiceNavigateAppUIArgs{
+						Action:           reply.UIAction,
+						TargetID:         reply.UITargetID,
+						TargetSession:    reply.UITargetSession,
+						WTPID:            reply.UIWTPID,
+						SwitchVoiceFocus: reply.UISwitchVoiceFocus,
+					})
+					if !navRes.OK || navRes.Action == nil {
+						if navRes.SpokenReason != "" {
+							applyNavFailure(navRes.SpokenReason)
+						} else {
+							applyNavFailure("当前无法打开目标界面，请确认名称或客户端版本后再试")
+						}
+					} else {
+						bridgeUIAction = navRes.Action
+						if replyText == "" {
+							replyText = navRes.SpokenReceipt
+						} else if navRes.SpokenHint != "" && !voiceSpokenCoversHint(replyText, navRes.SpokenHint) {
+							hintText := ensureSpokenCNEndPunct(navRes.SpokenHint)
+							if !strings.HasSuffix(replyText, "，") && !strings.HasSuffix(replyText, "。") &&
+								!strings.HasSuffix(replyText, "！") && !strings.HasSuffix(replyText, "？") &&
+								!strings.HasSuffix(replyText, ",") && !strings.HasSuffix(replyText, ".") {
+								replyText += "，" + hintText
+							} else {
+								replyText += " " + hintText
+							}
+						}
 					}
 				}
 			}
@@ -2835,6 +2901,9 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			}
 			if bridgeDraftUpdatedEv != nil {
 				sw.writeEvent("draft_updated", bridgeDraftUpdatedEv)
+			}
+			if bridgeUIAction != nil {
+				sw.writeEvent("ui_action", bridgeUIAction)
 			}
 			var pendingHangup *voiceHangupEvent
 			if reply.Hangup {
@@ -2856,7 +2925,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			finalText := strings.TrimSpace(spokenBuf.String())
 			vc.appendSessionTurnWithID(req.VoiceSessionID, turnIDForBridge, req.Text, finalText)
 			if req.TurnID != "" {
-				vc.putTurnCacheWithAuto(req.VoiceSessionID, req.TurnID, finalText, pendingDraft, autoDispatchedEv, pendingHangup)
+				vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, finalText, pendingDraft, autoDispatchedEv, pendingHangup, bridgeUIAction)
 			}
 			if pendingHangup != nil {
 				sw.writeEvent("hangup", pendingHangup)
@@ -3041,6 +3110,36 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 	turnFinished := false
 	usedHeavyToolsSet := make(map[string]bool, 4)
 	var pendingCriticalReceipt *voiceDeterministicActionReceipt
+	emittedUIAction := false
+	pendingUIHint := ""
+	emitUIActionOnce := func() {
+		if emittedUIAction || turnActions.pendingUIAction == nil {
+			return
+		}
+		emittedUIAction = true
+		sw.writeEvent("ui_action", turnActions.pendingUIAction)
+	}
+	ensurePendingUIHintSpoken := func() {
+		if pendingUIHint == "" || voiceSpokenCoversHint(finalSpoken.String(), pendingUIHint) {
+			return
+		}
+		hintText := ensureSpokenCNEndPunct(pendingUIHint)
+		cur := strings.TrimSpace(finalSpoken.String())
+		chunk := hintText
+		if cur != "" {
+			if !strings.HasSuffix(cur, "，") && !strings.HasSuffix(cur, "。") &&
+				!strings.HasSuffix(cur, "！") && !strings.HasSuffix(cur, "？") &&
+				!strings.HasSuffix(cur, ",") && !strings.HasSuffix(cur, ".") {
+				chunk = "，" + chunk
+			} else {
+				chunk = " " + chunk
+			}
+		}
+		span.MarkFirstToken()
+		emittedAnyDelta = true
+		finalSpoken.WriteString(chunk)
+		sw.writeEvent("delta", map[string]any{"text": chunk})
+	}
 	defer func() {
 		// Preserve prior multi-turn exploration chain on transient upstream errors or client disconnects;
 		// only update/clear LastHeavyTools when the turn completes normally or executed heavy tools.
@@ -3238,6 +3337,7 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 				}
 				if spoken != "" {
 					span.MarkFirstToken()
+					finalSpoken.WriteString(spoken)
 					sw.writeEvent("delta", map[string]any{"text": spoken})
 				}
 			}
@@ -3258,11 +3358,16 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 				sw.writeEvent("delta", map[string]any{"text": corr})
 				spoken = strings.TrimSpace(finalSpoken.String())
 			}
+			ensurePendingUIHintSpoken()
+			if cur := strings.TrimSpace(finalSpoken.String()); cur != "" {
+				spoken = cur
+			}
 			turnFinished = true
 			vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
 			if req.TurnID != "" {
-				vc.putTurnCacheWithAuto(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, autoDispatchedEv, pendingHangup)
+				vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, autoDispatchedEv, pendingHangup, turnActions.pendingUIAction)
 			}
+			emitUIActionOnce()
 			if pendingHangup != nil {
 				sw.writeEvent("hangup", pendingHangup)
 			}
@@ -3377,7 +3482,12 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 				pendingHangup = hangup
 			}
 			if ar := extractVoiceActionDeterministicReceipt(tc.Function.Name, outJSON); ar != nil {
-				stepActionReceipt = ar
+				if ar.SpokenHint != "" {
+					pendingUIHint = ar.SpokenHint
+				}
+				if ar.IsCorrectionRequired || ar.IsFastPath {
+					stepActionReceipt = ar
+				}
 				if ar.IsCorrectionRequired {
 					pendingCriticalReceipt = ar
 				}
@@ -3408,11 +3518,13 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 				finalSpoken.WriteString(receipt)
 				sw.writeEvent("delta", map[string]any{"text": receipt})
 			}
+			ensurePendingUIHintSpoken()
 			spoken := strings.TrimSpace(finalSpoken.String())
 			vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
 			if req.TurnID != "" {
-				vc.putTurnCacheWithAuto(req.VoiceSessionID, req.TurnID, spoken, nil, nil, nil)
+				vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, spoken, nil, nil, nil, turnActions.pendingUIAction)
 			}
+			emitUIActionOnce()
 			span.MarkDeferredToPush()
 			span.MarkStreamDone(utf8.RuneCountInString(spoken))
 			sw.writeEvent("done", map[string]any{
@@ -3470,11 +3582,13 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 					sw.writeEvent("delta", map[string]any{"text": receipt})
 				}
 			}
+			ensurePendingUIHintSpoken()
 			spoken := strings.TrimSpace(finalSpoken.String())
 			vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
 			if req.TurnID != "" {
-				vc.putTurnCacheWithAuto(req.VoiceSessionID, req.TurnID, spoken, nil, nil, nil)
+				vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, spoken, nil, nil, nil, turnActions.pendingUIAction)
 			}
+			emitUIActionOnce()
 			span.MarkStreamDone(utf8.RuneCountInString(spoken))
 			sw.writeEvent("done", map[string]any{
 				"voice_session_id": req.VoiceSessionID,
@@ -3484,9 +3598,9 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			return
 		}
 
-		// Deterministic receipt fast-path for approve_session_auth & answer_session_question:
+		// Deterministic receipt fast-path for approve_session_auth, answer_session_question & navigate_app_ui errors:
 		// mirrors save_to_input_draft so premature streamed deltas (emittedAnyDelta == true) can NEVER
-		// swallow need_voice_confirm / blocked_high_risk / blocked_context / auth_prompt_changed / question_expired.
+		// swallow need_voice_confirm / blocked_high_risk / blocked_context / auth_prompt_changed / question_expired / nav errors.
 		if stepActionReceipt != nil && pendingHangup == nil &&
 			(stepActionReceipt.IsCorrectionRequired || (len(toolCalls) == 1 && stepActionReceipt.IsFastPath)) {
 			receipt := stepActionReceipt.Receipt
@@ -3517,11 +3631,13 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			if pendingCriticalReceipt == stepActionReceipt {
 				pendingCriticalReceipt.Emitted = true
 			}
+			ensurePendingUIHintSpoken()
 			spoken := strings.TrimSpace(finalSpoken.String())
 			vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
 			if req.TurnID != "" {
-				vc.putTurnCacheWithAuto(req.VoiceSessionID, req.TurnID, spoken, nil, nil, nil)
+				vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, spoken, nil, nil, nil, turnActions.pendingUIAction)
 			}
+			emitUIActionOnce()
 			span.MarkStreamDone(utf8.RuneCountInString(spoken))
 			sw.writeEvent("done", map[string]any{
 				"voice_session_id": req.VoiceSessionID,
@@ -3583,11 +3699,13 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 					sw.writeEvent("delta", map[string]any{"text": appendText})
 				}
 			}
+			ensurePendingUIHintSpoken()
 			spoken := strings.TrimSpace(finalSpoken.String())
 			vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
 			if req.TurnID != "" {
-				vc.putTurnCacheWithAuto(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, autoDispatchedEv, pendingHangup)
+				vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, autoDispatchedEv, pendingHangup, turnActions.pendingUIAction)
 			}
+			emitUIActionOnce()
 			span.MarkStreamDone(utf8.RuneCountInString(spoken))
 			sw.writeEvent("done", map[string]any{
 				"voice_session_id": req.VoiceSessionID,
@@ -3673,11 +3791,13 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 					sw.writeEvent("delta", map[string]any{"text": appendReceipt})
 				}
 			}
+			ensurePendingUIHintSpoken()
 			spoken := dedupSpokenRepeats(strings.TrimSpace(finalSpoken.String()))
 			vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
 			if req.TurnID != "" {
-				vc.putTurnCacheWithAuto(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, autoDispatchedEv, pendingHangup)
+				vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, autoDispatchedEv, pendingHangup, turnActions.pendingUIAction)
 			}
+			emitUIActionOnce()
 			span.MarkStreamDone(utf8.RuneCountInString(spoken))
 			sw.writeEvent("done", map[string]any{
 				"voice_session_id": req.VoiceSessionID,
@@ -3691,9 +3811,10 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 		// without burning a second LLM round-trip (which previously caused the model to repeat its
 		// step-0 farewell a second time and added ~6s latency before hanging up).
 		if pendingHangup != nil {
-			// W2-P1-HANGUP: If a critical auth/question receipt (e.g. need_voice_confirm or
-			// blocked_high_risk) was produced in the same turn as end_voice_call, NEVER swallow it.
-			// For need_voice_confirm, cancel hangup so the voice call stays open for Stage 2 confirmation.
+			// W2-P1-HANGUP & P1-3: If a critical auth/question/navigation receipt (e.g. need_voice_confirm,
+			// blocked_high_risk, or navigate_app_ui failure/ambiguity) was produced in the same turn as
+			// end_voice_call, NEVER swallow it. For need_voice_confirm or CancelHangup, cancel hangup so
+			// the voice call stays open for user follow-up.
 			if pendingCriticalReceipt != nil && !pendingCriticalReceipt.Emitted {
 				pendingCriticalReceipt.Emitted = true
 				receipt := pendingCriticalReceipt.Receipt
@@ -3710,12 +3831,16 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 					finalSpoken.WriteString(corrected)
 					sw.writeEvent("delta", map[string]any{"text": corrected})
 				}
-				if pendingCriticalReceipt.Status == "need_voice_confirm" {
+				if pendingCriticalReceipt.Status == "need_voice_confirm" || pendingCriticalReceipt.CancelHangup {
 					pendingHangup = nil
+					if pendingCriticalReceipt.ToolName == voiceToolNameNavigateAppUI {
+						turnActions.pendingUIAction = nil
+					}
 					spoken := strings.TrimSpace(finalSpoken.String())
+					turnFinished = true
 					vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
 					if req.TurnID != "" {
-						vc.putTurnCacheWithAuto(req.VoiceSessionID, req.TurnID, spoken, nil, nil, nil)
+						vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, spoken, nil, nil, nil, nil)
 					}
 					span.MarkStreamDone(utf8.RuneCountInString(spoken))
 					sw.writeEvent("done", map[string]any{
@@ -3751,6 +3876,10 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 				finalSpoken.WriteString(chunk)
 				sw.writeEvent("delta", map[string]any{"text": chunk})
 			}
+
+			// Ensure critical UI navigation spoken_hint (e.g. voiceprint enroll guidance) is spoken
+			// before hanging up even when step-0 streamed text didn't cover it (P1-3).
+			ensurePendingUIHintSpoken()
 
 			spokenSoFar := strings.TrimSpace(finalSpoken.String())
 			// If auto_dispatched also occurred in the same step and step-0 didn't acknowledge it,
@@ -3793,8 +3922,9 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 			turnFinished = true
 			vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, spoken)
 			if req.TurnID != "" {
-				vc.putTurnCacheWithAuto(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, autoDispatchedEv, pendingHangup)
+				vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, spoken, pendingDraft, autoDispatchedEv, pendingHangup, turnActions.pendingUIAction)
 			}
+			emitUIActionOnce()
 			sw.writeEvent("hangup", pendingHangup)
 			span.MarkStreamDone(utf8.RuneCountInString(spoken))
 			sw.writeEvent("done", map[string]any{
@@ -3830,13 +3960,19 @@ func (vc *voiceConciergeManager) handleVoiceChatWithTiming(w http.ResponseWriter
 		} else {
 			fallback = "工具查询次数已达本轮上限，请再告诉我你想聚焦哪个会话。"
 		}
+		finalSpoken.WriteString(fallback)
 		sw.writeEvent("delta", map[string]any{"text": fallback})
+	}
+	ensurePendingUIHintSpoken()
+	if cur := strings.TrimSpace(finalSpoken.String()); cur != "" {
+		fallback = cur
 	}
 	turnFinished = true
 	vc.appendSessionTurnWithID(req.VoiceSessionID, req.TurnID, req.Text, fallback)
 	if req.TurnID != "" {
-		vc.putTurnCacheWithAuto(req.VoiceSessionID, req.TurnID, fallback, pendingDraft, autoDispatchedEv, pendingHangup)
+		vc.putTurnCacheWithUIAction(req.VoiceSessionID, req.TurnID, fallback, pendingDraft, autoDispatchedEv, pendingHangup, turnActions.pendingUIAction)
 	}
+	emitUIActionOnce()
 	if pendingHangup != nil {
 		sw.writeEvent("hangup", pendingHangup)
 	}
@@ -3851,8 +3987,10 @@ type voiceDeterministicActionReceipt struct {
 	ToolName             string
 	Status               string
 	Receipt              string
+	SpokenHint           string
 	IsCorrectionRequired bool
 	IsFastPath           bool
+	CancelHangup         bool
 	Emitted              bool
 }
 
@@ -3886,7 +4024,7 @@ func ensureSpokenCNEndPunct(s string) string {
 }
 
 func extractVoiceActionDeterministicReceipt(toolName, outJSON string) *voiceDeterministicActionReceipt {
-	if toolName != "approve_session_auth" && toolName != "answer_session_question" {
+	if toolName != "approve_session_auth" && toolName != "answer_session_question" && toolName != voiceToolNameNavigateAppUI {
 		return nil
 	}
 	var doc struct {
@@ -3895,12 +4033,46 @@ func extractVoiceActionDeterministicReceipt(toolName, outJSON string) *voiceDete
 		Kind          string `json:"kind"`
 		ActionSummary string `json:"action_summary"`
 		Summary       string `json:"summary"`
+		SpokenReason  string `json:"spoken_reason"`
+		SpokenHint    string `json:"spoken_hint"`
 	}
 	if err := json.Unmarshal([]byte(outJSON), &doc); err != nil {
 		return nil
 	}
 	status := strings.TrimSpace(doc.Status)
 	if status == "" {
+		return nil
+	}
+
+	if toolName == voiceToolNameNavigateAppUI {
+		switch status {
+		case "ready":
+			if hint := strings.TrimSpace(doc.SpokenHint); hint != "" {
+				return &voiceDeterministicActionReceipt{
+					ToolName:   toolName,
+					Status:     status,
+					Receipt:    ensureSpokenCNEndPunct(hint),
+					SpokenHint: hint,
+				}
+			}
+			return nil
+		case "unsupported", "ambiguous", "not_found", "invalid_target", "invalid_args", "limit_reached":
+			reason := strings.TrimSpace(doc.SpokenReason)
+			if reason == "" {
+				reason = strings.TrimSpace(doc.Error)
+			}
+			if reason == "" {
+				reason = "当前无法完成该界面跳转，请确认页面名称或会话名称"
+			}
+			return &voiceDeterministicActionReceipt{
+				ToolName:             toolName,
+				Status:               status,
+				Receipt:              ensureSpokenCNEndPunct(reason),
+				IsCorrectionRequired: true,
+				IsFastPath:           true,
+				CancelHangup:         true,
+			}
+		}
 		return nil
 	}
 
@@ -4728,6 +4900,32 @@ func (vc *voiceConciergeManager) executeToolWithTurnState(
 			return marshalToolJSON(map[string]any{"ok": false, "error": "invalid preference json"}), nil, nil, nil, nil, nil
 		}
 		return vc.toolRememberUserPreference(args.Category, args.Key, args.Value, args.Action), nil, nil, nil, nil, nil
+	case voiceToolNameNavigateAppUI:
+		if turnActions.uiActionsUsed >= voiceUIActionMaxPerTurn {
+			return marshalToolJSON(map[string]any{
+				"ok":            false,
+				"supported":     false,
+				"status":        "limit_reached",
+				"error":         "单轮至多执行 1 次界面跳转操作，请下一轮再试",
+				"spoken_reason": "单轮至多执行一次界面跳转操作，请下一轮再试",
+			}), nil, nil, nil, nil, nil
+		}
+		var args voiceNavigateAppUIArgs
+		if err := json.Unmarshal([]byte(rawArgs), &args); err != nil {
+			return marshalToolJSON(map[string]any{
+				"ok":            false,
+				"supported":     false,
+				"status":        "invalid_args",
+				"error":         "navigate_app_ui 参数格式错误",
+				"spoken_reason": "界面跳转参数格式不正确，请重新说明要打开的页面或会话",
+			}), nil, nil, nil, nil, nil
+		}
+		res := vc.buildValidatedUIAction(ctx, args)
+		if res.OK && res.Action != nil {
+			turnActions.uiActionsUsed++
+			turnActions.pendingUIAction = res.Action
+		}
+		return res.OutJSON, nil, nil, nil, nil, nil
 	case "end_voice_call":
 		var args struct {
 			Reason       string `json:"reason"`
@@ -6414,6 +6612,41 @@ func voiceConciergeToolDefs() []map[string]any {
 		{
 			"type": "function",
 			"function": map[string]any{
+				"name":        voiceToolNameNavigateAppUI,
+				"description": "只读界面导航：打开 iFlyTerm 应用内指定的设置页面/功能面板，或切换到其他活跃会话/终端页面查看（严格只读，绝不自动修改任何配置开关或触发写操作；通话中切换查看其他会话不断线，仅用户明确要求切通话焦点时才设 switch_voice_focus=true）。",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"action": map[string]any{
+							"type":        "string",
+							"enum":        []string{voiceUIActionTypeOpenSettings, voiceUIActionTypeOpenSession},
+							"description": "动作：open_settings(打开白名单内设置页或会话面板) 或 open_session(切换到指定活跃会话或终端)",
+						},
+						"target_id": map[string]any{
+							"type":        "string",
+							"enum":        cloneVoiceNavAllowedTargetIDs(),
+							"description": "action=open_settings 时必填，必须严格从 30 项真实设置白名单中选择",
+						},
+						"target_session": map[string]any{
+							"type":        "string",
+							"description": "action=open_session（或会话级面板指定非焦点会话）时填写目标会话别名、#短码、角色、标题或 recent",
+						},
+						"wt_pid": map[string]any{
+							"type":        "integer",
+							"description": "可选，明确的目标会话 wt_pid",
+						},
+						"switch_voice_focus": map[string]any{
+							"type":        "boolean",
+							"description": "默认 false（仅换屏查看不断线）；仅用户明确要求把当前语音通话焦点切到目标会话时设 true",
+						},
+					},
+					"required": []string{"action"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
 				"name":        "end_voice_call",
 				"description": "用户表达挂断/结束通话（如挂了吧、先聊到这、拜拜）时调用，播完告别语后自动断开。",
 				"parameters": map[string]any{
@@ -6611,6 +6844,7 @@ func buildVoiceSystemPrompt(mode string, focusWTPID uint32, id voiceRuntimeIdent
 	b.WriteString("   - 查本地 git 历史/分支/改动、读代码或 grep/找文件、查草稿/队列/子Agent/构建/协作小队，一律由你直接调用 read_project_git、read_project_context、inspect_session_state、read_session_conversation 本地只读回答，绝不派单打扰主会话。\n")
 	b.WriteString("   - 仅本地无法直接完成的简单无副作用只读查询（如查远端待审 PR/MR）设 read_only_query=true 免确认直发；若返回 auto_dispatched 简短复述结果，若降级为待确认简短说明原因。\n")
 	b.WriteString("   - 写代码/改文件/提交/推送/部署/删文件/安装依赖或需求不确定时，一律设 read_only_query=false：先说「收到」，再用一句自然口语整理复述核心需求并调用 propose_dispatch_to_agent 落盘，不要机械连环催问；若用户本轮已明确确认发送（如「发/发吧/发送/确认发送/直接发」），调完简短回执即可，绝不再反问确认。\n")
+	b.WriteString("   - 当用户要求打开应用内某个设置页/功能面板或切换到其他活跃会话查看时，调用 navigate_app_ui 执行只读界面跳转（严禁修改配置或编造白名单外页面；仅用户明确要求切通话焦点时才设 switch_voice_focus=true）。\n")
 	b.WriteString("7. 语音挂断能力：当用户明确表示想挂断电话、结束聊天（例如「挂了吧」「先聊到这」「先这样吧」「没事了拜拜」）时，立即调用 end_voice_call 工具，并先回「好的」再自然道别；如果当前还有未处理完的待发需求，务必友好提醒一句「刚才有个需求还没处理完，挂断会直接帮你存到草稿里，回来随时可以发」再道别，说完不再追问。\n")
 	b.WriteString("8. 自我身份认知：当用户问「你是谁」「你叫什么」「你现在是什么声音/音色」「你用的什么模型」「刚换声音了吗」时，严格依据上方【当前运行时自我身份档案】用自然口语准确回答，不要含糊说不知道或胡编身份。\n")
 	b.WriteString("9. 长期个性化记忆与规则分类：清晰区分「个人记忆/说话习惯类」（用户昵称称呼、语音节奏快慢、播报风格、常用梗与专属黑话、个人偏好、自定义沟通规则、生活日常长期记忆）与「机制类」（主动推送、去重、打断、音频链路、UI 等）。当用户在对话中提到希望被怎么称呼、偏好语速/播报方式、常用梗含义、自定义沟通规则或长期个人偏好时，主动调用 remember_user_preference 持久累积到本机用户记忆目录（独立于任何业务仓库，支持 iflyterm voice memory export/import 导出备份与换机迁移）并简短回应已记住；用户提出机制类需求时，必须整理成派单交给主会话改代码，绝不用记忆或习惯文件敷衍。\n")
@@ -6679,6 +6913,8 @@ func describeToolStatusCN(toolName string) string {
 		return "正在把你的偏好保存到本机习惯文件"
 	case "remember_user_preference":
 		return "正在把你的长期个性化记忆保存到本机档案"
+	case voiceToolNameNavigateAppUI:
+		return "正在为你打开目标界面"
 	case "end_voice_call":
 		return "正在准备挂断通话"
 	default:
@@ -8298,6 +8534,10 @@ func (vc *voiceConciergeManager) getTurnCache(sid, turnID string) *voiceTurnCach
 		autoCopy := *e.AutoDispatched
 		cp.AutoDispatched = &autoCopy
 	}
+	if e.UIAction != nil && now.UnixMilli() < e.UIAction.ExpiresAtMs {
+		uiCopy := *e.UIAction
+		cp.UIAction = &uiCopy
+	}
 	if e.Hangup != nil {
 		hangupCopy := *e.Hangup
 		cp.Hangup = &hangupCopy
@@ -8315,7 +8555,22 @@ func (vc *voiceConciergeManager) putTurnCacheWithAuto(
 	autoEv *voiceAutoDispatchEvent,
 	hangup *voiceHangupEvent,
 ) {
+	vc.putTurnCacheWithUIAction(sid, turnID, reply, draft, autoEv, hangup, nil)
+}
+
+func (vc *voiceConciergeManager) putTurnCacheWithUIAction(
+	sid, turnID, reply string,
+	draft *voicePendingDispatch,
+	autoEv *voiceAutoDispatchEvent,
+	hangup *voiceHangupEvent,
+	uiAction *voiceUIActionEvent,
+) {
 	key := sid + "|" + turnID
+	var uiCopy *voiceUIActionEvent
+	if uiAction != nil {
+		cp := *uiAction
+		uiCopy = &cp
+	}
 	vc.mu.Lock()
 	defer vc.mu.Unlock()
 	vc.turnCache[key] = &voiceTurnCacheEntry{
@@ -8323,6 +8578,7 @@ func (vc *voiceConciergeManager) putTurnCacheWithAuto(
 		ReplyText:      reply,
 		Pending:        draft,
 		AutoDispatched: autoEv,
+		UIAction:       uiCopy,
 		Hangup:         hangup,
 		CompletedAt:    vc.now(),
 	}

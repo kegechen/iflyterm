@@ -47,19 +47,24 @@ type voiceBridgeTurnReq struct {
 }
 
 type voiceBridgeReplyMsg struct {
-	TurnID          string `json:"turn_id"`
-	Text            string `json:"text"`
-	ProposeSummary  string `json:"propose_summary,omitempty"`
-	ProposePrompt   string `json:"propose_prompt,omitempty"`
-	ProposeReadOnly bool   `json:"propose_read_only,omitempty"`
-	ProposeWTPID    uint32 `json:"propose_wt_pid,omitempty"`
-	ProposeTarget   string `json:"propose_target,omitempty"`
-	SaveDraftText   string `json:"save_draft_text,omitempty"`
-	SaveDraftWTPID  uint32 `json:"save_draft_wt_pid,omitempty"`
-	SaveDraftTarget string `json:"save_draft_target,omitempty"`
-	SaveDraftMode   string `json:"save_draft_mode,omitempty"`
-	Hangup          bool   `json:"hangup,omitempty"`
-	HangupReason    string `json:"hangup_reason,omitempty"`
+	TurnID             string `json:"turn_id"`
+	Text               string `json:"text"`
+	ProposeSummary     string `json:"propose_summary,omitempty"`
+	ProposePrompt      string `json:"propose_prompt,omitempty"`
+	ProposeReadOnly    bool   `json:"propose_read_only,omitempty"`
+	ProposeWTPID       uint32 `json:"propose_wt_pid,omitempty"`
+	ProposeTarget      string `json:"propose_target,omitempty"`
+	SaveDraftText      string `json:"save_draft_text,omitempty"`
+	SaveDraftWTPID     uint32 `json:"save_draft_wt_pid,omitempty"`
+	SaveDraftTarget    string `json:"save_draft_target,omitempty"`
+	SaveDraftMode      string `json:"save_draft_mode,omitempty"`
+	UIAction           string `json:"ui_action,omitempty"`
+	UITargetID         string `json:"ui_target_id,omitempty"`
+	UITargetSession    string `json:"ui_target_session,omitempty"`
+	UIWTPID            uint32 `json:"ui_wt_pid,omitempty"`
+	UISwitchVoiceFocus bool   `json:"ui_switch_voice_focus,omitempty"`
+	Hangup             bool   `json:"hangup,omitempty"`
+	HangupReason       string `json:"hangup_reason,omitempty"`
 }
 
 type voiceBridgeProgressMsg struct {
@@ -417,7 +422,7 @@ func buildAgySubagentBootstrapPrompt(sid, assistantName, mode, exePath string) s
    - 循环工作流（立即开始第 1 轮等待）：
      a) 用后台 run_command（WaitMsBeforeAsync=500）运行：%s voice-bridge wait --sid %s，然后立刻结束本回合静默等待唤醒；
      b) 被唤醒收到 JSON 后：若 event=="hangup" 则直接回复「语音前厅已退出」结束；若 event=="turn"，阅读 user_text、main_session_snapshot 和 active_drafts，用 2~4 句自然口语中文直接回复（禁止 Markdown/代码块/链接）；
-     c) 通过标准输入向 %s voice-bridge reply --sid %s --turn <turn_id> --json-stdin 写入一行 JSON 回传（字段：{"text":"口语回复","propose_summary":"可选，仅用户要派给目标会话时填","propose_prompt":"可选，完整结构化指令/需求","propose_read_only":false,"propose_wt_pid":0,"propose_target":"可选，用户点名其他会话时填别名如小助手或短码","save_draft_text":"可选，仅用户要把思路/大纲沉淀到输入框草稿不立刻发时填（与 propose_prompt 互斥）","save_draft_wt_pid":0,"save_draft_target":"可选，精确别名或短码","save_draft_mode":"","hangup":false,"hangup_reason":""}；save_draft_mode 默认留空，仅当 save_draft_text 非空时填 append 或 replace；查看本地 git 历史/改动由你直接本地读取回答，无需派单；仅当本地无法完成且明确无副作用的纯只读查询如查远端待评审 PR/MR 时可设 propose_read_only=true 免确认直发，写操作或不确定一律 false 走确认且绝不自行声称已发送；当用户点名发给其他活跃会话如「发给小助手」时，从 main_session_snapshot.other_active_sessions 中找到对应会话填入 propose_wt_pid 或 propose_target，绝不错发到当前主会话）；
+     c) 通过标准输入向 %s voice-bridge reply --sid %s --turn <turn_id> --json-stdin 写入一行 JSON 回传（字段：{"text":"口语回复","propose_summary":"可选，仅用户要派给目标会话时填","propose_prompt":"可选，完整结构化指令/需求","propose_read_only":false,"propose_wt_pid":0,"propose_target":"可选，用户点名其他会话时填别名如小助手或短码","save_draft_text":"可选，仅用户要把思路/大纲沉淀到输入框草稿不立刻发时填（与 propose_prompt 互斥）","save_draft_wt_pid":0,"save_draft_target":"可选，精确别名或短码","save_draft_mode":"","ui_action":"","ui_target_id":"","ui_target_session":"","ui_wt_pid":0,"ui_switch_voice_focus":false,"hangup":false,"hangup_reason":""}；save_draft_mode 默认留空，仅当 save_draft_text 非空时填 append 或 replace；仅用户要求打开应用设置页或切换查看会话时填 ui_action=open_settings+ui_target_id（白名单：appearance_theme|sound_settings|host_manager|host_connection|p2p_strategy|auto_retry|relay_quota|web_sessions|federation_hub|federation_audit|roundtable_hub|doctor_health|diag_logs|downloads|beta_channel|about_upgrade|voice_settings|voice_models|voice_bargein|voice_voiceprint|voice_audio_route|voice_tts_and_name|voice_pc_model|voice_perf_trace|session_role|session_alias|session_fed_exposure|session_files|session_monitor|session_terminal）或 ui_action=open_session+ui_target_session/ui_wt_pid（只读跳转，绝不修改配置）；查看本地 git 历史/改动由你直接本地读取回答，无需派单；仅当本地无法完成且明确无副作用的纯只读查询如查远端待评审 PR/MR 时可设 propose_read_only=true 免确认直发，写操作或不确定一律 false 走确认且绝不自行声称已发送；当用户点名发给其他活跃会话如「发给小助手」时，从 main_session_snapshot.other_active_sessions 中找到对应会话填入 propose_wt_pid 或 propose_target，绝不错发到当前主会话）；
      d) 回传完成后立刻再次后台运行 %s voice-bridge wait --sid %s 等待下一轮。
 2. 【通话期间主会话工作规则】：在本次语音通话结束前，主会话后续收到的新任务请优先通过 invoke_subagent 派给独立工作子 Agent 在后台并行完成，主会话自身保持轻量协调并尽快回到空闲状态。
 
@@ -524,20 +529,25 @@ func (vc *voiceConciergeManager) registerSubagentBridgeRoutes(mux *http.ServeMux
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 32*1024)
 		var req struct {
-			VoiceSessionID  string `json:"voice_session_id"`
-			TurnID          string `json:"turn_id"`
-			Text            string `json:"text"`
-			ProposeSummary  string `json:"propose_summary"`
-			ProposePrompt   string `json:"propose_prompt"`
-			ProposeReadOnly bool   `json:"propose_read_only"`
-			ProposeWTPID    uint32 `json:"propose_wt_pid"`
-			ProposeTarget   string `json:"propose_target"`
-			SaveDraftText   string `json:"save_draft_text"`
-			SaveDraftWTPID  uint32 `json:"save_draft_wt_pid"`
-			SaveDraftTarget string `json:"save_draft_target"`
-			SaveDraftMode   string `json:"save_draft_mode"`
-			Hangup          bool   `json:"hangup"`
-			HangupReason    string `json:"hangup_reason"`
+			VoiceSessionID     string `json:"voice_session_id"`
+			TurnID             string `json:"turn_id"`
+			Text               string `json:"text"`
+			ProposeSummary     string `json:"propose_summary"`
+			ProposePrompt      string `json:"propose_prompt"`
+			ProposeReadOnly    bool   `json:"propose_read_only"`
+			ProposeWTPID       uint32 `json:"propose_wt_pid"`
+			ProposeTarget      string `json:"propose_target"`
+			SaveDraftText      string `json:"save_draft_text"`
+			SaveDraftWTPID     uint32 `json:"save_draft_wt_pid"`
+			SaveDraftTarget    string `json:"save_draft_target"`
+			SaveDraftMode      string `json:"save_draft_mode"`
+			UIAction           string `json:"ui_action"`
+			UITargetID         string `json:"ui_target_id"`
+			UITargetSession    string `json:"ui_target_session"`
+			UIWTPID            uint32 `json:"ui_wt_pid"`
+			UISwitchVoiceFocus bool   `json:"ui_switch_voice_focus"`
+			Hangup             bool   `json:"hangup"`
+			HangupReason       string `json:"hangup_reason"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "invalid json", http.StatusBadRequest)
@@ -556,19 +566,24 @@ func (vc *voiceConciergeManager) registerSubagentBridgeRoutes(mux *http.ServeMux
 			saveDraftText = string(trimIncompleteTrailingUTF8([]byte(saveDraftText[:voiceSaveDraftMaxBytes+64])))
 		}
 		accepted := b.submitReply(voiceBridgeReplyMsg{
-			TurnID:          strings.TrimSpace(req.TurnID),
-			Text:            truncateRunes(cleanSpokenText(req.Text), voiceBridgeMaxReplyRunes),
-			ProposeSummary:  truncateRunes(strings.TrimSpace(req.ProposeSummary), 120),
-			ProposePrompt:   truncateRunes(strings.TrimSpace(req.ProposePrompt), voiceBridgeMaxPromptRunes),
-			ProposeReadOnly: req.ProposeReadOnly,
-			ProposeWTPID:    req.ProposeWTPID,
-			ProposeTarget:   truncateRunes(strings.TrimSpace(req.ProposeTarget), 64),
-			SaveDraftText:   saveDraftText,
-			SaveDraftWTPID:  req.SaveDraftWTPID,
-			SaveDraftTarget: truncateRunes(strings.TrimSpace(req.SaveDraftTarget), 64),
-			SaveDraftMode:   truncateRunes(strings.TrimSpace(req.SaveDraftMode), 16),
-			Hangup:          req.Hangup,
-			HangupReason:    truncateRunes(strings.TrimSpace(req.HangupReason), 80),
+			TurnID:             strings.TrimSpace(req.TurnID),
+			Text:               truncateRunes(cleanSpokenText(req.Text), voiceBridgeMaxReplyRunes),
+			ProposeSummary:     truncateRunes(strings.TrimSpace(req.ProposeSummary), 120),
+			ProposePrompt:      truncateRunes(strings.TrimSpace(req.ProposePrompt), voiceBridgeMaxPromptRunes),
+			ProposeReadOnly:    req.ProposeReadOnly,
+			ProposeWTPID:       req.ProposeWTPID,
+			ProposeTarget:      truncateRunes(strings.TrimSpace(req.ProposeTarget), 64),
+			SaveDraftText:      saveDraftText,
+			SaveDraftWTPID:     req.SaveDraftWTPID,
+			SaveDraftTarget:    truncateRunes(strings.TrimSpace(req.SaveDraftTarget), 64),
+			SaveDraftMode:      truncateRunes(strings.TrimSpace(req.SaveDraftMode), 16),
+			UIAction:           truncateRunes(strings.TrimSpace(req.UIAction), 24),
+			UITargetID:         truncateRunes(strings.TrimSpace(req.UITargetID), 48),
+			UITargetSession:    truncateRunes(strings.TrimSpace(req.UITargetSession), 64),
+			UIWTPID:            req.UIWTPID,
+			UISwitchVoiceFocus: req.UISwitchVoiceFocus,
+			Hangup:             req.Hangup,
+			HangupReason:       truncateRunes(strings.TrimSpace(req.HangupReason), 80),
 		})
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "accepted": accepted, "stale": !accepted})
@@ -679,6 +694,11 @@ func runVoiceBridgeCLI(args []string) int {
 	saveDraftWTPID := fs.Uint("save-draft-wt-pid", 0, "optional exact target session wt_pid for save-draft")
 	saveDraftTarget := fs.String("save-draft-target", "", "optional exact target alias or short code for save-draft")
 	saveDraftMode := fs.String("save-draft-mode", "", "optional draft write mode: append|replace")
+	uiAction := fs.String("ui-action", "", "optional read-only UI navigation action: open_settings|open_session")
+	uiTargetID := fs.String("ui-target-id", "", "optional settings target_id from whitelist")
+	uiTargetSession := fs.String("ui-target-session", "", "optional target session alias/#short/title/recent for UI navigation")
+	uiWTPID := fs.Uint("ui-wt-pid", 0, "optional target wt_pid for UI navigation")
+	uiSwitchVoiceFocus := fs.Bool("ui-switch-voice-focus", false, "optional switch voice call focus after speaking")
 	hangup := fs.Bool("hangup", false, "end voice call after speaking")
 	hangupReason := fs.String("hangup-reason", "", "hangup reason")
 	jsonStdin := fs.Bool("json-stdin", false, "read JSON payload from stdin")
@@ -779,20 +799,25 @@ func runVoiceBridgeCLI(args []string) int {
 
 	case "reply":
 		doc := map[string]any{
-			"voice_session_id":  cred.SessionID,
-			"turn_id":           strings.TrimSpace(*turnID),
-			"text":              strings.TrimSpace(*text),
-			"propose_summary":   strings.TrimSpace(*proposeSummary),
-			"propose_prompt":    strings.TrimSpace(*proposePrompt),
-			"propose_read_only": *proposeReadOnly,
-			"propose_wt_pid":    uint32(*proposeWTPID),
-			"propose_target":    strings.TrimSpace(*proposeTarget),
-			"save_draft_text":   strings.TrimSpace(*saveDraftText),
-			"save_draft_wt_pid": uint32(*saveDraftWTPID),
-			"save_draft_target": strings.TrimSpace(*saveDraftTarget),
-			"save_draft_mode":   strings.TrimSpace(*saveDraftMode),
-			"hangup":            *hangup,
-			"hangup_reason":     strings.TrimSpace(*hangupReason),
+			"voice_session_id":      cred.SessionID,
+			"turn_id":               strings.TrimSpace(*turnID),
+			"text":                  strings.TrimSpace(*text),
+			"propose_summary":       strings.TrimSpace(*proposeSummary),
+			"propose_prompt":        strings.TrimSpace(*proposePrompt),
+			"propose_read_only":     *proposeReadOnly,
+			"propose_wt_pid":        uint32(*proposeWTPID),
+			"propose_target":        strings.TrimSpace(*proposeTarget),
+			"save_draft_text":       strings.TrimSpace(*saveDraftText),
+			"save_draft_wt_pid":     uint32(*saveDraftWTPID),
+			"save_draft_target":     strings.TrimSpace(*saveDraftTarget),
+			"save_draft_mode":       strings.TrimSpace(*saveDraftMode),
+			"ui_action":             strings.TrimSpace(*uiAction),
+			"ui_target_id":          strings.TrimSpace(*uiTargetID),
+			"ui_target_session":     strings.TrimSpace(*uiTargetSession),
+			"ui_wt_pid":             uint32(*uiWTPID),
+			"ui_switch_voice_focus": *uiSwitchVoiceFocus,
+			"hangup":                *hangup,
+			"hangup_reason":         strings.TrimSpace(*hangupReason),
 		}
 		if *jsonStdin {
 			inBytes, _ := io.ReadAll(io.LimitReader(os.Stdin, 32*1024))

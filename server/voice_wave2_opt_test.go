@@ -93,6 +93,7 @@ func TestVoiceWave2_ToolRegistryThreeLayersAndSchemaParity(t *testing.T) {
 		"propose_dispatch_to_agent",
 		"save_to_input_draft",
 		"remember_user_preference",
+		voiceToolNameNavigateAppUI,
 	}
 	if gotOrder := extractToolNamesFromDefs(coreDefs); !reflect.DeepEqual(gotOrder, wantCoreOrder) {
 		t.Fatalf("core tool order = %v, want %v", gotOrder, wantCoreOrder)
@@ -237,23 +238,25 @@ func TestVoiceWave2_ToolRegistryThreeLayersAndSchemaParity(t *testing.T) {
 		}
 	}
 
-	// 1g. Reserved navigate_app_ui slot: omitted when unregistered, cleanly inserted when registered.
-	if containsString(wantCoreOrder, voiceToolNameNavigateAppUI) {
-		t.Fatalf("unregistered navigate_app_ui must not appear in default Core tools")
+	// 1g. navigate_app_ui is now an active Core slot; optional core override/unregister restores default compact def cleanly.
+	if !containsString(wantCoreOrder, voiceToolNameNavigateAppUI) {
+		t.Fatalf("navigate_app_ui must be present in default Core tools")
 	}
 	registerOptionalCoreVoiceTool(voiceToolNameNavigateAppUI, map[string]any{
 		"type": "function",
 		"function": map[string]any{
 			"name":        voiceToolNameNavigateAppUI,
-			"description": "切换应用界面页面。",
-			"parameters":  map[string]any{"type": "object", "properties": map[string]any{"page": map[string]any{"type": "string"}}},
+			"description": "自定义覆盖界面导航。",
+			"parameters":  map[string]any{"type": "object", "properties": map[string]any{"action": map[string]any{"type": "string"}}},
 		},
 	})
 	defer unregisterOptionalCoreVoiceTool(voiceToolNameNavigateAppUI)
 	withNavDefs, _ := selectVoiceToolsForTurn(voiceToolSelectInput{ToolMode: "gated", UserText: "你好"})
-	wantWithNav := append(append([]string(nil), wantCoreOrder...), voiceToolNameNavigateAppUI)
-	if got := extractToolNamesFromDefs(withNavDefs); !reflect.DeepEqual(got, wantWithNav) {
-		t.Fatalf("registered navigate_app_ui order = %v, want %v", got, wantWithNav)
+	if got := extractToolNamesFromDefs(withNavDefs); !reflect.DeepEqual(got, wantCoreOrder) {
+		t.Fatalf("overridden navigate_app_ui order = %v, want %v", got, wantCoreOrder)
+	}
+	if fn := withNavDefs[len(withNavDefs)-1]["function"].(map[string]any); fn["description"] != "自定义覆盖界面导航。" {
+		t.Fatalf("expected optional override to take effect, got %v", fn["description"])
 	}
 	unregisterOptionalCoreVoiceTool(voiceToolNameNavigateAppUI)
 	afterUnregDefs, _ := selectVoiceToolsForTurn(voiceToolSelectInput{ToolMode: "gated", UserText: "你好"})
@@ -261,10 +264,10 @@ func TestVoiceWave2_ToolRegistryThreeLayersAndSchemaParity(t *testing.T) {
 		t.Fatalf("after unregister navigate_app_ui order = %v, want %v", got, wantCoreOrder)
 	}
 
-	// 1h. tool_mode="auto" returns full 13 tools; tool_mode="off" returns nil tools.
+	// 1h. tool_mode="auto" returns full 14 tools; tool_mode="off" returns nil tools.
 	autoDefs, autoMode := selectVoiceToolsForTurn(voiceToolSelectInput{ToolMode: "auto", UserText: "你好"})
-	if autoMode != "auto" || len(autoDefs) != 13 {
-		t.Fatalf("expected auto mode with 13 tools, got mode=%q len=%d", autoMode, len(autoDefs))
+	if autoMode != "auto" || len(autoDefs) != 14 {
+		t.Fatalf("expected auto mode with 14 tools, got mode=%q len=%d", autoMode, len(autoDefs))
 	}
 	offDefs, offMode := selectVoiceToolsForTurn(voiceToolSelectInput{ToolMode: "off", UserText: "帮我查 git log"})
 	if offMode != "off" || len(offDefs) != 0 {
@@ -1108,9 +1111,9 @@ func TestVoiceWave2_SessionToolModeOverrideMultiTurnChainAndSafetyGuards(t *test
 	if !containsString(extractToolNamesFromPayload(t, payloads[2]), "read_session_conversation") {
 		t.Fatalf("Turn 2 should carry over previous heavy tool read_session_conversation, got %v", extractToolNamesFromPayload(t, payloads[2]))
 	}
-	// Payload index 3 is Turn 3: chain auto-cleared to 4 Core tools.
-	if got := extractToolNamesFromPayload(t, payloads[3]); len(got) != 4 || containsString(got, "read_session_conversation") {
-		t.Fatalf("Turn 3 should auto-clear heavy tool chain back to 4 Core tools, got %v", got)
+	// Payload index 3 is Turn 3: chain auto-cleared to 5 Core tools.
+	if got := extractToolNamesFromPayload(t, payloads[3]); len(got) != 5 || containsString(got, "read_session_conversation") {
+		t.Fatalf("Turn 3 should auto-clear heavy tool chain back to 5 Core tools, got %v", got)
 	}
 	// Payload indices 4 & 5 are Turns 4 & 5: per-call off override omits tools.
 	if _, has := payloads[4]["tools"]; has {
@@ -1119,9 +1122,9 @@ func TestVoiceWave2_SessionToolModeOverrideMultiTurnChainAndSafetyGuards(t *test
 	if _, has := payloads[5]["tools"]; has {
 		t.Fatalf("Turn 5 should inherit session tool_mode=off override")
 	}
-	// Payload index 6 is Turn 6: default reset restores gated 4 Core tools.
-	if got := extractToolNamesFromPayload(t, payloads[6]); len(got) != 4 {
-		t.Fatalf("Turn 6 tool_mode=default should restore gated 4 Core tools, got %v", got)
+	// Payload index 6 is Turn 6: default reset restores gated 5 Core tools.
+	if got := extractToolNamesFromPayload(t, payloads[6]); len(got) != 5 {
+		t.Fatalf("Turn 6 tool_mode=default should restore gated 5 Core tools, got %v", got)
 	}
 
 	// 8b. Fail-closed git prefetch when returned wt_pid mismatches focusWTPID.
