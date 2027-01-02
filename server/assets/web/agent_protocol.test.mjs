@@ -8,6 +8,9 @@ import {
   NAV_JUMP_TOP_OFFSET_PX,
   parseAgentProtocolMessage,
   renderAgentProtocolCardHtml,
+  bindAgentProtocolCard,
+  stripRoundtableProtocolNoise,
+  isRoundtableProtocolItem,
   collectRealUserMessageIndices,
   computeUserMessageNavState,
   resolveUserJumpByAnchorIndex,
@@ -277,10 +280,13 @@ test('user message navigation skips folded protocol cards, calculates counts/bou
 
   // Vector icons & dock HTML contain exact SVGs and zero raw emojis
   assert.ok(CHAT_NAV_SVG_ICONS.ic_nav_to_bottom.includes('M6 19.5h12'));
+  assert.ok(CHAT_NAV_SVG_ICONS.ic_roundtable.includes('<svg'));
   const dockHtml = renderFloatingNavDockHtml('left');
   assert.ok(dockHtml.includes('dock-left'));
   assert.ok(dockHtml.includes('Alt+↑'));
-  assert.equal(Object.keys(AGENT_PROTOCOL_THEMES).length, 6);
+  assert.equal(Object.keys(AGENT_PROTOCOL_THEMES).length, 7);
+  assert.equal(AGENT_PROTOCOL_THEMES.roundtable.light.badgeFg, '#4338CA');
+  assert.equal(AGENT_PROTOCOL_THEMES.roundtable.dark.badgeFg, '#C4B5FD');
 });
 
 test('Stage 2B integration: SELECTION_NOISE_SELECTOR and buildMessageNodeSpecs protocol folding', () => {
@@ -479,4 +485,402 @@ test('P1-W3 regression: extractSelectionMarkdown preserves .peer-proto-path-pill
   assert.ok(md.includes('`server/assets/web/markdown.js:1106`'));
   assert.ok(md.includes('请检查'));
   assert.ok(md.includes('的选区逻辑'));
+});
+
+test('Roundtable 3.0 Path 1: explicit roundtable_meta matches both user and assistant (object & string signatures)', () => {
+  const userMeta = {
+    roundtable_id: 'rt_8398f71f',
+    topic: '手机端聊天字体档位方案',
+    round: 2,
+    max_rounds: 3,
+    phase_label: '互评表态',
+    seat_id: 's1',
+    kind: 'prompt',
+    summary: '请对第 1 轮观点逐一表态并给出最终想法',
+    collapsed_by_default: true
+  };
+
+  // Object signature (existing callers)
+  const parsedUserObj = parseAgentProtocolMessage({
+    role: 'user',
+    content: '[RT-8398F71F-R2-S1] 请逐一表态并给出最终想法\n回复首行请携带 [DONE RT-8398F71F-R2-S1] 以便圆桌自动归集。',
+    roundtable_meta: userMeta
+  });
+  assert.ok(parsedUserObj);
+  assert.equal(parsedUserObj.kind, 'ROUNDTABLE');
+  assert.equal(parsedUserObj.theme, 'roundtable');
+  assert.equal(parsedUserObj.themeKey, 'roundtable');
+  assert.equal(parsedUserObj.roundtableId, 'rt_8398f71f');
+  assert.equal(parsedUserObj.round, 2);
+  assert.equal(parsedUserObj.maxRounds, 3);
+  assert.equal(parsedUserObj.phaseLabel, '互评表态');
+  assert.equal(parsedUserObj.direction, 'prompt');
+  assert.equal(parsedUserObj.directionLabel, '收到派发');
+  assert.equal(parsedUserObj.title, '圆桌会议 · 第 2 轮 · 手机端聊天字体档位方案');
+  assert.equal(parsedUserObj.summary, '请对第 1 轮观点逐一表态并给出最终想法');
+  assert.equal(parsedUserObj.bodyText.includes('RT-8398F71F'), false);
+  assert.equal(parsedUserObj.bodyText.includes('自动归集'), false);
+
+  // String + opts signature for assistant reply (already server-stripped clean text)
+  const parsedAssistantStr = parseAgentProtocolMessage(
+    '我支持 @架构师 的三档方案，建议默认中号。',
+    {
+      role: 'assistant',
+      roundtableMeta: {
+        roundtable_id: 'rt_8398f71f',
+        topic: '手机端聊天字体档位方案',
+        round: 2,
+        max_rounds: 3,
+        phase_label: '互评表态',
+        seat_id: 's2',
+        kind: 'reply'
+      }
+    }
+  );
+  assert.ok(parsedAssistantStr);
+  assert.equal(parsedAssistantStr.kind, 'ROUNDTABLE');
+  assert.equal(parsedAssistantStr.theme, 'roundtable');
+  assert.equal(parsedAssistantStr.direction, 'reply');
+  assert.equal(parsedAssistantStr.directionLabel, '我的发言');
+  assert.equal(parsedAssistantStr.title, '圆桌会议 · 第 2 轮 · 手机端聊天字体档位方案');
+  assert.ok(parsedAssistantStr.summary.includes('我支持 @架构师'));
+
+  // Without round -> fallback title `圆桌会议 · <议题>`
+  const noRound = parseAgentProtocolMessage('先讨论整体目标', {
+    role: 'assistant',
+    roundtableMeta: {
+      roundtable_id: 'rt_noround1',
+      topic: '日志分级规范',
+      kind: 'reply'
+    }
+  });
+  assert.ok(noRound);
+  assert.equal(noRound.round, 0);
+  assert.equal(noRound.title, '圆桌会议 · 日志分级规范');
+});
+
+test('Roundtable 3.0 Path 2: legacy first-line anchored fallback & zero false positives on human mid-body mentions', () => {
+  // [REQ RT-...]
+  const reqRt = parseAgentProtocolMessage(
+    '[REQ RT-8398F71F-R1-S2] 【iFlyTerm 多模型圆桌 · 第 1/3 轮 · 独立观点】\n【议题】多端同步策略\n【只读约束】严禁改代码\n请给出你的独立方案。\n回复首行请携带 [DONE RT-8398F71F-R1-S2] 以便圆桌自动归集。\n[iFlyTerm 别名映射: @架构师 => #7693 (wt_pid=100)]',
+    { role: 'user' }
+  );
+  assert.ok(reqRt);
+  assert.equal(reqRt.kind, 'ROUNDTABLE');
+  assert.equal(reqRt.theme, 'roundtable');
+  assert.equal(reqRt.roundtableId, 'rt_8398f71f');
+  assert.equal(reqRt.round, 1);
+  assert.equal(reqRt.maxRounds, 3);
+  assert.equal(reqRt.topic, '多端同步策略');
+  assert.equal(reqRt.title, '圆桌会议 · 第 1 轮 · 多端同步策略');
+  assert.equal(reqRt.direction, 'prompt');
+  assert.ok(reqRt.summary.includes('请给出你的独立方案'));
+  assert.equal(reqRt.bodyText.includes('RT-8398F71F'), false);
+  assert.equal(reqRt.bodyText.includes('别名映射'), false);
+
+  // [DONE RT-...] on assistant reply
+  const doneRt = parseAgentProtocolMessage({
+    role: 'assistant',
+    content: '[DONE RT-8398F71F-R3-S1] 赞成议案 1，支持采用增量同步。'
+  });
+  assert.ok(doneRt);
+  assert.equal(doneRt.kind, 'ROUNDTABLE');
+  assert.equal(doneRt.theme, 'roundtable');
+  assert.equal(doneRt.roundtableId, 'rt_8398f71f');
+  assert.equal(doneRt.round, 3);
+  assert.equal(doneRt.direction, 'reply');
+  assert.equal(doneRt.title, '圆桌会议 · 第 3 轮');
+  assert.equal(doneRt.bodyText, '赞成议案 1，支持采用增量同步。');
+
+  // [RT-...]
+  const bareBracketRt = parseAgentProtocolMessage({
+    role: 'user',
+    text: '[RT-ABCD1234-R2-S3]\n【议题】灰度策略\n请针对上轮观点表态。'
+  });
+  assert.ok(bareBracketRt);
+  assert.equal(bareBracketRt.roundtableId, 'rt_abcd1234');
+  assert.equal(bareBracketRt.round, 2);
+  assert.equal(bareBracketRt.title, '圆桌会议 · 第 2 轮 · 灰度策略');
+
+  // RTFF first-line
+  const rtff = parseAgentProtocolMessage('RTFF-9A8B7C 补充一条高优建议\n【议题】热更新方案', { role: 'assistant' });
+  assert.ok(rtff);
+  assert.equal(rtff.theme, 'roundtable');
+  assert.equal(rtff.roundtableId, 'rtff-9a8b7c');
+  assert.equal(rtff.title, '圆桌会议 · 热更新方案');
+  assert.equal(rtff.bodyText.includes('RTFF'), false);
+
+  // <!-- RT:... --> first-line
+  const htmlCommentRt = parseAgentProtocolMessage(
+    '<!-- RT:rt_cmt001:R2:S1 -->\n【议题】缓存一致性\n我倾向采用写穿策略。',
+    { role: 'assistant' }
+  );
+  assert.ok(htmlCommentRt);
+  assert.equal(htmlCommentRt.theme, 'roundtable');
+  assert.equal(htmlCommentRt.roundtableId, 'rt_cmt001');
+  assert.equal(htmlCommentRt.round, 2);
+  assert.equal(htmlCommentRt.title, '圆桌会议 · 第 2 轮 · 缓存一致性');
+  assert.equal(htmlCommentRt.bodyText.includes('<!-- RT:'), false);
+
+  // Zero false positives: ordinary human chat mentioning RT- / RTFF / <!-- RT:... --> mid-body or on line 2
+  assert.equal(parseAgentProtocolMessage({ role: 'user', text: '刚才看日志里有 RT-8398F71F-R1-S2 和 RTFF-9A8B7C，帮我解释下' }), null);
+  assert.equal(parseAgentProtocolMessage({ role: 'assistant', text: '你提到的 [DONE RT-8398F71F-R1-S2] 是旧版标记。' }), null);
+  assert.equal(parseAgentProtocolMessage({ role: 'user', text: '第一行普通聊天\n[REQ RT-8398F71F-R1-S2] 这是第二行' }), null);
+  assert.equal(parseAgentProtocolMessage({ role: 'user', text: '请问 <!-- RT:rt_123 --> 注释有什么用？' }), null);
+  assert.equal(parseAgentProtocolMessage({ role: 'user', text: 'RTFF = true 这段配置对不对？' }), null);
+  assert.equal(parseAgentProtocolMessage({ role: 'user', text: '[RT-8398F71F-R1-S2] 附图', meta: { images: ['/tmp/1.png'] } }), null);
+  assert.equal(parseAgentProtocolMessage({ role: 'user', text: '[引用消息]\n[RT-8398F71F-R1-S2] 议题\n[/引用消息]\n收到' }), null);
+});
+
+test('stripRoundtableProtocolNoise strips all machine tags while strictly preserving fenced code blocks', () => {
+  const input = [
+    '[REQ RT-8398F71F-R2-S3] 【iFlyTerm 多模型圆桌 · 第 2/3 轮 · 互评表态】',
+    '<!-- RT:rt_8398f71f:R2:S3 -->',
+    '[DONE RT-8398F71F-R2-S3] 核心观点：移除正文里的 RT-8398F71F-R2-S3 与 RTFF9A8B7C 以及 RTFF 标记。',
+    '',
+    '```js',
+    '// Code block must stay 100% untouched!',
+    'const sample1 = "[REQ RT-8398F71F-R2-S3]";',
+    'const sample2 = "[DONE RT-8398F71F-R2-S3]";',
+    'const sample3 = "RTFF-9A8B7C";',
+    'const sample4 = "<!-- RT:rt_8398f71f:R2:S3 -->";',
+    '```',
+    '',
+    '~~~txt',
+    'RT-11223344-R1-S1 同样受波浪线代码块保护',
+    '~~~',
+    '',
+    '回复首行请携带 [DONE RT-8398F71F-R2-S3] 以便圆桌自动归集。',
+    '[iFlyTerm 别名映射: @架构师 => #7693 (wt_pid=100)]',
+    '[iFlyTerm 协同回信指引] 本消息由兄弟会话 #7693 发来'
+  ].join('\n');
+
+  const cleaned = stripRoundtableProtocolNoise(input);
+
+  // Split out fenced code blocks to verify outside has ZERO machine tokens
+  const outsideCode = cleaned
+    .replace(/```[\s\S]*?```/g, '')
+    .replace(/~~~[\s\S]*?~~~/g, '');
+
+  assert.equal(/RT-8398F71F/i.test(outsideCode), false);
+  assert.equal(/RTFF/i.test(outsideCode), false);
+  assert.equal(/<!--\s*RT:/i.test(outsideCode), false);
+  assert.equal(outsideCode.includes('以便圆桌自动归集'), false);
+  assert.equal(outsideCode.includes('别名映射'), false);
+  assert.equal(outsideCode.includes('协同回信指引'), false);
+  assert.equal(outsideCode.includes('iFlyTerm 多模型圆桌'), false);
+  assert.ok(outsideCode.includes('核心观点：移除正文里的'));
+
+  // Inside fenced code blocks: 100% verbatim preserved!
+  assert.ok(cleaned.includes('const sample1 = "[REQ RT-8398F71F-R2-S3]";'));
+  assert.ok(cleaned.includes('const sample2 = "[DONE RT-8398F71F-R2-S3]";'));
+  assert.ok(cleaned.includes('const sample3 = "RTFF-9A8B7C";'));
+  assert.ok(cleaned.includes('const sample4 = "<!-- RT:rt_8398f71f:R2:S3 -->";'));
+  assert.ok(cleaned.includes('RT-11223344-R1-S1 同样受波浪线代码块保护'));
+});
+
+test('Roundtable 3.0 card renderer: Morandi indigo-violet, zero raw emoji, XSS-safe, data-open-roundtable-id & toggle binding', () => {
+  const parsed = parseAgentProtocolMessage(
+    '[DONE RT-8398F71F-R2-S1] 支持 <script>alert(1)</script> 方案\n```html\n<img src=x onerror=alert(2)>\n```',
+    {
+      role: 'assistant',
+      roundtableMeta: {
+        roundtable_id: 'rt_xss" onclick="evil()',
+        topic: 'XSS <img src=x> 防护议题',
+        round: 2,
+        max_rounds: 3,
+        phase_label: '互评表态',
+        kind: 'reply',
+        summary: '摘要 <b>加粗注入</b>'
+      }
+    }
+  );
+  assert.ok(parsed);
+  assert.equal(parsed.theme, 'roundtable');
+
+  // Collapsed state (default ~70px compact card)
+  const htmlCollapsed = renderAgentProtocolCardHtml(parsed, { isDark: false, expanded: false });
+  assert.ok(htmlCollapsed.includes('peer-proto-card theme-roundtable'));
+  assert.ok(htmlCollapsed.includes('#F5F4FC'));
+  assert.ok(htmlCollapsed.includes('#6366F1'));
+  assert.ok(htmlCollapsed.includes('#4338CA'));
+  assert.ok(htmlCollapsed.includes(CHAT_NAV_SVG_ICONS.ic_roundtable));
+  assert.ok(htmlCollapsed.includes('圆桌会议'));
+  assert.ok(htmlCollapsed.includes('第 2/3 轮 · 互评表态'));
+  assert.ok(htmlCollapsed.includes('data-proto-toggle="1"'));
+  assert.ok(htmlCollapsed.includes('data-proto-peek="1"'));
+  assert.ok(htmlCollapsed.includes('▾\uFE0E'));
+  assert.ok(htmlCollapsed.includes('进入圆桌 →'));
+  assert.ok(htmlCollapsed.includes('data-open-roundtable-id="rt_xss&quot; onclick=&quot;evil()"'));
+
+  // Zero raw XSS or machine tokens in rendered HTML
+  assert.equal(htmlCollapsed.includes('<script>'), false);
+  assert.equal(htmlCollapsed.includes('<img src=x'), false);
+  assert.equal(htmlCollapsed.includes('<b>加粗注入</b>'), false);
+  assert.ok(htmlCollapsed.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+  assert.ok(htmlCollapsed.includes('&lt;img src=x onerror=alert(2)&gt;'));
+  assert.equal(htmlCollapsed.includes('RT-8398F71F'), false);
+
+  // Dark mode + expanded state
+  const htmlDarkExpanded = renderAgentProtocolCardHtml(parsed, { isDark: true, expanded: true });
+  assert.ok(htmlDarkExpanded.includes('is-expanded'));
+  assert.ok(htmlDarkExpanded.includes('#1A1B2E'));
+  assert.ok(htmlDarkExpanded.includes('#818CF8'));
+  assert.ok(htmlDarkExpanded.includes('#C4B5FD'));
+  assert.ok(htmlDarkExpanded.includes('▴\uFE0E'));
+  assert.ok(htmlDarkExpanded.includes('peer-proto-rt-peek" data-proto-toggle="1" data-proto-peek="1" role="button" tabindex="0" hidden'));
+
+  // Zero bare color emoji check (no surrogate-pair emoji codepoints)
+  assert.equal(/[\u{1F300}-\u{1FAFF}]/u.test(htmlCollapsed), false);
+  assert.equal(/[\u{1F300}-\u{1FAFF}]/u.test(htmlDarkExpanded), false);
+
+  // Verify bindAgentProtocolCard interactions: peek expand, footer blank collapse, open-roundtable non-bubbling
+  const makeMockNode = (selectorTag, attrs = {}) => {
+    const listeners = new Map();
+    return {
+      selectorTag,
+      attrs: { ...attrs },
+      hidden: false,
+      textContent: '',
+      classList: {
+        set: new Set(String(attrs.class || '').split(/\s+/).filter(Boolean)),
+        contains(c) { return this.set.has(c); },
+        toggle(c, force) {
+          if (force) this.set.add(c);
+          else this.set.delete(c);
+        }
+      },
+      getAttribute(k) { return this.attrs[k] != null ? this.attrs[k] : null; },
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      addEventListener(type, fn) { listeners.set(type, fn); },
+      removeEventListener(type) { listeners.delete(type); },
+      trigger(type, ev = {}) { const fn = listeners.get(type); if (fn) fn(ev); }
+    };
+  };
+
+  const cardEl = makeMockNode('div', { class: 'peer-proto-card theme-roundtable' });
+  const headerBtn = makeMockNode('button', { class: 'peer-proto-header' });
+  const peekEl = makeMockNode('div', { class: 'peer-proto-rt-peek' });
+  const bodyEl = makeMockNode('div', { class: 'peer-proto-body' });
+  const chevronEl = makeMockNode('span', { class: 'peer-proto-chevron' });
+  const footerEl = makeMockNode('div', { class: 'peer-proto-footer' });
+  const collapseBtn = makeMockNode('button', { class: 'peer-proto-collapse-btn' });
+  const openRtBtn = makeMockNode('button', { class: 'peer-proto-open-rt-btn', 'data-open-roundtable-id': 'rt_8398f71f' });
+  bodyEl.hidden = true;
+
+  cardEl.querySelector = sel => {
+    if (sel === '.peer-proto-header') return headerBtn;
+    if (sel === '.peer-proto-rt-peek[data-proto-peek]') return peekEl;
+    if (sel === '.peer-proto-body') return bodyEl;
+    if (sel === '.peer-proto-chevron') return chevronEl;
+    if (sel === '.peer-proto-footer') return footerEl;
+    if (sel === '.peer-proto-collapse-btn') return collapseBtn;
+    if (sel === '.peer-proto-open-rt-btn[data-open-roundtable-id]') return openRtBtn;
+    return null;
+  };
+  cardEl.querySelectorAll = () => [];
+
+  const toggleHistory = [];
+  const openedIds = [];
+  const unbind = bindAgentProtocolCard(cardEl, '', {
+    onToggle: next => toggleHistory.push(next),
+    onOpenRoundtable: id => openedIds.push(id)
+  });
+
+  // 1. Click peek -> expands
+  peekEl.trigger('click');
+  assert.equal(cardEl.classList.contains('is-expanded'), true);
+  assert.equal(peekEl.hidden, true);
+  assert.equal(bodyEl.hidden, false);
+  assert.equal(chevronEl.textContent, '▴\uFE0E');
+
+  // 2. Click "进入圆桌 →" -> calls onOpenRoundtable, stops propagation, does NOT collapse!
+  let stopped = false;
+  openRtBtn.trigger('click', { stopPropagation() { stopped = true; } });
+  assert.equal(stopped, true);
+  assert.deepEqual(openedIds, ['rt_8398f71f']);
+  assert.equal(cardEl.classList.contains('is-expanded'), true);
+  assert.deepEqual(toggleHistory, [true]);
+
+  // 3. Click footer blank area -> collapses
+  footerEl.trigger('click', { target: { closest: () => null } });
+  assert.equal(cardEl.classList.contains('is-expanded'), false);
+  assert.equal(peekEl.hidden, false);
+  assert.equal(bodyEl.hidden, true);
+  assert.equal(chevronEl.textContent, '▾\uFE0E');
+  assert.deepEqual(toggleHistory, [true, false]);
+
+  unbind();
+});
+
+test('Roundtable 3.0 navigation exclusion: isRoundtableProtocolItem, collectRealUserMessageIndices & computeUserMessageNavState', () => {
+  const items = [
+    { role: 'user', content: '第一条真实提问' },
+    { role: 'assistant', content: '普通回复' },
+    {
+      role: 'user',
+      content: '服务端已清洗的圆桌派发正文',
+      roundtable_meta: { roundtable_id: 'rt_1', topic: '架构评审', round: 1, kind: 'prompt', collapsed_by_default: true }
+    },
+    {
+      role: 'assistant',
+      content: '圆桌回复',
+      roundtable_meta: { roundtable_id: 'rt_1', topic: '架构评审', round: 1, kind: 'reply', collapsed_by_default: true }
+    },
+    { role: 'user', content: '[REQ RT-8398F71F-R2-S1] 旧服务端未带 meta 的圆桌派发' },
+    { role: 'user', content: 'RTFF-001 旧服务端 RTFF 派发' },
+    { role: 'user', content: '<!-- RT:rt_999:R1:S1 --> 旧服务端注释派发' },
+    { role: 'user', content: '第二条真实提问，顺便聊聊 RT-8398F71F-R2-S1 和 RTFF 的格式' },
+    { role: 'user', content: '第三条真实提问' }
+  ];
+
+  // isRoundtableProtocolItem accuracy
+  assert.equal(isRoundtableProtocolItem(items[0]), false);
+  assert.equal(isRoundtableProtocolItem(items[2]), true);
+  assert.equal(isRoundtableProtocolItem(items[3]), true);
+  assert.equal(isRoundtableProtocolItem(items[4]), true);
+  assert.equal(isRoundtableProtocolItem(items[5]), true);
+  assert.equal(isRoundtableProtocolItem(items[6]), true);
+  assert.equal(isRoundtableProtocolItem(items[7]), false);
+
+  // collectRealUserMessageIndices strictly excludes all roundtable user prompts, keeps real human prompts
+  const realIndices = collectRealUserMessageIndices(items);
+  assert.deepEqual(realIndices, [0, 7, 8]);
+
+  // computeUserMessageNavState with raw items array
+  const navFromRaw = computeUserMessageNavState(items);
+  assert.equal(navFromRaw.total, 3);
+  assert.equal(navFromRaw.showUserNav, true);
+  assert.equal(navFromRaw.currentOrdinal, 1);
+  assert.equal(navFromRaw.nextTarget.index, 7);
+
+  // computeUserMessageNavState with pixel offsets carrying embedded items / roundtable_meta
+  const offsetsWithRt = [
+    { index: 0, top: 100, item: items[0] },
+    { index: 2, top: 300, item: items[2] },
+    { index: 4, top: 450, role: 'user', content: items[4].content },
+    { index: 5, top: 520, roundtable_meta: { roundtable_id: 'rt_x' } },
+    { index: 7, top: 800, item: items[7] },
+    { index: 8, top: 1200, item: items[8] }
+  ];
+  const navFromOffsets = computeUserMessageNavState(offsetsWithRt, 100 - NAV_JUMP_TOP_OFFSET_PX);
+  assert.equal(navFromOffsets.total, 3);
+  assert.equal(navFromOffsets.currentOrdinal, 1);
+  assert.equal(navFromOffsets.nextTarget.index, 7);
+  assert.equal(navFromOffsets.prevTarget, null);
+});
+
+test('Roundtable 3.0 linear-time performance on 64KB adversarial inputs (< 50ms)', () => {
+  const payloads = [
+    '[REQ RT-8398F71F-R1-S1] ' + 'RT-8398F71F-R1-S1 '.repeat(3200),
+    '<!-- RT:' + 'x'.repeat(60000),
+    'RTFF-1 ' + '<!-- RT:abc --> '.repeat(3500)
+  ];
+  for (const text of payloads) {
+    const t0 = performance.now();
+    parseAgentProtocolMessage(text, { role: 'user' });
+    stripRoundtableProtocolNoise(text);
+    const dt = performance.now() - t0;
+    assert.ok(dt < 50, `64KB roundtable input took too long: ${dt.toFixed(1)}ms`);
+  }
 });

@@ -68,6 +68,8 @@
 
     <div class="attention-bar hidden" id="attentionBar" aria-label="待处理会话摘要"></div>
 
+    <div class="sidebar-rt-banner hidden" id="sidebarRoundtableBanner" aria-live="polite"></div>
+
     <div class="sidebar-list" id="sidebarList">
       <div class="empty-hint">正在加载会话列表...</div>
     </div>
@@ -99,6 +101,7 @@
         </div>
         <div class="chat-pills-row hidden" id="chatPillsRow" aria-label="会话标签与活跃状态">
           <button type="button" class="role-header-btn hidden" id="btnChatRoleBadge" title="设置会话角色"></button>
+          <button type="button" class="rt-header-chip hidden" id="btnChatRoundtableBadge" title="正在参与圆桌会议，点击直达圆桌"></button>
           <button type="button" class="alias-header-btn hidden" id="btnChatAliasBadge" title="名称与别名"></button>
           <button type="button" class="fed-header-btn hidden" id="btnChatFedBadge" title="管理跨主机接入策略"></button>
           <button type="button" class="timer-chip hidden" id="btnChatTimerBadge" title="点击查看当前会话活跃定时任务"></button>
@@ -139,6 +142,9 @@
 
     <!-- 待处理引导条（仅 needs_review 且下方无对应实体交互卡片时展示） -->
     <div class="chat-review-banner hidden" id="chatReviewBanner" role="status" aria-live="polite"></div>
+
+    <!-- 圆桌 3.0 三步议程进度条（仅活跃圆桌会话显示，普通会话 0 DOM 占位） -->
+    <div class="rt-stepper-bar hidden" id="rtStepperBar" role="region" aria-label="圆桌三轮议程进度"></div>
 
     <!-- 多模型受控圆桌席位条（仅活跃圆桌会话显示，普通会话 0 DOM 占位） -->
     <div class="roundtable-seat-bar hidden" id="roundtableSeatBar" role="region" aria-label="圆桌席位状态与控制"></div>
@@ -205,6 +211,9 @@
           <button type="button" class="btn-primary" id="btnReturnMainSession">返回主会话</button>
         </div>
       </div>
+
+      <!-- 圆桌 3.0 顺序发言队列单行态势条（仅活跃圆桌会话按需展示） -->
+      <div class="rt-queue-status-slot hidden" id="rtQueueStatusSlot" aria-live="polite"></div>
 
       <!-- 圆桌底部控制条与群聊插话栏（仅活跃圆桌会话展示） -->
       <div class="roundtable-speaking-bar hidden" id="roundtableSpeakingBar" role="region" aria-label="圆桌议程控制与群聊插话栏"></div>

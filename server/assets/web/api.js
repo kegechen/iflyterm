@@ -1326,7 +1326,7 @@ export async function fetchDoctorBundle({ format = 'text', signal } = {}) {
   return text;
 }
 
-// --- Wave 3C: CollabRoundtable v2 Controlled Multi-Model Group Chat API ---
+// --- Wave 3C / Roundtable 3.0: Controlled Multi-Model Group Chat API ---
 
 export function createRoundtable(payload = {}) {
   return requestJson('/api/collab/roundtables', {
@@ -1335,11 +1335,38 @@ export function createRoundtable(payload = {}) {
   });
 }
 
-export function fetchRoundtables({ active = true, limit = 20, signal } = {}) {
+export function fetchRoundtables({
+  active,
+  status = '',
+  offset = 0,
+  limit = 20,
+  includeMessages = false,
+  signal
+} = {}) {
   const sp = new URLSearchParams();
-  if (active) sp.set('active', '1');
-  if (limit > 0) sp.set('limit', String(limit));
-  return requestJson('/api/collab/roundtables?' + sp.toString(), { signal });
+  const cleanStatus = String(status || '').trim().toLowerCase();
+  if (cleanStatus === 'active' || cleanStatus === 'history' || cleanStatus === 'all') {
+    sp.set('status', cleanStatus);
+    if (cleanStatus === 'active') sp.set('active', '1');
+  } else if (active === true) {
+    sp.set('status', 'active');
+    sp.set('active', '1');
+  } else if (active === false) {
+    sp.set('status', 'all');
+  }
+  const cleanOffset = Math.trunc(Number(offset || 0));
+  if (Number.isFinite(cleanOffset) && cleanOffset > 0) {
+    sp.set('offset', String(cleanOffset));
+  }
+  const cleanLimit = Math.trunc(Number(limit || 0));
+  if (Number.isFinite(cleanLimit) && cleanLimit > 0) {
+    sp.set('limit', String(cleanLimit));
+  }
+  if (includeMessages) {
+    sp.set('include_messages', '1');
+  }
+  const qs = sp.toString();
+  return requestJson('/api/collab/roundtables' + (qs ? ('?' + qs) : ''), { signal });
 }
 
 export function fetchRoundtableDetail(roundtableId, { signal } = {}) {

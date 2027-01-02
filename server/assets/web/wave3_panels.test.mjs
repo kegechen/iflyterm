@@ -18,6 +18,8 @@ import {
   W3_SVG_ROUNDTABLE_SEND,
   W3_SVG_ROUNDTABLE_COPY,
   W3_SVG_ROUNDTABLE_RETRY,
+  ROUNDTABLE_DEFAULT_ROUNDS,
+  ROUNDTABLE_V3_CREATE_MAX_ROUNDS,
   computeStatusFilterCounts,
   isStatusFilterMatch,
   renderFourStateAttentionBarHtml,
@@ -29,6 +31,25 @@ import {
   mapDoctorError,
   renderDoctorModalBodyHtml,
   renderDoctorModalFooterHtml,
+  isRoundtableV3,
+  computeHomeRoundtableBannerState,
+  renderSidebarRoundtableBannerHtml,
+  buildMemberRoundtableChipModel,
+  computeRoundtableAgendaProgress,
+  renderRoundtableStepperHtml,
+  computeRoundtableSpeakQueue,
+  renderRoundtableQueueStatusBarHtml,
+  resolveRoundtableR2Meta,
+  resolveRoundtableVoteBadges,
+  computeLiveRoundtableVoteTallies,
+  renderRoundtableVoteTallyHtml,
+  buildRoundtableConclusionPartition,
+  stripRoundtableMachineNoise,
+  formatRoundtableSpeakOrder,
+  formatRoundtableSpeakClock,
+  formatRoundtableThinkingSec,
+  filterRoundtableMessagesBySeat,
+  buildRoundtableFullMinutesMarkdown,
   validateRoundtableDraft,
   extractRoundtableMentionCandidates,
   extractRoundtableTargetSeats,
@@ -170,10 +191,16 @@ test('W3-B: Doctor report normalizes fixed 5-check order, filters safe/temp-web 
 });
 
 test('W3-C: Roundtable 2.0 draft validation, 5-state phase pills, 7-state avatars, stances, three-segment summary, interject guards, and event_seq dedup', () => {
-  // 1. Draft validation (local defaults auto_advance/auto_converge=true; remote web enforces <=2 seats, <=1 round, auto=false)
+  // 1. Draft validation (local defaults max_rounds=3 in 1..4, auto_advance/auto_converge=true; remote web enforces <=2 seats, <=1 round, auto=false)
+  assert.equal(ROUNDTABLE_DEFAULT_ROUNDS, 3);
+  assert.equal(ROUNDTABLE_V3_CREATE_MAX_ROUNDS, 4);
   assert.equal(validateRoundtableDraft({ topic: '评审', selectors: ['@A'], maxRounds: 2 }).ok, false);
   assert.equal(validateRoundtableDraft({ topic: '评审', selectors: ['@A', '@B', '@C', '@D', '@E', '@F'], maxRounds: 2 }).ok, false);
-  assert.equal(validateRoundtableDraft({ topic: '评审', selectors: ['@A', '@B'], maxRounds: 4 }).ok, false);
+  assert.equal(validateRoundtableDraft({ topic: '评审', selectors: ['@A', '@B'], maxRounds: 5 }).ok, false);
+  const okDefaultDraft = validateRoundtableDraft({ topic: '三轮默认评审', selectors: ['@架构师', '@安全官'] });
+  assert.equal(okDefaultDraft.ok, true);
+  assert.equal(okDefaultDraft.payload.max_rounds, 3);
+  assert.equal(validateRoundtableDraft({ topic: '四轮上限评审', selectors: ['@A', '@B'], maxRounds: 4 }).ok, true);
   const okDraft = validateRoundtableDraft({ topic: '评审状态机', selectors: ['@架构师', '@架构师', '@安全官'], maxRounds: 2, mode: 'review' });
   assert.equal(okDraft.ok, true);
   assert.deepEqual(okDraft.payload.selectors, ['@架构师', '@安全官']);
@@ -887,4 +914,851 @@ test('REQ-3e11-597 P1-RT2-WEB-DONE-INVISIBLE & P2 [DONE RT-...] prefix stripping
   assert.match(html, /\[DONE RT-8398f71f-R2-S1\]/, 'tag-only message must still render original text');
   assert.ok(!html.includes('<img src=x'), 'must preserve 100% XSS escaping');
   assert.equal(origMsg.content.startsWith('[DONE RT-8398f71f-R2-S2]'), true, 'original message object must NOT be mutated');
+});
+
+test('RT3-1: api.js fetchRoundtables query compatibility & v3 pagination/status/include_messages params', async () => {
+  const { fetchRoundtables } = await import('./api.js');
+  const origFetch = globalThis.fetch;
+  const origWindow = globalThis.window;
+  const capturedUrls = [];
+  globalThis.fetch = async (url) => {
+    capturedUrls.push(String(url));
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ ok: true, roundtables: [], total: 0, active_count: 0, history_count: 0, has_more: false })
+    };
+  };
+  try {
+    await fetchRoundtables({ active: false, limit: 20 });
+    await fetchRoundtables({ active: true, limit: 10 });
+    await fetchRoundtables({ status: 'history', offset: 30, limit: 30, includeMessages: true });
+    assert.equal(capturedUrls[0], '/api/collab/roundtables?status=all&limit=20');
+    assert.equal(capturedUrls[1], '/api/collab/roundtables?status=active&active=1&limit=10');
+    assert.equal(capturedUrls[2], '/api/collab/roundtables?status=history&offset=30&limit=30&include_messages=1');
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origWindow === undefined) delete globalThis.window;
+  }
+});
+
+test('RT3-2: store.js per-host watermarks (server updated_at_ms priority), host reset isolation, and WS explicit in_roundtable=false clear', async () => {
+  const {
+    createInitialStore,
+    markRoundtableSummarySeen,
+    dismissDoneRoundtableBanner,
+    resetHostRoundtableState,
+    mergeChatFrame
+  } = await import('./store.js');
+
+  const memLS = new Map();
+  const origLS = globalThis.localStorage;
+  globalThis.localStorage = {
+    getItem: k => (memLS.has(k) ? memLS.get(k) : null),
+    setItem: (k, v) => { memLS.set(k, String(v)); },
+    removeItem: k => { memLS.delete(k); }
+  };
+  try {
+    const store = createInitialStore();
+    store.host.name = 'Host-Alpha';
+    resetHostRoundtableState(store);
+    assert.deepEqual(store.activeRoundtables, []);
+    assert.deepEqual(store.roundtableSeenSummary, {});
+    assert.deepEqual(store.roundtableDismissedDone, {});
+
+    // Server updated_at_ms takes strict priority over local Date.now() to prevent clock skew bugs
+    const seenWm = markRoundtableSummarySeen(store, 'rt_alpha1', 1700000005000);
+    assert.equal(seenWm, 1700000005000);
+    assert.equal(store.roundtableSeenSummary.rt_alpha1, 1700000005000);
+    // Monotonic guard: older timestamp must NOT regress stored watermark
+    assert.equal(markRoundtableSummarySeen(store, 'rt_alpha1', 1700000001000), 1700000005000);
+
+    const disWm = dismissDoneRoundtableBanner(store, 'rt_alpha2', 1700000009000);
+    assert.equal(disWm, 1700000009000);
+    assert.equal(store.roundtableDismissedDone.rt_alpha2, 1700000009000);
+
+    // Switch host -> clears activeRoundtables/roundtables/activeRoundtable and isolates watermarks
+    store.activeRoundtables = [{ roundtable_id: 'rt_alpha1', status: 'RUNNING' }];
+    store.active.inRoundtable = true;
+    store.active.activeRoundtableId = 'rt_alpha1';
+    store.host.name = 'Host-Beta';
+    resetHostRoundtableState(store);
+    assert.deepEqual(store.activeRoundtables, []);
+    assert.deepEqual(store.roundtableSeenSummary, {});
+    assert.deepEqual(store.roundtableDismissedDone, {});
+    assert.equal(store.active.inRoundtable, false);
+    assert.equal(store.active.activeRoundtableId, '');
+
+    // Switch back to Host-Alpha -> restores Host-Alpha watermarks from localStorage
+    store.host.name = 'Host-Alpha';
+    resetHostRoundtableState(store);
+    assert.equal(store.roundtableSeenSummary.rt_alpha1, 1700000005000);
+    assert.equal(store.roundtableDismissedDone.rt_alpha2, 1700000009000);
+
+    // mergeChatFrame syncs roundtable membership & clears cleanly on explicit in_roundtable === false or /clear or conv switch
+    const active = store.active;
+    mergeChatFrame(active, {
+      type: 'snapshot',
+      conversation_id: 'conv_1',
+      bound_pid: 101,
+      in_roundtable: true,
+      active_roundtable_id: 'rt_live1',
+      active_roundtable_count: 2,
+      roundtable_topic: '字体档位方案',
+      roundtable_round: 2,
+      roundtable_max_rounds: 3,
+      roundtable_phase: 'cross_debate',
+      roundtable_seat_state: 'speaking',
+      items: []
+    });
+    assert.equal(active.inRoundtable, true);
+    assert.equal(active.activeRoundtableId, 'rt_live1');
+    assert.equal(active.activeRoundtableCount, 2);
+    assert.equal(active.roundtableTopic, '字体档位方案');
+    assert.equal(active.roundtableRound, 2);
+    assert.equal(active.roundtableMaxRounds, 3);
+    assert.equal(active.roundtablePhase, 'cross_debate');
+    assert.equal(active.roundtableSeatState, 'speaking');
+
+    // Explicit WS in_roundtable === false immediately clears ALL roundtable fields
+    mergeChatFrame(active, {
+      type: 'tail',
+      conversation_id: 'conv_1',
+      in_roundtable: false,
+      items: []
+    });
+    assert.equal(active.inRoundtable, false);
+    assert.equal(active.activeRoundtableId, '');
+    assert.equal(active.activeRoundtableCount, 0);
+    assert.equal(active.roundtableTopic, '');
+    assert.equal(active.roundtableRound, 0);
+    assert.equal(active.roundtableMaxRounds, 0);
+    assert.equal(active.roundtablePhase, '');
+    assert.equal(active.roundtableSeatState, '');
+
+    // Switching conversation without roundtable fields also clears stale membership
+    mergeChatFrame(active, {
+      type: 'tail',
+      conversation_id: 'conv_1',
+      in_roundtable: true,
+      active_roundtable_id: 'rt_live2',
+      roundtable_topic: '并发方案',
+      items: []
+    });
+    assert.equal(active.inRoundtable, true);
+    mergeChatFrame(active, {
+      type: 'snapshot',
+      conversation_id: 'conv_2',
+      items: []
+    });
+    assert.equal(active.inRoundtable, false);
+    assert.equal(active.activeRoundtableId, '');
+
+    // /clear snapshot resets membership
+    mergeChatFrame(active, {
+      type: 'tail',
+      conversation_id: 'conv_2',
+      in_roundtable: true,
+      active_roundtable_id: 'rt_live3',
+      items: []
+    });
+    mergeChatFrame(active, {
+      type: 'snapshot',
+      conversation_id: '',
+      items: []
+    });
+    assert.equal(active.inRoundtable, false);
+    assert.equal(active.activeRoundtableId, '');
+  } finally {
+    if (origLS === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = origLS;
+  }
+});
+
+test('RT3-3: Home strict single-slot banner (0/1/2+/done_unread), mutually exclusive thinking_count vs queued_count, and inline member chip redline', () => {
+  const nowMs = 1700000100000;
+
+  // 0 active & 0 unread done -> completely hidden (0px)
+  const emptyBanner = computeHomeRoundtableBannerState({ overviews: [], nowMs });
+  assert.equal(emptyBanner.visible, false);
+  assert.equal(emptyBanner.mode, 'none');
+  assert.equal(renderSidebarRoundtableBannerHtml(emptyBanner), '');
+
+  // 1 active roundtable: thinking_count (2) and queued_count (1) are strictly mutually exclusive, NEVER subtracted!
+  const oneActive = computeHomeRoundtableBannerState({
+    overviews: [
+      {
+        roundtable_id: 'rt_one',
+        topic: '[RT-1234ABCD-R1-S1] 字体档位方案 <script>alert(1)</script>',
+        status: 'RUNNING',
+        current_round: 2,
+        max_rounds: 3,
+        round_phase: 'cross_debate',
+        speaking_alias: '架构师',
+        queued_count: 1,
+        thinking_count: 2,
+        seat_count: 4,
+        updated_at_ms: nowMs - 2000
+      }
+    ],
+    nowMs
+  });
+  assert.equal(oneActive.visible, true);
+  assert.equal(oneActive.mode, 'active');
+  assert.equal(oneActive.extraCount, 0);
+  assert.equal(oneActive.roundLabel, '第 2/3 轮');
+  assert.match(oneActive.queueSummaryText, /4 位成员/);
+  assert.match(oneActive.queueSummaryText, /@架构师 正在发言/);
+  assert.match(oneActive.queueSummaryText, /1 人排队/);
+  assert.match(oneActive.queueSummaryText, /2 人思考中/, 'thinking_count must NOT subtract queued_count');
+
+  const oneHtml = renderSidebarRoundtableBannerHtml(oneActive);
+  assert.ok(!oneHtml.includes('<script>'), 'banner must escape XSS');
+  assert.ok(!oneHtml.includes('RT-1234ABCD'), 'banner must strip machine IDs');
+  assert.match(oneHtml, /data-rt-banner-act="open"/);
+  assert.ok(!oneHtml.includes('data-rt-banner-act="hub"'), 'single active roundtable must not show +N 场');
+  assert.equal(/[\u{1F300}-\u{1FAFF}]/u.test(oneHtml), false, 'banner must contain zero bare color emojis');
+
+  // 2+ active + 1 DONE: STILL strictly single-slot with +1 场 badge, never stacked
+  const multiActive = computeHomeRoundtableBannerState({
+    overviews: [
+      { roundtable_id: 'rt_old', topic: '旧圆桌', status: 'CONVERGING', current_round: 3, max_rounds: 3, seat_count: 3, updated_at_ms: nowMs - 5000 },
+      { roundtable_id: 'rt_new', topic: '新圆桌', status: 'RUNNING', current_round: 1, max_rounds: 3, seat_count: 4, thinking_count: 3, queued_count: 0, updated_at_ms: nowMs - 1000 },
+      { roundtable_id: 'rt_done', topic: '已完成圆桌', status: 'DONE', current_round: 3, max_rounds: 3, agreed_count: 2, updated_at_ms: nowMs - 500 }
+    ],
+    nowMs
+  });
+  assert.equal(multiActive.mode, 'active');
+  assert.equal(multiActive.primary.roundtable_id, 'rt_new', 'RUNNING takes precedence over CONVERGING');
+  assert.equal(multiActive.activeCount, 2);
+  assert.equal(multiActive.extraCount, 1);
+  const multiHtml = renderSidebarRoundtableBannerHtml(multiActive);
+  assert.match(multiHtml, /data-rt-banner-act="hub"/);
+  assert.match(multiHtml, /\+1 场/);
+  assert.equal((multiHtml.match(/class="rt-home-banner/g) || []).length, 1, 'strict single-slot: only 1 banner allowed');
+
+  // 0 active + 1 recent unread DONE -> emerald single-slot dismissible banner
+  const doneOverview = {
+    roundtable_id: 'rt_done1',
+    topic: 'API 限流策略',
+    status: 'DONE',
+    current_round: 3,
+    max_rounds: 3,
+    agreed_count: 2,
+    disputed_count: 1,
+    updated_at_ms: nowMs - 60_000
+  };
+  const doneBanner = computeHomeRoundtableBannerState({ overviews: [doneOverview], nowMs });
+  assert.equal(doneBanner.visible, true);
+  assert.equal(doneBanner.mode, 'done_unread');
+  assert.equal(doneBanner.dismissible, true);
+  assert.match(doneBanner.queueSummaryText, /达成一致 2 项 · 争议待拍板 1 项/);
+  const doneHtml = renderSidebarRoundtableBannerHtml(doneBanner);
+  assert.match(doneHtml, /tone-done/);
+  assert.match(doneHtml, /data-rt-banner-act="dismiss"/);
+  assert.match(doneHtml, /查看结论 ›/);
+  assert.equal(/[\u{1F300}-\u{1FAFF}]/u.test(doneHtml), false);
+
+  // Marking seen or dismissed with >= updated_at_ms hides the done banner immediately
+  assert.equal(
+    computeHomeRoundtableBannerState({ overviews: [doneOverview], seenMap: { rt_done1: doneOverview.updated_at_ms }, nowMs }).visible,
+    false
+  );
+  assert.equal(
+    computeHomeRoundtableBannerState({ overviews: [doneOverview], dismissedMap: { rt_done1: doneOverview.updated_at_ms }, nowMs }).visible,
+    false
+  );
+  // Done older than 10 min window does not pop unread banner
+  assert.equal(
+    computeHomeRoundtableBannerState({ overviews: [{ ...doneOverview, updated_at_ms: nowMs - 11 * 60 * 1000 }], nowMs }).visible,
+    false
+  );
+
+  // Member inline roundtable chip respects primary urgent badge redline
+  const urgentTabChip = buildMemberRoundtableChipModel({
+    wt_pid: 101,
+    run_state: 'needs_review',
+    has_pending_auth: true,
+    in_roundtable: true,
+    active_roundtable_id: 'rt_one',
+    active_roundtable_count: 2,
+    roundtable_topic: '字体档位',
+    roundtable_round: 2,
+    roundtable_max_rounds: 3,
+    roundtable_seat_state: 'queued_to_speak'
+  });
+  assert.equal(urgentTabChip.visible, true);
+  assert.equal(urgentTabChip.label, '会议中(2)');
+  assert.equal(urgentTabChip.seatStateLabel, '排队待发言');
+  assert.equal(urgentTabChip.placement, 'inline_meta');
+  assert.equal(urgentTabChip.yieldsToPrimaryBadge, true);
+  assert.equal(urgentTabChip.hasUrgentPrimaryBadge, true);
+  assert.equal(urgentTabChip.dataAttrs['data-rt-chip-act'], 'open');
+  assert.equal(buildMemberRoundtableChipModel({ wt_pid: 102, in_roundtable: false }), null);
+});
+
+test('RT3-4: 3-step agenda stepper, preparing_vote guard/error, 4-state single-mic queue, single-line status bar, R2/R3 voting & conclusion partition, post-meeting review', () => {
+  const baseTs = new Date(2027, 0, 2, 8, 12, 8).getTime();
+
+  // 1. 3-step agenda stepper + preparing_vote guard & error mapping + legacy 2-round adaptation
+  const prepRt = {
+    roundtable_id: 'rt_v3_prep',
+    schema_version: 3,
+    topic: '手机端聊天字体档位方案',
+    status: 'RUNNING',
+    round_phase: 'preparing_vote',
+    current_round: 2,
+    max_rounds: 3,
+    seats: [
+      { seat_id: 's1', alias: '架构师', color_slot: 'indigo', state: 'replied' },
+      { seat_id: 's2', alias: 'UI设计', color_slot: 'emerald', state: 'replied' }
+    ]
+  };
+  const prepProg = computeRoundtableAgendaProgress(prepRt);
+  assert.equal(prepProg.totalSteps, 3);
+  assert.equal(prepProg.isPreparingVote, true);
+  assert.deepEqual(prepProg.steps.map(s => s.state), ['done', 'done', 'preparing']);
+  const prepStepHtml = renderRoundtableStepperHtml(prepRt);
+  assert.match(prepStepHtml, /独立观点/);
+  assert.match(prepStepHtml, /互评表态/);
+  assert.match(prepStepHtml, /投票表决/);
+  assert.match(prepStepHtml, /正在提炼第 3 轮投票议案/);
+
+  const prepGuard = getRoundtableInterjectGuard(prepRt);
+  assert.equal(prepGuard.canSend, false, 'preparing_vote must disable interject to prevent 409');
+  assert.equal(prepGuard.mode, 'preparing_vote');
+  assert.equal(mapRoundtableInterjectError({ status: 409, data: { code: 'proposal_preparing' } }).code, 'proposal_preparing');
+  assert.ok(!renderRoundtableDockCtrlHtml(prepRt).includes('data-rt-act="next"'), 'preparing_vote must hide next button');
+
+  // Legacy 2-round adaptation
+  const legacy2Prog = computeRoundtableAgendaProgress({ roundtable_id: 'rt_v2', status: 'RUNNING', current_round: 2, max_rounds: 2, seats: [] });
+  assert.equal(legacy2Prog.totalSteps, 2);
+
+  // 2. 4-state single-mic queue invariant (even if anomalous data has 2 speaking seats, only 1 speaks!)
+  const queueRt = {
+    roundtable_id: 'rt_v3_q',
+    schema_version: 3,
+    topic: '单麦顺序发言测试',
+    status: 'RUNNING',
+    round_phase: 'cross_debate',
+    current_round: 2,
+    max_rounds: 3,
+    active_speaker_seat_id: 's2',
+    speak_queue: ['s3'],
+    seats: [
+      { seat_id: 's1', alias: '架构师', color_slot: 'indigo', state: 'replied', speak_order: 1 },
+      { seat_id: 's2', alias: 'UI设计', color_slot: 'emerald', state: 'speaking' },
+      { seat_id: 's3', alias: '后端开发', color_slot: 'sky', state: 'speaking' }, // anomalous second speaking -> must demote to queued_to_speak
+      { seat_id: 's4', alias: '测试', color_slot: 'amber', state: 'thinking' }
+    ],
+    messages: [
+      {
+        msg_id: 'm1',
+        round: 1,
+        seat_id: 's1',
+        alias: '架构师',
+        role_badge: '架构',
+        color_slot: 'indigo',
+        kind: 'opinion',
+        speak_order: 1,
+        spoken_at_ms: baseTs,
+        thinking_duration_ms: 8400,
+        content: '[DONE RT-AABBCCDD-R1-S1]\n建议三档字体方案，正文下限 13sp。'
+      }
+    ]
+  };
+  const q = computeRoundtableSpeakQueue(queueRt);
+  assert.equal(q.speakingSeat.seat_id, 's2');
+  assert.equal(q.queuedSeats.length, 1);
+  assert.equal(q.queuedSeats[0].seat_id, 's3');
+  assert.equal(q.effectiveStateBySeatId.get('s3'), 'queued_to_speak');
+  assert.equal(q.thinkingSeats.length, 1);
+  assert.equal(q.thinkingSeats[0].seat_id, 's4');
+
+  const seatBarHtml = renderRoundtableSeatBarHtml(queueRt);
+  assert.match(seatBarHtml, /state-speaking/);
+  assert.match(seatBarHtml, /发言中/);
+  assert.match(seatBarHtml, /state-queued_to_speak/);
+  assert.match(seatBarHtml, /排队 #1/);
+  assert.match(seatBarHtml, /思考中/);
+
+  const statusBarHtml = renderRoundtableQueueStatusBarHtml(queueRt);
+  assert.match(statusBarHtml, /排队待发：#3 @后端开发/);
+  assert.match(statusBarHtml, /思考中：@测试/);
+
+  // v3 running stream renders ONLY 1 speaking highlight bubble + single-line status bar (NO multi is-thinking bubble spam!)
+  const liveStreamHtml = renderRoundtableMessagesHtml(queueRt, { nowMs: baseTs + 30000 });
+  assert.match(liveStreamHtml, /rt-bubble is-speaking/);
+  assert.match(liveStreamHtml, /rt-queue-status-bar/);
+  assert.ok(!liveStreamHtml.includes('rt-bubble is-thinking'), 'v3 must NOT spam thinking placeholder bubbles');
+  assert.ok(!liveStreamHtml.includes('rt-id-tag'), 'visible topic card must NOT render rt-id-tag');
+  assert.ok(!liveStreamHtml.replace(/<[^>]+>/g, '').includes('rt_v3_q'), 'visible stream text must NOT expose raw roundtable_id');
+  assert.ok(!liveStreamHtml.includes('RT-AABBCCDD'), 'v3 stream must strip RT- machine tags');
+
+  // 3. R2 stances + final_thought blue bar, R3 votes + 3-color vote tally bar with 2px gaps, conclusion partition
+  const doneV3Rt = {
+    roundtable_id: 'rt_v3_done',
+    schema_version: 3,
+    topic: '手机端聊天字体档位方案',
+    mode: 'review',
+    status: 'DONE',
+    round_phase: 'completed',
+    current_round: 3,
+    max_rounds: 3,
+    created_at_ms: baseTs,
+    updated_at_ms: baseTs + 214_000,
+    speak_queue: [],
+    active_speaker_seat_id: '',
+    vote_proposals: [
+      { proposal_id: 'P1', title: '采用紧凑/标准/大字三档 + 1.35x 封顶' },
+      { proposal_id: 'P2', title: '紧凑档正文下限 12sp' }
+    ],
+    seats: [
+      { seat_id: 's1', alias: '架构师', role_badge: '架构', color_slot: 'indigo', state: 'replied' },
+      { seat_id: 's2', alias: 'UI设计', role_badge: 'UI', color_slot: 'emerald', state: 'replied' },
+      { seat_id: 's3', alias: '后端开发', role_badge: '研发', color_slot: 'sky', state: 'replied' }
+    ],
+    messages: [
+      {
+        msg_id: 'm_r1_1',
+        round: 1,
+        seat_id: 's1',
+        alias: '架构师',
+        role_badge: '架构',
+        color_slot: 'indigo',
+        kind: 'opinion',
+        speak_order: 1,
+        spoken_at_ms: baseTs + 8000,
+        thinking_duration_ms: 6200,
+        content: '建议提供紧凑/标准/大字三档，系统缩放叠加封顶 1.35x。'
+      },
+      {
+        msg_id: 'm_r2_2',
+        round: 2,
+        seat_id: 's2',
+        alias: 'UI设计',
+        role_badge: 'UI',
+        color_slot: 'emerald',
+        kind: 'rebuttal',
+        speak_order: 2,
+        spoken_at_ms: baseTs + 75000,
+        thinking_duration_ms: 11300,
+        content: '赞同三档，但反对正文压到 12sp。',
+        stances: [
+          { target_seat: '架构师', position: 'support', reason: '1.35x 封顶可防按钮裁切' },
+          { target_seat: '后端开发', position: 'oppose', reason: '中文正文 12sp 易粘连' }
+        ],
+        final_thought: '分层字号：正文 ≥13sp，等宽代码允许 11.5sp。'
+      },
+      {
+        msg_id: 'm_r3_1',
+        round: 3,
+        seat_id: 's1',
+        alias: '架构师',
+        color_slot: 'indigo',
+        kind: 'vote',
+        speak_order: 1,
+        spoken_at_ms: baseTs + 140000,
+        thinking_duration_ms: 4900,
+        content: '',
+        votes: [
+          { proposal_id: 'P1', title: '采用紧凑/标准/大字三档 + 1.35x 封顶', choice: 'approve', reason: '体验可控' },
+          { proposal_id: 'P2', title: '紧凑档正文下限 12sp', choice: 'reject', reason: '低于可读基线' }
+        ]
+      },
+      {
+        msg_id: 'm_r3_2',
+        round: 3,
+        seat_id: 's2',
+        alias: 'UI设计',
+        color_slot: 'emerald',
+        kind: 'vote',
+        speak_order: 2,
+        spoken_at_ms: baseTs + 150000,
+        thinking_duration_ms: 5100,
+        content: '',
+        votes: [
+          { proposal_id: 'P1', title: '采用紧凑/标准/大字三档 + 1.35x 封顶', choice: 'approve', reason: '符合无障碍标准' },
+          { proposal_id: 'P2', title: '紧凑档正文下限 12sp', choice: 'reserve', reason: '仅代码区可考虑' }
+        ]
+      },
+      {
+        msg_id: 'm_r3_3',
+        round: 3,
+        seat_id: 's3',
+        alias: '后端开发',
+        color_slot: 'sky',
+        kind: 'vote',
+        speak_order: 3,
+        spoken_at_ms: baseTs + 160000,
+        thinking_duration_ms: 4500,
+        content: '',
+        votes: [
+          { proposal_id: 'P1', title: '采用紧凑/标准/大字三档 + 1.35x 封顶', choice: 'approve', reason: '实现简洁' },
+          { proposal_id: 'P2', title: '紧凑档正文下限 12sp', choice: 'approve', reason: '信息密度更高' }
+        ]
+      }
+    ],
+    summary_card: {
+      generated_by: 'vote_tally',
+      consensus: ['采用紧凑/标准/大字三档 + 1.35x 封顶'],
+      recommended_next_action: '先落地 P1 三档字号，P2 由用户拍板后收尾',
+      vote_tally: [
+        {
+          proposal_id: 'P1',
+          topic: '采用紧凑/标准/大字三档 + 1.35x 封顶',
+          approve_count: 3,
+          reject_count: 0,
+          reserve_count: 0,
+          total_voters: 3,
+          outcome: 'agreed',
+          outcome_reason: 'unanimous',
+          voters: [
+            { seat_id: 's1', alias: '架构师', color_slot: 'indigo', choice: 'approve', reason: '体验可控' },
+            { seat_id: 's2', alias: 'UI设计', color_slot: 'emerald', choice: 'approve', reason: '符合无障碍标准' },
+            { seat_id: 's3', alias: '后端开发', color_slot: 'sky', choice: 'approve', reason: '实现简洁' }
+          ]
+        },
+        {
+          proposal_id: 'P2',
+          topic: '紧凑档正文下限 12sp <img src=x onerror=alert(1)>',
+          approve_count: 1,
+          reject_count: 1,
+          reserve_count: 1,
+          total_voters: 3,
+          outcome: 'disputed',
+          outcome_reason: 'has_rejection',
+          decision_prompt: '请拍板紧凑档正文下限采用 13sp 还是 12sp',
+          voters: [
+            { seat_id: 's1', alias: '架构师', color_slot: 'indigo', choice: 'reject', reason: '低于可读基线' },
+            { seat_id: 's2', alias: 'UI设计', color_slot: 'emerald', choice: 'reserve', reason: '仅代码区可考虑' },
+            { seat_id: 's3', alias: '后端开发', color_slot: 'sky', choice: 'approve', reason: '信息密度更高' }
+          ]
+        }
+      ],
+      agreed_items: [
+        {
+          proposal_id: 'P1',
+          topic: '采用紧凑/标准/大字三档 + 1.35x 封顶',
+          approve_count: 3,
+          reject_count: 0,
+          reserve_count: 0,
+          total_voters: 3,
+          outcome: 'agreed',
+          outcome_reason: 'unanimous'
+        }
+      ],
+      disputed_items: [
+        {
+          proposal_id: 'P2',
+          topic: '紧凑档正文下限 12sp <img src=x onerror=alert(1)>',
+          approve_count: 1,
+          reject_count: 1,
+          reserve_count: 1,
+          total_voters: 3,
+          outcome: 'disputed',
+          outcome_reason: 'has_rejection',
+          decision_prompt: '请拍板紧凑档正文下限采用 13sp 还是 12sp',
+          voters: [
+            { seat_id: 's1', alias: '架构师', color_slot: 'indigo', choice: 'reject', reason: '低于可读基线' },
+            { seat_id: 's2', alias: 'UI设计', color_slot: 'emerald', choice: 'reserve', reason: '仅代码区可考虑' },
+            { seat_id: 's3', alias: '后端开发', color_slot: 'sky', choice: 'approve', reason: '信息密度更高' }
+          ]
+        }
+      ]
+    }
+  };
+
+  // R2 meta
+  const r2 = resolveRoundtableR2Meta(doneV3Rt.messages[1], doneV3Rt);
+  assert.equal(r2.hasV3Stances, true);
+  assert.equal(r2.stances.length, 2);
+  assert.equal(r2.stances[0].label, '支持 @架构师');
+  assert.equal(r2.stances[1].label, '反驳 @后端开发');
+  assert.match(r2.finalThought, /分层字号/);
+
+  // R3 vote badges (zero bare emojis)
+  const vBadges = resolveRoundtableVoteBadges(doneV3Rt.messages[2]);
+  assert.equal(vBadges.length, 2);
+  assert.equal(vBadges[0].choice, 'approve');
+  assert.equal(vBadges[0].label, '✓\uFE0E 赞成');
+  assert.equal(vBadges[1].choice, 'reject');
+  assert.equal(vBadges[1].label, '✕\uFE0E 反对');
+
+  // Vote tally + 2px gap between adjacent non-zero segments
+  const tallies = computeLiveRoundtableVoteTallies(doneV3Rt);
+  assert.equal(tallies.isFinal, true);
+  assert.equal(tallies.proposals.length, 2);
+  const tallyHtml = renderRoundtableVoteTallyHtml(tallies);
+  assert.ok(!tallyHtml.includes('<img src=x'), 'vote tally must escape XSS');
+  assert.match(tallyHtml, /class="rt-vote-bar-gap" style="width:2px"/, 'multi-segment vote bar must insert 2px gap');
+  assert.equal((tallyHtml.match(/class="rt-vote-bar-gap"/g) || []).length, 2, '3 non-zero segments in P2 must produce exactly 2 gaps (0 gaps for P1)');
+  assert.equal(/[\u{1F300}-\u{1FAFF}]/u.test(tallyHtml), false);
+
+  // Conclusion partition & summary card
+  const part = buildRoundtableConclusionPartition(doneV3Rt);
+  assert.equal(part.hasVotePartition, true);
+  assert.equal(part.agreedItems.length, 1);
+  assert.equal(part.disputedItems.length, 1);
+  assert.deepEqual(part.disputedItems[0].suggestedTargetAliases, ['架构师', 'UI设计']);
+
+  const doneStreamHtml = renderRoundtableMessagesHtml(doneV3Rt, { nowMs: baseTs + 220_000 });
+  assert.match(doneStreamHtml, /rt-final-thought-bar/);
+  assert.match(doneStreamHtml, /达成一致（可直接执行）/);
+  assert.match(doneStreamHtml, /争议保留 · 待你拍板/);
+  assert.match(doneStreamHtml, /data-rt-decision-act="adopt"/);
+  assert.match(doneStreamHtml, /data-rt-decision-act="followup"/);
+  assert.match(doneStreamHtml, /data-rt-decision-act="reject"/);
+  assert.match(doneStreamHtml, /#1/);
+  assert.match(doneStreamHtml, /08:12:16/);
+  assert.match(doneStreamHtml, /思考 6s/);
+  assert.ok(!doneStreamHtml.includes('<img src=x'), 'stream must escape XSS');
+  assert.equal(/[\u{1F300}-\u{1FAFF}]/u.test(doneStreamHtml), false, 'v3 stream must have zero bare color emojis');
+
+  // Post-meeting review: seat filter bar & message filter
+  const reviewSeatBar = renderRoundtableSeatBarHtml(doneV3Rt, { selectedSeatId: 's2' });
+  assert.match(reviewSeatBar, /data-rt-act="filter-seat"/);
+  assert.match(reviewSeatBar, /is-selected/);
+  assert.match(reviewSeatBar, /data-rt-act="clear-seat-filter"/);
+  const filteredMsgs = filterRoundtableMessagesBySeat(doneV3Rt.messages, 's2');
+  assert.equal(filteredMsgs.length, 2);
+  assert.ok(filteredMsgs.every(m => m.seat_id === 's2'));
+
+  // Machine noise stripping preserves fenced code blocks while cleaning RT-/RTFF/HTML comments/footers
+  const noisyRaw = [
+    '[DONE RT-8398F71F-R2-S2] 【iFlyTerm 多模型圆桌 · 第 2/3 轮】',
+    '<!-- RT:8398F71F-R2-S2 -->',
+    '[iFlyTerm 别名映射: @架构师=s1]',
+    'RTFF-ABC123 真实业务观点：采用 13sp 正文下限。',
+    '```js',
+    'const sample = "[DONE RT-8398F71F-R2-S2]"; // code fence must stay untouched',
+    '```',
+    '回复首行请携带 [DONE RT-8398F71F-R2-S2] 以便圆桌自动归集。'
+  ].join('\n');
+  const cleaned = stripRoundtableMachineNoise(noisyRaw);
+  assert.match(cleaned, /真实业务观点：采用 13sp 正文下限/);
+  assert.match(cleaned, /const sample = "\[DONE RT-8398F71F-R2-S2\]"/, 'code block content must be preserved verbatim');
+  assert.ok(!cleaned.includes('<!-- RT:'));
+  assert.ok(!cleaned.includes('iFlyTerm 别名映射'));
+  assert.ok(!cleaned.includes('以便圆桌自动归集'));
+  assert.ok(!cleaned.includes('RTFF-ABC123'));
+
+  // Formatting helpers
+  assert.equal(formatRoundtableSpeakOrder(2), '#2');
+  assert.equal(formatRoundtableSpeakOrder(0), '');
+  assert.equal(formatRoundtableSpeakClock(baseTs), '08:12:08');
+  assert.equal(formatRoundtableSpeakClock(baseTs, { refNowMs: baseTs + 2 * 86400_000 }), '01-02 08:12');
+  assert.equal(formatRoundtableThinkingSec(8400), '思考 8s');
+  assert.equal(formatRoundtableThinkingSec(65000), '思考 1m 5s');
+
+  // Full Markdown minutes export: 0 machine strings
+  const minutesMd = buildRoundtableFullMinutesMarkdown(doneV3Rt);
+  assert.match(minutesMd, /# 圆桌会议纪要：手机端聊天字体档位方案/);
+  assert.match(minutesMd, /### #1 @架构师（架构） · 08:12:16 · 思考 6s/);
+  assert.match(minutesMd, /> \*\*最终想法\*\*：分层字号/);
+  assert.match(minutesMd, /## 投票结果统计/);
+  assert.match(minutesMd, /达成一致/);
+  assert.match(minutesMd, /争议待拍板/);
+  assert.ok(!minutesMd.includes('rt_v3_done'), 'minutes markdown must not expose raw roundtable_id');
+  assert.ok(!/RT-[0-9A-Z]+-R\d+-S\d+/i.test(minutesMd), 'minutes markdown must contain zero RT- machine IDs');
+  assert.ok(!/RTFF/i.test(minutesMd), 'minutes markdown must contain zero RTFF machine IDs');
+
+  // mergeRoundtableUpdateFrame merges v3 fields & clears active_speaker_seat_id / speak_queue when explicitly empty
+  const mergedV3 = mergeRoundtableUpdateFrame({
+    roundtable_id: 'rt_v3_m',
+    status: 'RUNNING',
+    current_round: 2,
+    event_seq: 10,
+    active_speaker_seat_id: 's1',
+    speak_queue: ['s2'],
+    seats: [{ seat_id: 's1', state: 'speaking' }],
+    messages: []
+  }, {
+    roundtable_id: 'rt_v3_m',
+    schema_version: 3,
+    event_seq: 11,
+    status: 'RUNNING',
+    round_phase: 'formal_vote',
+    current_round: 3,
+    active_speaker_seat_id: '',
+    speak_queue: [],
+    vote_proposals: [{ proposal_id: 'P1', title: '议案一' }],
+    updated_at_ms: 1700000500000,
+    seats: [{ seat_id: 's1', state: 'thinking' }]
+  }, 10);
+  assert.equal(mergedV3.applied, true);
+  assert.equal(mergedV3.nextRt.schema_version, 3);
+  assert.equal(mergedV3.nextRt.active_speaker_seat_id, '', 'explicit empty active_speaker_seat_id must clear previous speaker');
+  assert.deepEqual(mergedV3.nextRt.speak_queue, [], 'explicit empty speak_queue must clear previous queue');
+  assert.equal(mergedV3.nextRt.vote_proposals.length, 1);
+  assert.equal(mergedV3.nextRt.updated_at_ms, 1700000500000);
+});
+
+test('RT3-5: P1-1 WS chatSocket.onFrame syncs roundtable membership into store.tabs & P1-2 refreshConversationsList clears omitempty undefined in_roundtable on v3 server', async () => {
+  const { createInitialStore, mergeChatFrame } = await import('./store.js');
+  const appSrc = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+
+  // --- P1-1: chatSocket.onFrame real-time roundtable sync into store.tabs ---
+  const syncMarker = '// Sync active main session\'s real-time 5-state, active timers, active tasks, role, alias & roundtable membership back into store.tabs';
+  const syncStart = appSrc.indexOf(syncMarker);
+  assert.ok(syncStart > 0, 'must locate store.tabs real-time sync block in app.js');
+  const syncEnd = appSrc.indexOf('if (res.promoted && !isSide', syncStart);
+  assert.ok(syncEnd > syncStart, 'must locate end of store.tabs real-time sync block');
+  const syncBlock = appSrc.slice(syncStart, syncEnd);
+
+  assert.match(syncBlock, /frame\.in_roundtable !== undefined \|\|\s*frame\.active_roundtable_id !== undefined/);
+  for (const field of [
+    't.in_roundtable',
+    't.active_roundtable_id',
+    't.active_roundtable_count',
+    't.roundtable_topic',
+    't.roundtable_round',
+    't.roundtable_max_rounds',
+    't.roundtable_phase',
+    't.roundtable_seat_state'
+  ]) {
+    assert.ok(syncBlock.includes(field), 'store.tabs sync block must update ' + field);
+  }
+  assert.match(syncBlock, /if \(tabUpdated\) \{\s*renderSidebar\(\);/);
+
+  // Behavioral verification: execute the extracted real-time sync block against mergeChatFrame + store.tabs
+  const runSyncBlock = new Function(
+    'isSide',
+    'frame',
+    'store',
+    'roleSummarySig',
+    'timersSignature',
+    'tasksSignature',
+    'maybeCloseStaleTimerPopover',
+    'maybeCloseStaleTaskPopover',
+    'renderSidebar',
+    'refreshOpenAtSuggestIfNeeded',
+    syncBlock
+  );
+  const store = createInitialStore();
+  store.tabs = [
+    { wt_pid: 201, conversation_id: 'conv_rt_sync', has_agy: true, run_state: 'idle' }
+  ];
+  let sidebarRenderCount = 0;
+  const dispatchFrame = (frame) => {
+    mergeChatFrame(store.active, frame);
+    runSyncBlock(
+      false,
+      frame,
+      store,
+      r => JSON.stringify(r || null),
+      v => JSON.stringify(v || []),
+      v => JSON.stringify(v || []),
+      () => {},
+      () => {},
+      () => { sidebarRenderCount++; },
+      () => {}
+    );
+  };
+
+  // Join roundtable via WS frame -> store.tabs immediately reflects all 8 fields and triggers renderSidebar()
+  dispatchFrame({
+    type: 'tail',
+    conversation_id: 'conv_rt_sync',
+    bound_pid: 201,
+    in_roundtable: true,
+    active_roundtable_id: 'rt_p1_sync',
+    active_roundtable_count: 2,
+    roundtable_topic: '实时同步验证',
+    roundtable_round: 2,
+    roundtable_max_rounds: 3,
+    roundtable_phase: 'cross_debate',
+    roundtable_seat_state: 'speaking',
+    items: []
+  });
+  assert.equal(sidebarRenderCount, 1);
+  assert.equal(store.tabs[0].in_roundtable, true);
+  assert.equal(store.tabs[0].active_roundtable_id, 'rt_p1_sync');
+  assert.equal(store.tabs[0].active_roundtable_count, 2);
+  assert.equal(store.tabs[0].roundtable_topic, '实时同步验证');
+  assert.equal(store.tabs[0].roundtable_round, 2);
+  assert.equal(store.tabs[0].roundtable_max_rounds, 3);
+  assert.equal(store.tabs[0].roundtable_phase, 'cross_debate');
+  assert.equal(store.tabs[0].roundtable_seat_state, 'speaking');
+
+  // Idempotent duplicate frame must not trigger redundant renderSidebar()
+  dispatchFrame({
+    type: 'tail',
+    conversation_id: 'conv_rt_sync',
+    bound_pid: 201,
+    in_roundtable: true,
+    active_roundtable_id: 'rt_p1_sync',
+    active_roundtable_count: 2,
+    roundtable_topic: '实时同步验证',
+    roundtable_round: 2,
+    roundtable_max_rounds: 3,
+    roundtable_phase: 'cross_debate',
+    roundtable_seat_state: 'speaking',
+    items: []
+  });
+  assert.equal(sidebarRenderCount, 1, 'identical roundtable fields must not re-render sidebar unnecessarily');
+
+  // Explicit in_roundtable === false clears all 8 fields on store.tabs and triggers renderSidebar()
+  dispatchFrame({
+    type: 'tail',
+    conversation_id: 'conv_rt_sync',
+    bound_pid: 201,
+    in_roundtable: false,
+    items: []
+  });
+  assert.equal(sidebarRenderCount, 2);
+  assert.equal(store.tabs[0].in_roundtable, false);
+  assert.equal(store.tabs[0].active_roundtable_id, '');
+  assert.equal(store.tabs[0].active_roundtable_count, 0);
+  assert.equal(store.tabs[0].roundtable_topic, '');
+  assert.equal(store.tabs[0].roundtable_round, 0);
+  assert.equal(store.tabs[0].roundtable_max_rounds, 0);
+  assert.equal(store.tabs[0].roundtable_phase, '');
+  assert.equal(store.tabs[0].roundtable_seat_state, '');
+
+  // --- P1-2: refreshConversationsList clears stale inRoundtable when v3 server omits in_roundtable via omitempty ---
+  const pollRtStart = appSrc.indexOf('if (t.in_roundtable === true && t.active_roundtable_id)');
+  assert.ok(pollRtStart > 0, 'must locate refreshConversationsList roundtable sync branch in app.js');
+  const pollRtEnd = appSrc.indexOf('const rm = extractResumeMeta(t);', pollRtStart);
+  assert.ok(pollRtEnd > pollRtStart, 'must locate end of refreshConversationsList roundtable sync branch');
+  const pollRtBlock = appSrc.slice(pollRtStart, pollRtEnd);
+
+  assert.match(pollRtBlock, /else if \(t\.in_roundtable === false \|\| Array\.isArray\(data\.active_roundtables\)\)/);
+
+  const runPollRtBlock = new Function('store', 't', 'data', pollRtBlock);
+  const pollStore = createInitialStore();
+
+  // 1. Active roundtable populated from poll
+  runPollRtBlock(
+    pollStore,
+    {
+      in_roundtable: true,
+      active_roundtable_id: 'rt_poll_1',
+      active_roundtable_count: 1,
+      roundtable_topic: '断网恢复议题',
+      roundtable_round: 2,
+      roundtable_max_rounds: 3,
+      roundtable_phase: 'cross_debate',
+      roundtable_seat_state: 'thinking'
+    },
+    { active_roundtables: [{ roundtable_id: 'rt_poll_1', status: 'RUNNING' }] }
+  );
+  assert.equal(pollStore.active.inRoundtable, true);
+  assert.equal(pollStore.active.activeRoundtableId, 'rt_poll_1');
+
+  // 2. Legacy server without active_roundtables array & omitted in_roundtable -> preserves backward compatibility
+  runPollRtBlock(pollStore, { wt_pid: 201 }, {});
+  assert.equal(pollStore.active.inRoundtable, true, 'legacy server without active_roundtables must not prematurely clear');
+  assert.equal(pollStore.active.activeRoundtableId, 'rt_poll_1');
+
+  // 3. v3 server returns active_roundtables array and omits in_roundtable (omitempty -> undefined) after roundtable ends -> clears all fields
+  runPollRtBlock(pollStore, { wt_pid: 201 }, { active_roundtables: [] });
+  assert.equal(pollStore.active.inRoundtable, false);
+  assert.equal(pollStore.active.activeRoundtableId, '');
+  assert.equal(pollStore.active.activeRoundtableCount, 0);
+  assert.equal(pollStore.active.roundtableTopic, '');
+  assert.equal(pollStore.active.roundtableRound, 0);
+  assert.equal(pollStore.active.roundtableMaxRounds, 0);
+  assert.equal(pollStore.active.roundtablePhase, '');
+  assert.equal(pollStore.active.roundtableSeatState, '');
 });

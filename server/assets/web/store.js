@@ -8,6 +8,82 @@ const LS_HIDDEN_HIST = 'ifly_hidden_history_v1';
 const LS_RECENT_LAUNCH = 'ifly_recent_launch_v1';
 const LS_ASTUDIO_PROMOTED = 'ifly_astudio_promoted_v1';
 const LS_ASTUDIO_FOLDER_OPEN = 'ifly_astudio_folder_open_v1';
+const LS_RT_SEEN_SUMMARY = 'ifly_rt_seen_summary_v1';
+const LS_RT_DISMISSED_DONE = 'ifly_rt_dismissed_done_v1';
+const RT_WATERMARK_MAX_PER_HOST = 120;
+const RT_WATERMARK_MAX_HOSTS = 20;
+
+function normalizeRoundtableHostKey(storeOrHostName) {
+  let raw = '';
+  if (typeof storeOrHostName === 'string') {
+    raw = storeOrHostName;
+  } else if (storeOrHostName && typeof storeOrHostName === 'object') {
+    raw = (storeOrHostName.host && storeOrHostName.host.name) || '';
+  }
+  const norm = String(raw || '').trim().toLowerCase();
+  return norm || 'default';
+}
+
+function sanitizeWatermarkMap(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [k, v] of Object.entries(raw)) {
+    const id = String(k || '').trim();
+    const num = Math.trunc(Number(v || 0));
+    if (id && Number.isFinite(num) && num > 0) {
+      out[id] = num;
+    }
+  }
+  return out;
+}
+
+function pruneWatermarkMap(mapObj, maxEntries = RT_WATERMARK_MAX_PER_HOST) {
+  const entries = Object.entries(sanitizeWatermarkMap(mapObj));
+  if (entries.length <= maxEntries) {
+    return Object.fromEntries(entries);
+  }
+  entries.sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]));
+  return Object.fromEntries(entries.slice(0, maxEntries));
+}
+
+function loadHostRoundtableWatermarkMap(lsKey, hostKey) {
+  const allHosts = readJsonLS(lsKey, null);
+  if (!allHosts || typeof allHosts !== 'object' || Array.isArray(allHosts)) return {};
+  return sanitizeWatermarkMap(allHosts[hostKey]);
+}
+
+function persistHostRoundtableWatermarkMap(lsKey, hostKey, mapObj) {
+  const prevAll = readJsonLS(lsKey, null);
+  const nextAll = (prevAll && typeof prevAll === 'object' && !Array.isArray(prevAll)) ? { ...prevAll } : {};
+  nextAll[hostKey] = pruneWatermarkMap(mapObj, RT_WATERMARK_MAX_PER_HOST);
+  const hostKeys = Object.keys(nextAll);
+  if (hostKeys.length > RT_WATERMARK_MAX_HOSTS) {
+    for (const oldKey of hostKeys.slice(0, hostKeys.length - RT_WATERMARK_MAX_HOSTS)) {
+      if (oldKey !== hostKey) delete nextAll[oldKey];
+    }
+  }
+  writeLS(lsKey, JSON.stringify(nextAll));
+}
+
+function resolveWatermarkTimestamp(updatedAtMs) {
+  const serverMs = Number(updatedAtMs);
+  if (Number.isFinite(serverMs) && serverMs > 0) {
+    return Math.trunc(serverMs);
+  }
+  return Date.now();
+}
+
+function clearActiveRoundtableFields(active) {
+  if (!active || typeof active !== 'object') return;
+  active.inRoundtable = false;
+  active.activeRoundtableId = '';
+  active.activeRoundtableCount = 0;
+  active.roundtableTopic = '';
+  active.roundtableRound = 0;
+  active.roundtableMaxRounds = 0;
+  active.roundtablePhase = '';
+  active.roundtableSeatState = '';
+}
 
 export function isAStudioItem(item) {
   if (!item) return false;
@@ -635,8 +711,11 @@ export function createInitialStore() {
     roleFilter: '',
     statusFilter: '', // '' | 'needs_review' | 'running' | 'error'
     roundtables: [],
+    activeRoundtables: [],
     activeRoundtable: null,
     roundtablesSupported: true,
+    roundtableSeenSummary: loadHostRoundtableWatermarkMap(LS_RT_SEEN_SUMMARY, 'iflyterm'),
+    roundtableDismissedDone: loadHostRoundtableWatermarkMap(LS_RT_DISMISSED_DONE, 'iflyterm'),
 
     globalSearch: {
       query: '',
@@ -692,6 +771,14 @@ export function createInitialStore() {
       fedExposure: null,
       activeFedTurn: null,
       fedStateLoaded: false,
+      inRoundtable: false,
+      activeRoundtableId: '',
+      activeRoundtableCount: 0,
+      roundtableTopic: '',
+      roundtableRound: 0,
+      roundtableMaxRounds: 0,
+      roundtablePhase: '',
+      roundtableSeatState: '',
       wsStatus: 'idle', // idle | connecting | open | closed | error
       initialized: false,
       snapshotCacheInvalidated: false,
@@ -705,6 +792,7 @@ export function createInitialStore() {
     ui: {
       expandedThinkings: new Set(),
       expandedProtocols: new Set(),
+      expandedRoundtableMsgs: new Set(),
       expandedTools: new Set(),
       expandedToolFullOutput: new Set(),
       queueCollapsed: false,
@@ -792,6 +880,55 @@ export function persistAStudioPromoted(store) {
 
 export function persistAStudioFolderOpen(store) {
   writeLS(LS_ASTUDIO_FOLDER_OPEN, store.astudioFolderOpen ? '1' : '0');
+}
+
+export function markRoundtableSummarySeen(store, rtId, updatedAtMs = 0) {
+  const id = String(rtId || '').trim();
+  if (!store || !id) return 0;
+  const hostKey = normalizeRoundtableHostKey(store);
+  const wm = resolveWatermarkTimestamp(updatedAtMs);
+  if (!store.roundtableSeenSummary || typeof store.roundtableSeenSummary !== 'object') {
+    store.roundtableSeenSummary = loadHostRoundtableWatermarkMap(LS_RT_SEEN_SUMMARY, hostKey);
+  }
+  const prev = Math.trunc(Number(store.roundtableSeenSummary[id] || 0));
+  const nextWm = Math.max(prev > 0 ? prev : 0, wm);
+  store.roundtableSeenSummary = pruneWatermarkMap({
+    ...store.roundtableSeenSummary,
+    [id]: nextWm
+  });
+  persistHostRoundtableWatermarkMap(LS_RT_SEEN_SUMMARY, hostKey, store.roundtableSeenSummary);
+  return nextWm;
+}
+
+export function dismissDoneRoundtableBanner(store, rtId, updatedAtMs = 0) {
+  const id = String(rtId || '').trim();
+  if (!store || !id) return 0;
+  const hostKey = normalizeRoundtableHostKey(store);
+  const wm = resolveWatermarkTimestamp(updatedAtMs);
+  if (!store.roundtableDismissedDone || typeof store.roundtableDismissedDone !== 'object') {
+    store.roundtableDismissedDone = loadHostRoundtableWatermarkMap(LS_RT_DISMISSED_DONE, hostKey);
+  }
+  const prev = Math.trunc(Number(store.roundtableDismissedDone[id] || 0));
+  const nextWm = Math.max(prev > 0 ? prev : 0, wm);
+  store.roundtableDismissedDone = pruneWatermarkMap({
+    ...store.roundtableDismissedDone,
+    [id]: nextWm
+  });
+  persistHostRoundtableWatermarkMap(LS_RT_DISMISSED_DONE, hostKey, store.roundtableDismissedDone);
+  return nextWm;
+}
+
+export function resetHostRoundtableState(store, nextHostName = '') {
+  if (!store || typeof store !== 'object') return;
+  const hostKey = normalizeRoundtableHostKey(nextHostName || store);
+  store.activeRoundtables = [];
+  store.roundtables = [];
+  store.activeRoundtable = null;
+  store.roundtableSeenSummary = loadHostRoundtableWatermarkMap(LS_RT_SEEN_SUMMARY, hostKey);
+  store.roundtableDismissedDone = loadHostRoundtableWatermarkMap(LS_RT_DISMISSED_DONE, hostKey);
+  if (store.active) {
+    clearActiveRoundtableFields(store.active);
+  }
 }
 
 export function recordRecentLaunch(store, command, args) {
@@ -954,6 +1091,66 @@ export function mergeChatFrame(active, frame) {
 
   const incoming = Array.isArray(frame.items) ? frame.items : [];
   const convSwitched = prevCid && nextCid && prevCid !== nextCid;
+
+  // Roundtable 3.0 per-session membership sync with explicit WS in_roundtable === false clear.
+  if (cleared || convSwitched) {
+    clearActiveRoundtableFields(active);
+  }
+  if (frame.in_roundtable === false) {
+    clearActiveRoundtableFields(active);
+  } else if (frame.in_roundtable === true) {
+    active.inRoundtable = true;
+    if (frame.active_roundtable_id !== undefined) {
+      active.activeRoundtableId = String(frame.active_roundtable_id || '').trim();
+    }
+    if (frame.active_roundtable_count !== undefined) {
+      active.activeRoundtableCount = Math.max(0, Math.trunc(Number(frame.active_roundtable_count || 0)));
+    } else if (active.activeRoundtableId && active.activeRoundtableCount <= 0) {
+      active.activeRoundtableCount = 1;
+    }
+    if (frame.roundtable_topic !== undefined) {
+      active.roundtableTopic = String(frame.roundtable_topic || '');
+    }
+    if (frame.roundtable_round !== undefined) {
+      active.roundtableRound = Math.max(0, Math.trunc(Number(frame.roundtable_round || 0)));
+    }
+    if (frame.roundtable_max_rounds !== undefined) {
+      active.roundtableMaxRounds = Math.max(0, Math.trunc(Number(frame.roundtable_max_rounds || 0)));
+    }
+    if (frame.roundtable_phase !== undefined) {
+      active.roundtablePhase = String(frame.roundtable_phase || '');
+    }
+    if (frame.roundtable_seat_state !== undefined) {
+      active.roundtableSeatState = String(frame.roundtable_seat_state || '');
+    }
+  } else if (frame.active_roundtable_id !== undefined) {
+    const rtId = String(frame.active_roundtable_id || '').trim();
+    if (!rtId) {
+      clearActiveRoundtableFields(active);
+    } else {
+      active.inRoundtable = true;
+      active.activeRoundtableId = rtId;
+      if (frame.active_roundtable_count !== undefined) {
+        active.activeRoundtableCount = Math.max(0, Math.trunc(Number(frame.active_roundtable_count || 0)));
+      } else if (active.activeRoundtableCount <= 0) {
+        active.activeRoundtableCount = 1;
+      }
+      if (frame.roundtable_topic !== undefined) active.roundtableTopic = String(frame.roundtable_topic || '');
+      if (frame.roundtable_round !== undefined) active.roundtableRound = Math.max(0, Math.trunc(Number(frame.roundtable_round || 0)));
+      if (frame.roundtable_max_rounds !== undefined) active.roundtableMaxRounds = Math.max(0, Math.trunc(Number(frame.roundtable_max_rounds || 0)));
+      if (frame.roundtable_phase !== undefined) active.roundtablePhase = String(frame.roundtable_phase || '');
+      if (frame.roundtable_seat_state !== undefined) active.roundtableSeatState = String(frame.roundtable_seat_state || '');
+    }
+  } else {
+    if (frame.active_roundtable_count !== undefined) {
+      active.activeRoundtableCount = Math.max(0, Math.trunc(Number(frame.active_roundtable_count || 0)));
+    }
+    if (frame.roundtable_topic !== undefined) active.roundtableTopic = String(frame.roundtable_topic || '');
+    if (frame.roundtable_round !== undefined) active.roundtableRound = Math.max(0, Math.trunc(Number(frame.roundtable_round || 0)));
+    if (frame.roundtable_max_rounds !== undefined) active.roundtableMaxRounds = Math.max(0, Math.trunc(Number(frame.roundtable_max_rounds || 0)));
+    if (frame.roundtable_phase !== undefined) active.roundtablePhase = String(frame.roundtable_phase || '');
+    if (frame.roundtable_seat_state !== undefined) active.roundtableSeatState = String(frame.roundtable_seat_state || '');
+  }
 
   if (cleared || convSwitched) {
     active.items = incoming.slice();

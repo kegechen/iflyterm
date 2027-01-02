@@ -11,7 +11,7 @@ export const NAV_JUMP_TOP_OFFSET_PX = 16;
 export const NAV_ANCHOR_REF_OFFSET_PX = NAV_JUMP_TOP_OFFSET_PX;
 export const PROTOCOL_MAX_INPUT_BYTES = 65536;
 
-// v1.1 Morandi soft-wash 6-state semantic theme tokens (all WCAG 2.1 AA >= 5.02:1)
+// v1.1 + Roundtable 3.0 Morandi soft-wash 7-state semantic theme tokens (all WCAG 2.1 AA >= 5.02:1)
 export const AGENT_PROTOCOL_THEMES = Object.freeze({
   req: Object.freeze({
     key: 'req',
@@ -55,10 +55,18 @@ export const AGENT_PROTOCOL_THEMES = Object.freeze({
     badgeLabel: '进展',
     light: Object.freeze({ washBg: '#F5F6FC', border: 'rgba(99,104,184,0.26)', accentBar: '#6368B8', badgeFg: '#464B9E', badgeBg: 'rgba(99,104,184,0.13)' }),
     dark:  Object.freeze({ washBg: '#1B1F33', border: 'rgba(138,144,220,0.32)', accentBar: '#8A90DC', badgeFg: '#B2B7EE', badgeBg: 'rgba(138,144,220,0.18)' })
+  }),
+  roundtable: Object.freeze({
+    key: 'roundtable',
+    paletteKey: 'indigo_violet',
+    badgeLabel: '圆桌会议',
+    // Morandi indigo-violet soft wash (Light 6.76:1, Dark 7.64:1 per roundtable_v3_ui_design.md v1.1 §4.2)
+    light: Object.freeze({ washBg: '#F5F4FC', border: 'rgba(99,102,241,0.26)', accentBar: '#6366F1', badgeFg: '#4338CA', badgeBg: 'rgba(99,102,241,0.13)' }),
+    dark:  Object.freeze({ washBg: '#1A1B2E', border: 'rgba(129,140,248,0.32)', accentBar: '#818CF8', badgeFg: '#C4B5FD', badgeBg: 'rgba(139,92,246,0.22)' })
   })
 });
 
-// Exact 24x24 vector SVG icons from UI design spec §2.2 & §1.4 (zero raw emojis)
+// Exact 24x24 vector SVG icons from UI design spec §2.2 & §1.4 & Roundtable 3.0 §4.2 (zero raw emojis)
 export const CHAT_NAV_SVG_ICONS = Object.freeze({
   ic_nav_user_prev:
     '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 14.5L12 9l5.5 5.5"/></svg>',
@@ -71,7 +79,9 @@ export const CHAT_NAV_SVG_ICONS = Object.freeze({
   ic_nav_dock_flip:
     '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 8l-4 4 4 4"/><path d="M17 8l4 4-4 4"/><path d="M3 12h18"/></svg>',
   ic_peer_proto_exchange:
-    '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 8h11m0 0-3-3m3 3-3 3"/><path d="M17 16H6m0 0 3-3m-3 3 3 3"/></svg>'
+    '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 8h11m0 0-3-3m3 3-3 3"/><path d="M17 16H6m0 0 3-3m-3 3 3 3"/></svg>',
+  ic_roundtable:
+    '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 10a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z"/><path d="M17 11a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Z"/><path d="M3 19c0-2.8 2.7-5 6-5s6 2.2 6 5"/><path d="M15.5 14.3c2.4.4 4.5 2.1 4.5 4.7"/></svg>'
 });
 
 // Priority: DONE > PROGRESS > ACK > PING > REQ > NOTE (§1.1)
@@ -100,6 +110,25 @@ const BRACKET_HEADING_RE = /^【([^】]{1,80})】(.*)$/;
 const MD_HEADING_RE = /^#{1,4}\s+(.+)$/;
 const ORDERED_LIST_RE = /^(\d{1,3}[.)、])\s+(.+)$/;
 const BULLET_LIST_RE = /^([-*•])\s+(.+)$/;
+const FENCE_OPEN_RE = /^\s*(`{3,}|~{3,})(.*)$/;
+
+// --- Roundtable 3.0 protocol detection & noise stripping regexes (strictly linear-time, zero ReDoS) ---
+const RT_FIRST_LINE_BRACKET_RE = /^\[\s*(?:(REQ|DONE)\s+)?(RT-[A-Za-z0-9][A-Za-z0-9_-]{2,48}|RTFF(?:[-_A-Za-z0-9]{1,48})?)\s*\]/i;
+const RT_FIRST_LINE_RTFF_RE = /^(?:(REQ|DONE)\s+)?(RTFF(?:[-_][A-Za-z0-9_-]{1,48}|[A-Za-z0-9]{2,48})?)(?=\s*[:：\-]|\s|$)/i;
+const RT_FIRST_LINE_COMMENT_RE = /^<!--\s*RT:([^>\r\n]{1,160})-->/i;
+const RT_ID_PARTS_RE = /^RT-([A-Za-z0-9]{4,32})-R(\d+)-S(\d+)(?:-T\d+)?$/i;
+const RT_PROMPT_ROUND_INFO_RE = /第\s*(\d+)\s*(?:\/\s*(\d+))?\s*轮(?:\s*[·•\-]\s*([^】\r\n]+))?/;
+const RT_PROMPT_TOPIC_LINE_RE = /^(?:【议题】|议题\s*[:：])\s*(.+?)\s*$/;
+const RT_PROMPT_BANNER_LINE_RE = /^\s*(?:\[\s*(?:(?:REQ|DONE)\s+)?(?:RT-[A-Za-z0-9_-]{2,48}|RTFF[A-Za-z0-9_-]{0,48})\s*\]\s*)?【(?:iFlyTerm\s*多模型圆桌|圆桌会议)[^】\r\n]*】\s*$/i;
+const RT_REPLY_FOOTER_LINE_RE = /^\s*回复首行请携带\s*\[?\s*(?:DONE\s+)?(?:RT-[A-Za-z0-9_-]{2,48}|RTFF[A-Za-z0-9_-]{0,48})\s*\]?\s*以便圆桌自动归集[。.]?\s*$/i;
+const RT_ALIAS_MAP_LINE_RE = /^\s*\[iFlyTerm\s*别名映射\s*[:：][^\r\n\]]*\]\s*$/;
+const RT_LEADING_TAG_STRIP_RE = /^\s*(?:\[\s*(?:(?:REQ|DONE)\s+)?(?:RT-[A-Za-z0-9_-]{2,48}|RTFF[A-Za-z0-9_-]{0,48})\s*\]|(?:(?:REQ|DONE)\s+)?(?:RT-[A-Za-z0-9]{4,32}-R\d+-S\d+(?:-T\d+)?|RTFF(?:[-_][A-Za-z0-9_-]{1,48}|[A-Za-z0-9]{2,48})?(?=\s*[:：\-]|\s|$)))\s*[：:]?\s*/i;
+const RT_LEADING_COMMENT_RE = /^\s*<!--\s*RT(?::|\b)[^>\r\n]*-->\s*/i;
+const RT_INLINE_COMMENT_RE = /<!--\s*RT(?::|\b)[^>\r\n]*-->/gi;
+const RT_INLINE_BRACKET_RE = /\[\s*(?:(?:REQ|DONE)\s+)?(?:RT-[A-Za-z0-9][A-Za-z0-9_-]{2,48}|RTFF(?:[-_A-Za-z0-9]{1,48})?)\s*\]/gi;
+const RT_INLINE_TOKEN_RE = /(?<![A-Za-z0-9_])(?:(?:REQ|DONE)\s+)?(?:RT-[A-Za-z0-9]{4,32}-R\d+-S\d+(?:-T\d+)?|RT-[0-9A-Fa-f]{6,16}(?:-[A-Za-z0-9]+)*|RTFF(?:[-_][A-Za-z0-9_-]{1,48}|[A-Za-z0-9]{2,48}|(?![A-Za-z0-9_])))(?![A-Za-z0-9_])/gi;
+const RT_CONSTRAINT_LINE_RE = /^\s*【(?:只读评审约束|只读约束|参会席位|议题)】/;
+const RT_VOICE_DIRECTIVE_RE = /^\s*【语音输入[^】\r\n]*】\s*/;
 
 // Linear-time file path matcher (Windows drive paths, Unix paths with 2+ segments, or repo code paths)
 const FILE_PATH_RE = /(?:https?:\/\/\S+)|(?:[A-Za-z]:[\\/][^\s"'`<>()[\]，。；：！？]+)|(?:(?<![A-Za-z0-9_:])\/(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+(?:\.[A-Za-z0-9]{1,10})?(?::\d+(?:-\d+)?)?)|(?:(?<![A-Za-z0-9_./:-])[A-Za-z0-9_-]+(?:\/[A-Za-z0-9._-]+)+\.(?:md|kt|java|js|mjs|ts|tsx|go|css|html|xml|json|yml|yaml|sh|ps1|png|svg)(?::\d+(?:-\d+)?)?)/g;
@@ -330,6 +359,7 @@ export function parseStructuredProtocolBody(bodyText) {
   const lines = safeText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
   const blocks = [];
   let curList = null;
+  let codeFence = null; // { char, len, lang, lines }
 
   const flushList = () => {
     if (curList && curList.items.length > 0) {
@@ -339,7 +369,35 @@ export function parseStructuredProtocolBody(bodyText) {
   };
 
   for (let i = 0; i < lines.length; i++) {
-    const trimmed = lines[i].trim();
+    const rawLine = lines[i];
+    const trimmed = rawLine.trim();
+
+    if (codeFence) {
+      const closeRe = codeFence.char === '`'
+        ? new RegExp('^`{' + codeFence.len + ',}\\s*$')
+        : new RegExp('^~{' + codeFence.len + ',}\\s*$');
+      if (closeRe.test(trimmed)) {
+        blocks.push({ type: 'code', lang: codeFence.lang, text: codeFence.lines.join('\n') });
+        codeFence = null;
+      } else {
+        codeFence.lines.push(rawLine);
+      }
+      continue;
+    }
+
+    const fenceOpen = FENCE_OPEN_RE.exec(rawLine);
+    if (fenceOpen) {
+      flushList();
+      const marker = fenceOpen[1];
+      codeFence = {
+        char: marker[0],
+        len: marker.length,
+        lang: String(fenceOpen[2] || '').trim().split(/\s+/)[0] || '',
+        lines: []
+      };
+      continue;
+    }
+
     if (!trimmed) {
       flushList();
       continue;
@@ -398,26 +456,565 @@ export function parseStructuredProtocolBody(bodyText) {
       tokens: extractInlineTokens(trimmed)
     });
   }
+  if (codeFence) {
+    blocks.push({ type: 'code', lang: codeFence.lang, text: codeFence.lines.join('\n') });
+  }
   flushList();
   return blocks;
 }
 
-/**
- * Deterministic, conservative parser for Agent cross-session protocol messages (§1.1 - §1.4).
- * Returns `null` for any normal human message (never mis-folds normal user prompts).
- */
-export function parseAgentProtocolMessage(item, ctx = {}) {
-  if (!item || typeof item !== 'object') return null;
-  const role = String(item.role || '').trim().toLowerCase();
-  if (role !== 'user') return null;
+// --- Roundtable 3.0 Pure Helpers ---
 
-  const meta = item.meta || ctx.meta || {};
-  if (meta.isVoice || item.isVoice) return null;
-  if (Array.isArray(meta.images) && meta.images.length > 0) return null;
-  if (Array.isArray(item.images) && item.images.length > 0) return null;
-  if (meta.hasQuote || item.hasQuote || meta.quoteText) return null;
+function roundtablePhaseLabelFor(phaseOrLabel, round) {
+  const raw = String(phaseOrLabel || '').trim();
+  const phaseMap = {
+    initial_opinions: '独立观点',
+    round1_independent: '独立观点',
+    cross_debate: '互评表态',
+    round2_critique: '互评表态',
+    preparing_vote: '准备投票',
+    formal_vote: '投票表决',
+    round3_vote: '投票表决',
+    followup: '追问续聊',
+    converging: '收敛结论',
+    completed: '已结束'
+  };
+  if (raw) {
+    return phaseMap[raw.toLowerCase()] || raw;
+  }
+  const r = Number(round || 0);
+  if (r === 1) return '独立观点';
+  if (r === 2) return '互评表态';
+  if (r === 3) return '投票表决';
+  if (r > 3) return '追问续聊';
+  return '';
+}
+
+function normalizeRoundtableId(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const m = RT_ID_PARTS_RE.exec(s);
+  if (m) {
+    return 'rt_' + m[1].toLowerCase();
+  }
+  return s;
+}
+
+function hasValidRoundtableMeta(meta) {
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return false;
+  return Boolean(
+    meta.roundtable_id || meta.roundtableId ||
+    meta.topic ||
+    Number(meta.round || 0) > 0 ||
+    meta.phase_label || meta.phaseLabel ||
+    meta.seat_id || meta.seatId ||
+    meta.kind ||
+    meta.summary ||
+    meta.collapsed_by_default === true || meta.collapsedByDefault === true
+  );
+}
+
+function isClosingCodeFence(trimmedLine, fence) {
+  if (!fence) return false;
+  const ch = fence.char;
+  let count = 0;
+  while (count < trimmedLine.length && trimmedLine[count] === ch) count++;
+  if (count < fence.len) return false;
+  return trimmedLine.slice(count).trim() === '';
+}
+
+function cleanSingleRoundtableLine(rawLine, isFirstNonEmptyLine) {
+  let line = String(rawLine == null ? '' : rawLine);
+  const origIndentMatch = /^([ \t]*)/.exec(line);
+  const origIndent = origIndentMatch ? origIndentMatch[1] : '';
+
+  let commentGuard = 0;
+  while (commentGuard < 4 && RT_LEADING_COMMENT_RE.test(line)) {
+    commentGuard++;
+    line = line.replace(RT_LEADING_COMMENT_RE, '');
+  }
+  line = line.replace(RT_INLINE_COMMENT_RE, ' ');
+  if (isFirstNonEmptyLine) {
+    let guard = 0;
+    while (guard < 4 && RT_LEADING_TAG_STRIP_RE.test(line)) {
+      guard++;
+      line = line.replace(RT_LEADING_TAG_STRIP_RE, '');
+    }
+  } else if (/^\s*\[/.test(line)) {
+    line = line.replace(RT_LEADING_TAG_STRIP_RE, '');
+  }
+  if (/RT-|RTFF/i.test(line)) {
+    line = line.replace(RT_INLINE_BRACKET_RE, ' ');
+    line = line.replace(RT_INLINE_TOKEN_RE, ' ');
+  }
+  // Normalize collapsed spaces caused by stripping machine tokens while preserving original indentation
+  const body = line
+    .trimStart()
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/[ \t]+([,，。；：！？!?])/g, '$1')
+    .trimEnd();
+  if (!body) return '';
+  return origIndent + body;
+}
+
+/**
+ * Strips roundtable machine protocol noise (`RT-xxxx-Rx-Sx`, `RTFF*`, `[REQ RT-...]`,
+ * `[DONE RT-...]`, `<!-- RT:... -->`, collection footers, prompt banners, alias mapping
+ * footers) while strictly preserving Markdown fenced code blocks (``` / ~~~).
+ */
+export function stripRoundtableProtocolNoise(rawText) {
+  const norm = String(rawText == null ? '' : rawText)
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n');
+  if (!norm.trim()) return '';
+
+  const lines = norm.split('\n');
+  const out = [];
+  let codeFence = null; // { char, len }
+  let inHtmlRtComment = false;
+  let prevBlank = false;
+  let seenNonEmpty = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
+    const trimmed = rawLine.trim();
+
+    if (codeFence) {
+      out.push(rawLine);
+      prevBlank = false;
+      seenNonEmpty = true;
+      if (isClosingCodeFence(trimmed, codeFence)) {
+        codeFence = null;
+      }
+      continue;
+    }
+
+    if (inHtmlRtComment) {
+      const endIdx = rawLine.indexOf('-->');
+      if (endIdx < 0) continue;
+      inHtmlRtComment = false;
+      const after = rawLine.slice(endIdx + 3);
+      if (!after.trim()) continue;
+      const cleanedAfter = cleanSingleRoundtableLine(after, !seenNonEmpty);
+      if (cleanedAfter.trim()) {
+        out.push(cleanedAfter);
+        prevBlank = false;
+        seenNonEmpty = true;
+      }
+      continue;
+    }
+
+    const fenceOpen = FENCE_OPEN_RE.exec(rawLine);
+    if (fenceOpen) {
+      codeFence = { char: fenceOpen[1][0], len: fenceOpen[1].length };
+      out.push(rawLine);
+      prevBlank = false;
+      seenNonEmpty = true;
+      continue;
+    }
+
+    // Handle multi-line <!-- RT:... \n ... --> comment blocks outside fenced code blocks
+    const rtCommentOpen = /<!--\s*RT(?::|\b)/i.exec(rawLine);
+    if (rtCommentOpen && rawLine.indexOf('-->', rtCommentOpen.index) < 0) {
+      inHtmlRtComment = true;
+      const before = rawLine.slice(0, rtCommentOpen.index);
+      if (before.trim()) {
+        const cleanedBefore = cleanSingleRoundtableLine(before, !seenNonEmpty);
+        if (cleanedBefore.trim()) {
+          out.push(cleanedBefore);
+          prevBlank = false;
+          seenNonEmpty = true;
+        }
+      }
+      continue;
+    }
+
+    if (
+      RT_REPLY_FOOTER_LINE_RE.test(rawLine) ||
+      RT_ALIAS_MAP_LINE_RE.test(rawLine) ||
+      REPLY_GUIDE_HEADER_RE.test(trimmed) ||
+      RT_PROMPT_BANNER_LINE_RE.test(rawLine)
+    ) {
+      continue;
+    }
+
+    const cleaned = cleanSingleRoundtableLine(rawLine, !seenNonEmpty);
+    if (!cleaned.trim()) {
+      if (out.length === 0 || prevBlank) continue;
+      out.push('');
+      prevBlank = true;
+      continue;
+    }
+
+    out.push(cleaned);
+    prevBlank = false;
+    seenNonEmpty = true;
+  }
+
+  while (out.length > 0 && !out[out.length - 1].trim()) {
+    out.pop();
+  }
+  return out.join('\n').trim();
+}
+
+function parseRtCommentPayload(payload) {
+  const s = String(payload || '').trim();
+  const out = { roundtableId: '', round: 0, maxRounds: 0, seatId: '', topic: '', phaseLabel: '', kind: '' };
+  if (!s) return out;
+
+  // Support key=value pairs separated by ; or whitespace (e.g. "id=rt_1;round=2;topic=字体")
+  if (s.includes('=')) {
+    const parts = s.split(/[;\s]+/).filter(Boolean);
+    for (const part of parts) {
+      const eq = part.indexOf('=');
+      if (eq <= 0) continue;
+      const k = part.slice(0, eq).trim().toLowerCase();
+      const v = part.slice(eq + 1).trim();
+      if (!v) continue;
+      if (k === 'id' || k === 'rt' || k === 'roundtable_id') out.roundtableId = normalizeRoundtableId(v);
+      else if (k === 'round' || k === 'r') out.round = Math.max(0, parseInt(v, 10) || 0);
+      else if (k === 'max_rounds' || k === 'max') out.maxRounds = Math.max(0, parseInt(v, 10) || 0);
+      else if (k === 'seat' || k === 'seat_id' || k === 's') out.seatId = v;
+      else if (k === 'topic') out.topic = v;
+      else if (k === 'phase' || k === 'phase_label') out.phaseLabel = v;
+      else if (k === 'kind') out.kind = v.toLowerCase();
+    }
+    return out;
+  }
+
+  // Support colon-separated shorthand: "rt_8398f71f:R2:S1" or "RT-8398F71F-R2-S1"
+  const idParts = RT_ID_PARTS_RE.exec(s);
+  if (idParts) {
+    out.roundtableId = 'rt_' + idParts[1].toLowerCase();
+    out.round = parseInt(idParts[2], 10) || 0;
+    out.seatId = 's' + idParts[3];
+    return out;
+  }
+
+  const segs = s.split(':').map(x => x.trim()).filter(Boolean);
+  if (segs[0]) out.roundtableId = normalizeRoundtableId(segs[0]);
+  for (let i = 1; i < segs.length; i++) {
+    const rm = /^R(\d+)$/i.exec(segs[i]);
+    if (rm) {
+      out.round = parseInt(rm[1], 10) || 0;
+      continue;
+    }
+    const sm = /^S(\d+)$/i.exec(segs[i]);
+    if (sm) {
+      out.seatId = 's' + sm[1];
+      continue;
+    }
+    if (!out.topic) out.topic = segs[i];
+  }
+  return out;
+}
+
+function detectFirstLineRoundtableAnchor(rawText) {
+  const norm = String(rawText == null ? '' : rawText)
+    .slice(0, PROTOCOL_MAX_INPUT_BYTES)
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n');
+  let trimmed = norm.replace(/^\uFEFF/, '').trimStart();
+  if (!trimmed || trimmed.startsWith('[引用消息')) return null;
+  if (RT_VOICE_DIRECTIVE_RE.test(trimmed)) {
+    trimmed = trimmed.replace(RT_VOICE_DIRECTIVE_RE, '').trimStart();
+  }
+  const nlIdx = trimmed.indexOf('\n');
+  const firstLine = (nlIdx >= 0 ? trimmed.slice(0, nlIdx) : trimmed).trim();
+  if (!firstLine) return null;
+
+  let matchedKind = '';
+  let roundtableId = '';
+  let round = 0;
+  let maxRounds = 0;
+  let seatId = '';
+  let topic = '';
+  let phaseLabel = '';
+
+  const bracketM = RT_FIRST_LINE_BRACKET_RE.exec(firstLine);
+  const rtffM = !bracketM ? RT_FIRST_LINE_RTFF_RE.exec(firstLine) : null;
+  const commentM = (!bracketM && !rtffM) ? RT_FIRST_LINE_COMMENT_RE.exec(firstLine) : null;
+
+  if (!bracketM && !rtffM && !commentM) return null;
+
+  if (bracketM) {
+    matchedKind = String(bracketM[1] || '').toUpperCase();
+    const rawTag = String(bracketM[2] || '').trim();
+    const parts = RT_ID_PARTS_RE.exec(rawTag);
+    if (parts) {
+      roundtableId = 'rt_' + parts[1].toLowerCase();
+      round = parseInt(parts[2], 10) || 0;
+      seatId = 's' + parts[3];
+    } else {
+      roundtableId = rawTag.toLowerCase();
+    }
+  } else if (rtffM) {
+    // Guard against code assignments like `RTFF = true`
+    const afterRtff = firstLine.slice(rtffM[0].length);
+    if (/^\s*=/.test(afterRtff)) return null;
+    matchedKind = String(rtffM[1] || '').toUpperCase();
+    roundtableId = String(rtffM[2] || '').trim().toLowerCase();
+  } else if (commentM) {
+    const parsedComment = parseRtCommentPayload(commentM[1]);
+    roundtableId = parsedComment.roundtableId;
+    round = parsedComment.round;
+    maxRounds = parsedComment.maxRounds;
+    seatId = parsedComment.seatId;
+    topic = parsedComment.topic;
+    phaseLabel = parsedComment.phaseLabel;
+    if (parsedComment.kind === 'reply') matchedKind = 'DONE';
+  }
+
+  // Extract round / maxRounds / phaseLabel / topic from body lines (outside fenced code blocks)
+  const scanLines = norm.split('\n');
+  let scanFence = null;
+  for (let i = 0; i < scanLines.length && i < 40; i++) {
+    const l = scanLines[i];
+    const t = l.trim();
+    if (scanFence) {
+      if (isClosingCodeFence(t, scanFence)) scanFence = null;
+      continue;
+    }
+    const fOpen = FENCE_OPEN_RE.exec(l);
+    if (fOpen) {
+      scanFence = { char: fOpen[1][0], len: fOpen[1].length };
+      continue;
+    }
+    if (!round || !maxRounds || !phaseLabel) {
+      const rm = RT_PROMPT_ROUND_INFO_RE.exec(t);
+      if (rm) {
+        if (!round && rm[1]) round = parseInt(rm[1], 10) || 0;
+        if (!maxRounds && rm[2]) maxRounds = parseInt(rm[2], 10) || 0;
+        if (!phaseLabel && rm[3]) phaseLabel = rm[3].trim();
+      }
+    }
+    if (!topic) {
+      const tm = RT_PROMPT_TOPIC_LINE_RE.exec(t);
+      if (tm && tm[1]) {
+        topic = stripRoundtableProtocolNoise(tm[1]);
+      }
+    }
+  }
+
+  return {
+    matchedKind,
+    roundtableId,
+    round,
+    maxRounds,
+    seatId,
+    topic,
+    phaseLabel
+  };
+}
+
+function buildRoundtableSummaryExcerpt(cleanBody, topic, direction) {
+  const norm = String(cleanBody || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+  if (!norm) return topic || '';
+  const lines = norm.split('\n');
+  const picked = [];
+  let inCode = null;
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const t = raw.trim();
+    if (inCode) {
+      if (isClosingCodeFence(t, inCode)) inCode = null;
+      continue;
+    }
+    const fOpen = FENCE_OPEN_RE.exec(raw);
+    if (fOpen) {
+      inCode = { char: fOpen[1][0], len: fOpen[1].length };
+      continue;
+    }
+    if (!t) continue;
+    if (direction === 'prompt' && RT_CONSTRAINT_LINE_RE.test(t)) continue;
+    picked.push(t);
+    if (picked.length >= 2 || picked.join(' ').length >= 110) break;
+  }
+  const joined = picked.length > 0 ? picked.join(' ') : (topic || norm.replace(/\s+/g, ' '));
+  return joined.length > 110 ? (joined.slice(0, 109).trimEnd() + '…') : joined;
+}
+
+function formatRoundtableFoldTitle(round, topic) {
+  const cleanTopic = String(topic || '').trim();
+  const r = Number(round || 0);
+  if (r > 0 && cleanTopic) return `圆桌会议 · 第 ${r} 轮 · ${cleanTopic}`;
+  if (r > 0) return `圆桌会议 · 第 ${r} 轮`;
+  if (cleanTopic) return `圆桌会议 · ${cleanTopic}`;
+  return '圆桌会议';
+}
+
+function buildParsedRoundtableResult({ rawText, role, metaObj, fallbackInfo }) {
+  const cleanBody = stripRoundtableProtocolNoise(rawText);
+  const src = metaObj || {};
+  const fb = fallbackInfo || {};
+
+  const roundtableId = normalizeRoundtableId(
+    src.roundtable_id || src.roundtableId || fb.roundtableId || ''
+  );
+  const rawTopic = String(src.topic || fb.topic || '').trim();
+  const topic = rawTopic ? stripRoundtableProtocolNoise(rawTopic) : '';
+  const round = Math.max(0, Number(src.round != null ? src.round : (fb.round || 0)) || 0);
+  const maxRounds = Math.max(0, Number(src.max_rounds != null ? src.max_rounds : (src.maxRounds != null ? src.maxRounds : (fb.maxRounds || 0))) || 0);
+  const rawPhase = String(src.phase_label || src.phaseLabel || src.round_phase || fb.phaseLabel || '').trim();
+  const phaseLabel = rawPhase ? roundtablePhaseLabelFor(rawPhase, round) : (round > 0 ? roundtablePhaseLabelFor('', round) : '');
+  const seatId = String(src.seat_id || src.seatId || fb.seatId || '').trim();
+
+  let direction = String(src.kind || '').trim().toLowerCase();
+  if (direction !== 'prompt' && direction !== 'reply') {
+    if (role === 'assistant' || fb.matchedKind === 'DONE') {
+      direction = 'reply';
+    } else {
+      direction = 'prompt';
+    }
+  }
+  const directionLabel = direction === 'reply' ? '我的发言' : '收到派发';
+
+  const title = formatRoundtableFoldTitle(round, topic);
+  const rawMetaSummary = String(src.summary || '').trim();
+  const cleanMetaSummary = rawMetaSummary ? stripRoundtableProtocolNoise(rawMetaSummary) : '';
+  const summary = cleanMetaSummary || buildRoundtableSummaryExcerpt(cleanBody, topic, direction);
+  const blocks = parseStructuredProtocolBody(cleanBody);
+  const themeTokens = AGENT_PROTOCOL_THEMES.roundtable;
+
+  return {
+    isProtocol: true,
+    isRoundtable: true,
+    kind: 'ROUNDTABLE',
+    theme: 'roundtable',
+    themeKey: 'roundtable',
+    themeTokens,
+    reqId: '',
+    roundtableId,
+    topic,
+    round,
+    maxRounds,
+    phaseLabel,
+    seatId,
+    direction,
+    directionLabel,
+    allTags: [],
+    verdict: '',
+    badgeLabel: themeTokens.badgeLabel,
+    senderAlias: '',
+    title,
+    summary,
+    bodyText: cleanBody,
+    blocks,
+    hasFootnotes: false,
+    footnoteSummary: '',
+    footnoteRaw: '',
+    aliasMappings: [],
+    roundtableMeta: {
+      roundtable_id: roundtableId,
+      topic,
+      round,
+      max_rounds: maxRounds,
+      phase_label: phaseLabel,
+      seat_id: seatId,
+      kind: direction,
+      summary,
+      collapsed_by_default: true
+    },
+    rawText
+  };
+}
+
+/**
+ * Checks whether a chat item (or raw text string) is a Roundtable 3.0 protocol message
+ * (either via explicit `roundtable_meta` or via first-line anchored `RT-`/`RTFF`/`<!-- RT:... -->`).
+ * Never mis-classifies ordinary human messages mentioning `RT-` / `RTFF` mid-body.
+ */
+export function isRoundtableProtocolItem(item, opts = {}) {
+  if (!item) return false;
+  if (typeof item === 'string') {
+    const rtMeta = opts && (opts.roundtableMeta || opts.roundtable_meta);
+    if (hasValidRoundtableMeta(rtMeta)) return true;
+    return detectFirstLineRoundtableAnchor(item) !== null;
+  }
+  if (typeof item !== 'object') return false;
+
+  // Support wrapper entries such as `{ index, top, item }`
+  if (item.item && typeof item.item === 'object' && isRoundtableProtocolItem(item.item, opts)) {
+    return true;
+  }
+  if (item.message && typeof item.message === 'object' && isRoundtableProtocolItem(item.message, opts)) {
+    return true;
+  }
+  if (item.msg && typeof item.msg === 'object' && isRoundtableProtocolItem(item.msg, opts)) {
+    return true;
+  }
+
+  const rtMeta = (opts && (opts.roundtableMeta || opts.roundtable_meta)) || item.roundtable_meta || item.roundtableMeta;
+  if (hasValidRoundtableMeta(rtMeta)) return true;
+
+  const meta = item.meta || (opts && opts.meta) || {};
+  if (meta.isVoice || item.isVoice) return false;
+  if (Array.isArray(meta.images) && meta.images.length > 0) return false;
+  if (Array.isArray(item.images) && item.images.length > 0) return false;
+  if (meta.hasQuote || item.hasQuote || meta.quoteText) return false;
 
   const rawText = String(item.text != null ? item.text : (item.content != null ? item.content : ''));
+  if (!rawText) return false;
+  return detectFirstLineRoundtableAnchor(rawText) !== null;
+}
+
+/**
+ * Deterministic, conservative parser for Agent cross-session protocol messages (§1.1 - §1.4)
+ * and Roundtable 3.0 personal chat fold cards (both `parseAgentProtocolMessage(item, ctx)`
+ * and `parseAgentProtocolMessage(rawText, opts)` signatures supported).
+ * Returns `null` for any normal human message (never mis-folds normal user prompts).
+ */
+export function parseAgentProtocolMessage(itemOrText, ctx = {}) {
+  const opts = (ctx && typeof ctx === 'object') ? ctx : {};
+  const isStringInput = typeof itemOrText === 'string';
+  if (!isStringInput && (!itemOrText || typeof itemOrText !== 'object')) return null;
+
+  const item = isStringInput ? null : itemOrText;
+  const rawText = isStringInput
+    ? itemOrText
+    : String(item.text != null ? item.text : (item.content != null ? item.content : ''));
+  const role = String(
+    opts.role != null
+      ? opts.role
+      : (item && item.role != null ? item.role : (isStringInput ? 'user' : ''))
+  ).trim().toLowerCase();
+  const explicitRtMeta = opts.roundtableMeta || opts.roundtable_meta || (item && (item.roundtable_meta || item.roundtableMeta)) || null;
+
+  // Path 1 (Priority): Explicit server-projected `roundtable_meta` (supports both `user` and `assistant`)
+  if (hasValidRoundtableMeta(explicitRtMeta)) {
+    return buildParsedRoundtableResult({
+      rawText,
+      role,
+      metaObj: explicitRtMeta,
+      fallbackInfo: detectFirstLineRoundtableAnchor(rawText)
+    });
+  }
+
+  const meta = (item && item.meta) || opts.meta || {};
+  const hasAttachmentsOrQuote = Boolean(
+    meta.isVoice || (item && item.isVoice) ||
+    (Array.isArray(meta.images) && meta.images.length > 0) ||
+    (item && Array.isArray(item.images) && item.images.length > 0) ||
+    meta.hasQuote || (item && item.hasQuote) || meta.quoteText
+  );
+
+  // Path 2 (Legacy server fallback): Strictly first-line anchored `RT-` / `RTFF` / `<!-- RT:... -->`
+  if (!hasAttachmentsOrQuote && rawText && (role === 'user' || role === 'assistant' || role === '')) {
+    const rtAnchor = detectFirstLineRoundtableAnchor(rawText);
+    if (rtAnchor) {
+      return buildParsedRoundtableResult({
+        rawText,
+        role,
+        metaObj: null,
+        fallbackInfo: rtAnchor
+      });
+    }
+  }
+
+  // Standard 6-state Agent cross-session protocol cards remain strictly `role === 'user'`
+  if (role !== 'user') return null;
+  if (hasAttachmentsOrQuote) return null;
+
   if (!rawText) return null;
   const normalized = rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
 
@@ -499,12 +1096,12 @@ export function parseAgentProtocolMessage(item, ctx = {}) {
     ? (VERDICT_LABEL_MAP[verdict] || theme.badgeLabel)
     : theme.badgeLabel;
 
-  const aliasMap = normalizeAliasMap(ctx.aliasMap);
+  const aliasMap = normalizeAliasMap(opts.aliasMap);
   const senderAlias = resolveSenderAlias({
     primaryKind: primary.kind,
     reqId: primary.reqId,
     bodyAfterTags,
-    selfShortCode: ctx.selfShortCode || '',
+    selfShortCode: opts.selfShortCode || '',
     aliasMap,
     aliasMappings,
     replyGuideShort
@@ -564,19 +1161,14 @@ function renderInlineTokensHtml(tokens) {
   }).join('');
 }
 
-export function renderAgentProtocolCardHtml(parsed, options = {}) {
-  if (!parsed || !parsed.isProtocol) return '';
-  const isDark = Boolean(options.isDark);
-  const expanded = Boolean(options.expanded);
-  const colors = isDark ? parsed.theme.dark : parsed.theme.light;
-
-  const styleVars =
-    `--p-wash:${colors.washBg};--p-bd:${colors.border};--p-bar:${colors.accentBar};` +
-    `--p-badge-fg:${colors.badgeFg};--p-badge-bg:${colors.badgeBg};`;
-
-  const blocksHtml = parsed.blocks.map(b => {
+function renderStructuredBlocksHtml(blocks) {
+  return (Array.isArray(blocks) ? blocks : []).map(b => {
     if (b.type === 'heading') {
       return `<div class="peer-proto-section-heading">${escapeHtml(b.text)}</div>`;
+    }
+    if (b.type === 'code') {
+      const langAttr = b.lang ? ` data-lang="${escapeHtml(b.lang)}"` : '';
+      return `<pre class="peer-proto-code"${langAttr}><code>${escapeHtml(b.text)}</code></pre>`;
     }
     if (b.type === 'list') {
       const itemsHtml = b.items.map(it =>
@@ -587,6 +1179,93 @@ export function renderAgentProtocolCardHtml(parsed, options = {}) {
     }
     return `<p class="peer-proto-para">${renderInlineTokensHtml(b.tokens)}</p>`;
   }).join('');
+}
+
+function renderRoundtableCardHtml(parsed, options = {}) {
+  const isDark = Boolean(options.isDark);
+  const expanded = Boolean(options.expanded);
+  const themeObj = AGENT_PROTOCOL_THEMES.roundtable;
+  const colors = isDark ? themeObj.dark : themeObj.light;
+
+  const styleVars =
+    `--p-wash:${colors.washBg};--p-bd:${colors.border};--p-bar:${colors.accentBar};` +
+    `--p-badge-fg:${colors.badgeFg};--p-badge-bg:${colors.badgeBg};`;
+
+  const rtId = String(parsed.roundtableId || '').trim();
+  const round = Number(parsed.round || 0);
+  const maxRounds = Number(parsed.maxRounds || 0);
+  const phaseLabel = String(parsed.phaseLabel || '').trim();
+  const roundTagParts = [];
+  if (round > 0) {
+    roundTagParts.push(maxRounds > 0 ? `第 ${round}/${maxRounds} 轮` : `第 ${round} 轮`);
+  }
+  if (phaseLabel) {
+    roundTagParts.push(phaseLabel);
+  }
+  const roundMetaText = roundTagParts.join(' · ');
+  const topicText = String(parsed.topic || '').trim();
+  const directionLabel = String(parsed.directionLabel || '').trim();
+  const foldTitle = String(parsed.title || '圆桌会议');
+  const peekSummary = String(parsed.summary || '').trim();
+
+  const bodyHtml = typeof options.renderMarkdown === 'function'
+    ? String(options.renderMarkdown(parsed.bodyText || '') || '')
+    : renderStructuredBlocksHtml(parsed.blocks);
+
+  const openBtnHtml = rtId
+    ? `<button type="button" class="mini-btn peer-proto-open-rt-btn" data-open-roundtable-id="${escapeHtml(rtId)}">进入圆桌 →</button>`
+    : '';
+
+  return (
+    `<div class="peer-proto-card theme-roundtable${expanded ? ' is-expanded' : ''}" data-proto-kind="roundtable" ` +
+    `data-roundtable-id="${escapeHtml(rtId)}" style="${styleVars}">` +
+      `<button type="button" class="peer-proto-header peer-proto-rt-header" data-proto-toggle="1" ` +
+      `aria-expanded="${expanded ? 'true' : 'false'}" aria-label="${escapeHtml(foldTitle)}">` +
+        `<span class="peer-proto-icon" style="color:${colors.accentBar}">${CHAT_NAV_SVG_ICONS.ic_roundtable}</span>` +
+        `<span class="peer-proto-badge peer-proto-rt-badge" style="color:${colors.badgeFg};background:${colors.badgeBg}">圆桌会议</span>` +
+        (roundMetaText ? `<span class="peer-proto-rt-round">${escapeHtml(roundMetaText)}</span>` : '') +
+        (topicText
+          ? `<span class="peer-proto-title peer-proto-rt-topic">${escapeHtml(topicText)}</span>`
+          : `<span class="peer-proto-title peer-proto-rt-topic">${escapeHtml(foldTitle)}</span>`) +
+        `<span class="peer-proto-right">` +
+          (directionLabel ? `<span class="peer-proto-rt-dir">${escapeHtml(directionLabel)}</span>` : '') +
+          `<span class="peer-proto-chevron" aria-hidden="true">${expanded ? '▴\uFE0E' : '▾\uFE0E'}</span>` +
+        `</span>` +
+      `</button>` +
+      `<div class="peer-proto-rt-peek" data-proto-toggle="1" data-proto-peek="1" role="button" tabindex="0"${expanded ? ' hidden' : ''}>` +
+        `<div class="peer-proto-rt-peek-summary">${escapeHtml(peekSummary || foldTitle)}</div>` +
+      `</div>` +
+      `<div class="peer-proto-body peer-proto-rt-body"${expanded ? '' : ' hidden'}>` +
+        `<div class="peer-proto-content peer-proto-rt-content">${bodyHtml}</div>` +
+        `<div class="peer-proto-footer peer-proto-rt-footer" data-proto-collapse="1" title="点击空白处可收起">` +
+          `<span class="peer-proto-footer-hint">收起圆桌消息 ▴\uFE0E</span>` +
+          `<div class="peer-proto-footer-actions">` +
+            `<button type="button" class="mini-btn peer-proto-collapse-btn" data-proto-collapse="1">收起 ▴\uFE0E</button>` +
+            openBtnHtml +
+          `</div>` +
+        `</div>` +
+      `</div>` +
+    `</div>`
+  );
+}
+
+export function renderAgentProtocolCardHtml(parsed, options = {}) {
+  if (!parsed || !parsed.isProtocol) return '';
+  if (parsed.theme === 'roundtable' || parsed.themeKey === 'roundtable' || parsed.kind === 'ROUNDTABLE') {
+    return renderRoundtableCardHtml(parsed, options);
+  }
+  const isDark = Boolean(options.isDark);
+  const expanded = Boolean(options.expanded);
+  const themeObj = (typeof parsed.theme === 'string' ? AGENT_PROTOCOL_THEMES[parsed.theme] : parsed.theme)
+    || AGENT_PROTOCOL_THEMES[parsed.themeKey]
+    || AGENT_PROTOCOL_THEMES.req;
+  const colors = isDark ? themeObj.dark : themeObj.light;
+
+  const styleVars =
+    `--p-wash:${colors.washBg};--p-bd:${colors.border};--p-bar:${colors.accentBar};` +
+    `--p-badge-fg:${colors.badgeFg};--p-badge-bg:${colors.badgeBg};`;
+
+  const blocksHtml = renderStructuredBlocksHtml(parsed.blocks);
 
   const footnotesHtml = parsed.hasFootnotes
     ? `<details class="peer-proto-footnotes"><summary>${escapeHtml(parsed.footnoteSummary)}</summary>` +
@@ -596,7 +1275,7 @@ export function renderAgentProtocolCardHtml(parsed, options = {}) {
   return (
     `<div class="peer-proto-card${expanded ? ' is-expanded' : ''}" data-proto-kind="${escapeHtml(parsed.themeKey)}" ` +
     `data-req-id="${escapeHtml(parsed.reqId)}" style="${styleVars}">` +
-      `<button type="button" class="peer-proto-header" aria-expanded="${expanded ? 'true' : 'false'}">` +
+      `<button type="button" class="peer-proto-header" data-proto-toggle="1" aria-expanded="${expanded ? 'true' : 'false'}">` +
         `<span class="peer-proto-icon" style="color:${colors.accentBar}">${CHAT_NAV_SVG_ICONS.ic_peer_proto_exchange}</span>` +
         `<span class="peer-proto-title">${escapeHtml(parsed.title)}</span>` +
         (parsed.summary ? `<span class="peer-proto-summary"> · ${escapeHtml(parsed.summary)}</span>` : '') +
@@ -609,11 +1288,11 @@ export function renderAgentProtocolCardHtml(parsed, options = {}) {
       `<div class="peer-proto-body"${expanded ? '' : ' hidden'}>` +
         `<div class="peer-proto-content">${blocksHtml}</div>` +
         footnotesHtml +
-        `<div class="peer-proto-footer" title="点击空白处可收起">` +
+        `<div class="peer-proto-footer" data-proto-collapse="1" title="点击空白处可收起">` +
           `<span class="peer-proto-footer-hint">点击空白处可收起</span>` +
           `<div class="peer-proto-footer-actions">` +
             `<button type="button" class="mini-btn peer-proto-copy-raw">复制原文</button>` +
-            `<button type="button" class="mini-btn peer-proto-collapse-btn">收起 ▴\uFE0E</button>` +
+            `<button type="button" class="mini-btn peer-proto-collapse-btn" data-proto-collapse="1">收起 ▴\uFE0E</button>` +
           `</div>` +
         `</div>` +
       `</div>` +
@@ -624,18 +1303,28 @@ export function renderAgentProtocolCardHtml(parsed, options = {}) {
 export function bindAgentProtocolCard(cardEl, rawText, callbacks = {}) {
   if (!cardEl || typeof cardEl.querySelector !== 'function') return () => {};
   const cleanups = [];
+  const isRoundtableCard = Boolean(
+    cardEl.classList && typeof cardEl.classList.contains === 'function' && cardEl.classList.contains('theme-roundtable')
+  );
   const headerBtn = cardEl.querySelector('.peer-proto-header');
+  const peekEl = cardEl.querySelector('.peer-proto-rt-peek[data-proto-peek]');
   const bodyEl = cardEl.querySelector('.peer-proto-body');
   const chevronEl = cardEl.querySelector('.peer-proto-chevron');
   const footerEl = cardEl.querySelector('.peer-proto-footer');
   const collapseBtn = cardEl.querySelector('.peer-proto-collapse-btn');
   const copyRawBtn = cardEl.querySelector('.peer-proto-copy-raw');
+  const openRtBtn = cardEl.querySelector('.peer-proto-open-rt-btn[data-open-roundtable-id]');
 
   const setExpanded = next => {
     cardEl.classList.toggle('is-expanded', next);
     if (headerBtn) headerBtn.setAttribute('aria-expanded', next ? 'true' : 'false');
+    if (peekEl) peekEl.hidden = next;
     if (bodyEl) bodyEl.hidden = !next;
-    if (chevronEl) chevronEl.textContent = next ? '▾\uFE0E' : '▸\uFE0E';
+    if (chevronEl) {
+      chevronEl.textContent = isRoundtableCard
+        ? (next ? '▴\uFE0E' : '▾\uFE0E')
+        : (next ? '▾\uFE0E' : '▸\uFE0E');
+    }
     if (typeof callbacks.onToggle === 'function') callbacks.onToggle(next, cardEl);
   };
 
@@ -644,9 +1333,24 @@ export function bindAgentProtocolCard(cardEl, rawText, callbacks = {}) {
     headerBtn.addEventListener('click', onHeader);
     cleanups.push(() => headerBtn.removeEventListener('click', onHeader));
   }
+  if (peekEl) {
+    const onPeekClick = () => setExpanded(true);
+    const onPeekKey = e => {
+      if (e && (e.key === 'Enter' || e.key === ' ')) {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        setExpanded(true);
+      }
+    };
+    peekEl.addEventListener('click', onPeekClick);
+    peekEl.addEventListener('keydown', onPeekKey);
+    cleanups.push(() => {
+      peekEl.removeEventListener('click', onPeekClick);
+      peekEl.removeEventListener('keydown', onPeekKey);
+    });
+  }
   if (footerEl) {
     const onFooter = e => {
-      if (e && e.target && typeof e.target.closest === 'function' && e.target.closest('button, a, input, [data-copy-path], .peer-proto-footer-actions')) {
+      if (e && e.target && typeof e.target.closest === 'function' && e.target.closest('button, a, input, [data-copy-path], [data-open-roundtable-id], .peer-proto-footer-actions')) {
         return;
       }
       setExpanded(false);
@@ -661,6 +1365,17 @@ export function bindAgentProtocolCard(cardEl, rawText, callbacks = {}) {
     };
     collapseBtn.addEventListener('click', onCollapse);
     cleanups.push(() => collapseBtn.removeEventListener('click', onCollapse));
+  }
+  if (openRtBtn) {
+    const onOpenRt = e => {
+      if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+      const rtId = openRtBtn.getAttribute('data-open-roundtable-id') || '';
+      if (rtId && typeof callbacks.onOpenRoundtable === 'function') {
+        callbacks.onOpenRoundtable(rtId, openRtBtn, cardEl);
+      }
+    };
+    openRtBtn.addEventListener('click', onOpenRt);
+    cleanups.push(() => openRtBtn.removeEventListener('click', onOpenRt));
   }
   if (copyRawBtn) {
     let timer = null;
@@ -733,7 +1448,8 @@ export function saveNavDockSide(side, storage) {
 }
 
 /**
- * Returns message indices of REAL human user messages (strictly excluding folded Agent protocol messages).
+ * Returns message indices of REAL human user messages (strictly excluding folded Agent protocol
+ * messages AND all Roundtable 3.0 dispatch prompts).
  */
 export function collectRealUserMessageIndices(messages, ctx = {}) {
   if (!Array.isArray(messages)) return [];
@@ -741,19 +1457,60 @@ export function collectRealUserMessageIndices(messages, ctx = {}) {
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i];
     if (!msg || String(msg.role || '').trim().toLowerCase() !== 'user') continue;
+    if (isRoundtableProtocolItem(msg, ctx)) continue;
     if (parseAgentProtocolMessage(msg, ctx) !== null) continue;
     out.push(i);
   }
   return out;
 }
 
+function isExcludedNavEntry(entry, ctx = {}) {
+  if (!entry || typeof entry !== 'object') return true;
+  if (isRoundtableProtocolItem(entry, ctx)) return true;
+  const embedded = entry.item || entry.message || entry.msg || null;
+  if (embedded && typeof embedded === 'object') {
+    if (isRoundtableProtocolItem(embedded, ctx)) return true;
+    if (String(embedded.role || '').trim().toLowerCase() === 'user' && parseAgentProtocolMessage(embedded, ctx) !== null) {
+      return true;
+    }
+  }
+  if (entry.role != null || entry.text != null || entry.content != null) {
+    const role = String(entry.role || 'user').trim().toLowerCase();
+    if (role === 'user' && parseAgentProtocolMessage({ ...entry, role: 'user' }, ctx) !== null) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Computes navigation state and prev/next jump targets relative to the viewport anchor.
- * `userTopOffsets`: array of `{ index, top }` sorted ascending by `top` (px relative to scroll content).
- * `scrollTop`: current scroll container scrollTop.
+ * Supports BOTH:
+ * 1. `userTopOffsets`: array of `{ index, top, [item|roundtable_meta|role|content|text] }` sorted ascending by `top` (px),
+ * 2. raw chat `items`: array of `{ role, content|text, roundtable_meta, ... }` (auto-filtering to real human user messages).
+ * Roundtable protocol items (`item.roundtable_meta != null` or first-line `RT-`/`RTFF`/`<!-- RT:... -->`) are strictly excluded.
  */
-export function computeUserMessageNavState(userTopOffsets, scrollTop, refOffsetPx = NAV_ANCHOR_REF_OFFSET_PX) {
-  const list = Array.isArray(userTopOffsets) ? userTopOffsets : [];
+export function computeUserMessageNavState(userTopOffsetsOrItems, scrollTop, refOffsetPx = NAV_ANCHOR_REF_OFFSET_PX, ctx = {}) {
+  const rawList = Array.isArray(userTopOffsetsOrItems) ? userTopOffsetsOrItems : [];
+  const looksLikeRawItems = rawList.length > 0 && rawList.every(x => x && typeof x === 'object' && x.top == null && x.role != null);
+
+  let list;
+  let effectiveRefOffset = refOffsetPx;
+  let effectiveScrollTop = scrollTop;
+  let effectiveEps = 8;
+
+  if (looksLikeRawItems) {
+    const realIndices = collectRealUserMessageIndices(rawList, ctx);
+    list = realIndices.map(idx => ({ index: idx, top: idx }));
+    effectiveRefOffset = 0;
+    effectiveEps = 0;
+    if (effectiveScrollTop == null) {
+      effectiveScrollTop = list.length > 0 ? list[0].top : 0;
+    }
+  } else {
+    list = rawList.filter(entry => !isExcludedNavEntry(entry, ctx));
+  }
+
   const total = list.length;
   if (total === 0) {
     return {
@@ -767,8 +1524,8 @@ export function computeUserMessageNavState(userTopOffsets, scrollTop, refOffsetP
     };
   }
 
-  const refY = Number(scrollTop || 0) + Number(refOffsetPx || 0);
-  const eps = 8; // tolerance matching NAV_JUMP_TOP_OFFSET_PX so landing at top - 16 never loops
+  const refY = Number(effectiveScrollTop || 0) + Number(effectiveRefOffset || 0);
+  const eps = effectiveEps; // tolerance matching NAV_JUMP_TOP_OFFSET_PX so landing at top - 16 never loops
 
   let prevIdx = -1;
   let nextIdx = -1;

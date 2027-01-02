@@ -1264,3 +1264,250 @@ test('C1: promptsMatch and reconcileOptimisticPrompts reconcile human prompts me
   assert.equal(matchedBig, false);
   assert.ok(elapsedMs < 30, `400-line adversarial promptsMatch took ${elapsedMs.toFixed(2)}ms (want < 30ms)`);
 });
+
+test('RT3-Stage2: sidebar single-slot banner, inline member chip, dual-side folded roundtable cards, meeting room wiring, and CSS AA tokens', async () => {
+  const { buildMessageNodeSpecs } = await import('./components.js');
+  const htmlSrc = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  const cssSrc = fs.readFileSync(path.join(__dirname, 'styles.css'), 'utf8');
+
+  // 1. index.html exact slot placements
+  const attnIdx = htmlSrc.indexOf('id="attentionBar"');
+  const rtBannerIdx = htmlSrc.indexOf('id="sidebarRoundtableBanner"');
+  const sbListIdx = htmlSrc.indexOf('id="sidebarList"');
+  assert.ok(attnIdx > 0 && rtBannerIdx > attnIdx && sbListIdx > rtBannerIdx, '#sidebarRoundtableBanner must sit between #attentionBar and #sidebarList');
+  assert.ok(htmlSrc.includes('id="btnChatRoundtableBadge"'), '#chatPillsRow must contain #btnChatRoundtableBadge');
+  const stepIdx = htmlSrc.indexOf('id="rtStepperBar"');
+  const seatIdx = htmlSrc.indexOf('id="roundtableSeatBar"');
+  const queueIdx = htmlSrc.indexOf('id="rtQueueStatusSlot"');
+  const speakIdx = htmlSrc.indexOf('id="roundtableSpeakingBar"');
+  assert.ok(stepIdx > 0 && seatIdx > stepIdx, '#rtStepperBar must sit above #roundtableSeatBar');
+  assert.ok(queueIdx > 0 && speakIdx > queueIdx, '#rtQueueStatusSlot must sit above #roundtableSpeakingBar');
+
+  // 2. components.js renderSidebarHtml single-slot omitRoundtableList + inline member chip preserving primary urgent badge
+  const store = createInitialStore();
+  store.tabs = [
+    {
+      wt_pid: 201,
+      conversation_id: 'aaaa1111-0000',
+      has_agy: true,
+      run_state: 'needs_review',
+      title: '架构师会话',
+      role: { role_id: 'arch', badge: '架构', color: 'indigo' },
+      in_roundtable: true,
+      active_roundtable_id: 'rt_stage2',
+      roundtable_topic: '手机端字体方案',
+      roundtable_round: 2,
+      roundtable_max_rounds: 3,
+      roundtable_seat_state: 'speaking',
+      last_active_at: Date.now()
+    }
+  ];
+  store.roundtables = [
+    { roundtable_id: 'rt_stage2', topic: '手机端字体方案', status: 'RUNNING', current_round: 2, max_rounds: 3, seats: [{ seat_id: 's1' }, { seat_id: 's2' }] },
+    { roundtable_id: 'rt_stage2_b', topic: '并发重构评审', status: 'RUNNING', current_round: 1, max_rounds: 3, seats: [{ seat_id: 's1' }, { seat_id: 's2' }] }
+  ];
+  const singleSlotSidebarHtml = renderSidebarHtml(store, { omitRoundtableList: true });
+  assert.ok(!singleSlotSidebarHtml.includes('rt-sidebar-card'), 'single-slot sidebar mode must NOT stack legacy roundtable cards in #sidebarList');
+  assert.ok(singleSlotSidebarHtml.includes('class="rt-member-chip"'), 'participating member must display inline 会议中 chip');
+  assert.ok(singleSlotSidebarHtml.includes('data-rt-chip-act="open" data-rt-id="rt_stage2"'));
+  assert.ok(singleSlotSidebarHtml.includes('status-badge needs_review'), 'primary 待处理 badge must NOT be replaced by 会议中 chip');
+
+  // 3. components.js buildMessageNodeSpecs folds both user dispatch & assistant reply into theme-roundtable cards
+  store.active.conversationId = 'aaaa1111-0000';
+  store.active.boundPid = 201;
+  store.active.initialized = true;
+  store.active.items = [
+    {
+      seq: 1,
+      role: 'user',
+      content: '[RT-8398F71F-R1-S1] 【圆桌会议】\n议题：手机端字体档位方案\n请独立发表观点',
+      roundtable_meta: {
+        roundtable_id: 'rt_8398f71f',
+        topic: '手机端字体档位方案',
+        round: 1,
+        max_rounds: 3,
+        phase_label: '独立观点',
+        kind: 'prompt',
+        collapsed_by_default: true
+      }
+    },
+    {
+      seq: 2,
+      role: 'assistant',
+      content: '[DONE RT-8398F71F-R1-S1]\n建议提供紧凑/标准/大字三档，正文底线守住 13sp。',
+      roundtable_meta: {
+        roundtable_id: 'rt_8398f71f',
+        topic: '手机端字体档位方案',
+        round: 1,
+        max_rounds: 3,
+        phase_label: '独立观点',
+        kind: 'reply',
+        collapsed_by_default: true
+      }
+    },
+    {
+      seq: 3,
+      role: 'user',
+      content: '普通人类消息：顺便帮我看下测试结果'
+    }
+  ];
+  const collapsedSpec = buildMessageNodeSpecs(store, new Map());
+  const collapsedHtml = collapsedSpec.nodes.map(n => n.renderHtml()).join('\n');
+  assert.equal((collapsedHtml.match(/peer-proto-card theme-roundtable/g) || []).length, 2, 'both user dispatch and assistant reply must fold into theme-roundtable cards');
+  assert.ok(!collapsedHtml.includes('RT-8398F71F-R1-S1'), 'folded personal chat cards must leak zero machine tracking tokens');
+  assert.ok(collapsedHtml.includes('data-open-roundtable-id="rt_8398f71f"'), 'folded card must include 进入圆桌 deep-link');
+  assert.equal((collapsedHtml.match(/class="msg-row user"/g) || []).length, 1, 'only the real human prompt renders as .msg-row.user');
+
+  // Expanding via expandedRoundtableMsgs toggles is-expanded
+  store.ui.expandedRoundtableMsgs.add('proto_2');
+  const expandedSpec = buildMessageNodeSpecs(store, new Map());
+  const expandedHtml = expandedSpec.nodes.map(n => n.renderHtml()).join('\n');
+  assert.ok(expandedHtml.includes('peer-proto-card theme-roundtable is-expanded'));
+
+  // 4. app.js wiring guards & redlines
+  assert.ok(appSrc.includes('resetHostRoundtableState(store, data.host_name)'), 'host switch must reset roundtable watermarks');
+  assert.ok(appSrc.includes('renderSidebarHtml(store, { omitRoundtableList: true })'), 'app.js must enforce single-slot sidebar banner');
+  assert.ok(appSrc.includes('renderRoundtableStepperHtml(rt)'), 'app.js must wire 3-step stepper bar');
+  assert.ok(appSrc.includes('renderRoundtableQueueStatusBarHtml(rt)'), 'app.js must wire queue status bar');
+  assert.ok(appSrc.includes('buildRoundtableFullMinutesMarkdown(rt)'), 'app.js must wire copy-full-minutes');
+  assert.ok(appSrc.includes('handleRoundtableDecisionAction('), 'app.js must wire decision actions');
+  assert.ok(appSrc.includes('ROUNDTABLE_DEFAULT_ROUNDS'), 'launch modal must default to ROUNDTABLE_DEFAULT_ROUNDS (3)');
+  const openRtIdx = appSrc.indexOf('closest(\'[data-open-roundtable-id]\')');
+  const protoHeadIdx = appSrc.indexOf('closest(\'.peer-proto-header, .peer-proto-rt-peek');
+  assert.ok(openRtIdx > 0 && protoHeadIdx > openRtIdx, '[data-open-roundtable-id] must be intercepted BEFORE .peer-proto-header/.peer-proto-footer');
+  assert.equal(appSrc.includes('待确认'), false);
+  assert.equal(appSrc.includes('出错'), false);
+  assert.equal(appSrc.includes('扇出'), false);
+
+  // 5. styles.css Roundtable 3.0 tokens & selectors
+  for (const needle of [
+    '--rt3-indigo-fg:',
+    '--rt3-done-fg:',
+    '--rt3-vote-gap-bg:',
+    '.rt-home-banner',
+    '.rt-member-chip::after',
+    '.rt-stepper-bar',
+    '.rt-queue-status-bar',
+    '.rt-vote-bar-gap',
+    '.rt-disputed-card',
+    '.peer-proto-card.theme-roundtable'
+  ]) {
+    assert.ok(cssSrc.includes(needle), 'styles.css missing required RT3 rule/token: ' + needle);
+  }
+});
+
+test('RT3-Stage2-REWORK: mergeActiveRoundtableOverview clears stale precomputed fields, preserves DONE for unread banner, and includeQueueBar=false avoids duplicate stream status DOM', async () => {
+  const {
+    mergeActiveRoundtableOverview,
+    computeHomeRoundtableBannerState,
+    renderSidebarRoundtableBannerHtml,
+    renderRoundtableMessagesHtml
+  } = await import('./wave3_panels.js');
+  const appSrc = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  const nowMs = Date.now();
+
+  // (a) Precomputed overview from GET /api/agy/conversations merged with fresh WS frame (new seats/speak_queue/active_speaker_seat_id)
+  const prevOverview = {
+    roundtable_id: 'rt_live_merge',
+    topic: '实时队列刷新验证',
+    status: 'RUNNING',
+    current_round: 1,
+    max_rounds: 3,
+    seat_count: 4,
+    speaking_alias: '架构师',
+    queued_count: 2,
+    thinking_count: 1,
+    updated_at_ms: nowMs - 5000
+  };
+  const wsRunningFrame = {
+    roundtable_id: 'rt_live_merge',
+    status: 'RUNNING',
+    current_round: 2,
+    max_rounds: 3,
+    active_speaker_seat_id: 's2',
+    speak_queue: ['s3'],
+    seats: [
+      { seat_id: 's1', alias: '架构师', state: 'replied' },
+      { seat_id: 's2', alias: 'UI设计', state: 'speaking' },
+      { seat_id: 's3', alias: '后端开发', state: 'queued_to_speak' },
+      { seat_id: 's4', alias: '测试', state: 'thinking' }
+    ],
+    updated_at_ms: nowMs - 1000
+  };
+  const mergedRunning = mergeActiveRoundtableOverview(prevOverview, wsRunningFrame);
+  assert.equal('speaking_alias' in mergedRunning, false, 'stale precomputed speaking_alias must be cleared');
+  assert.equal('queued_count' in mergedRunning, false, 'stale precomputed queued_count must be cleared');
+  assert.equal('thinking_count' in mergedRunning, false, 'stale precomputed thinking_count must be cleared');
+
+  const runningBanner = computeHomeRoundtableBannerState({ overviews: [mergedRunning], nowMs });
+  assert.equal(runningBanner.visible, true);
+  assert.equal(runningBanner.mode, 'active');
+  assert.equal(runningBanner.primary.speaking_alias, 'UI设计', 'banner must recompute active speaker from fresh seats');
+  assert.equal(runningBanner.primary.queued_count, 1);
+  assert.equal(runningBanner.primary.thinking_count, 1);
+  assert.match(runningBanner.queueSummaryText, /@UI设计 正在发言/);
+  assert.match(runningBanner.queueSummaryText, /1 人排队/);
+  assert.match(runningBanner.queueSummaryText, /1 人思考中/);
+
+  // (b) Background WS DONE preserves updated overview with fresh summary_card -> immediate emerald done_unread banner
+  const wsDoneFrame = {
+    roundtable_id: 'rt_live_merge',
+    status: 'DONE',
+    current_round: 3,
+    max_rounds: 3,
+    summary_card: {
+      agreed_items: [{ proposal_id: 'P1', topic: '采用三档字号', outcome: 'agreed', approve_count: 4, total_voters: 4 }],
+      disputed_items: [{ proposal_id: 'P2', topic: '紧凑档下限', outcome: 'disputed', approve_count: 2, reject_count: 1, reserve_count: 1, total_voters: 4 }]
+    },
+    updated_at_ms: nowMs
+  };
+  const mergedDone = mergeActiveRoundtableOverview(mergedRunning, wsDoneFrame);
+  assert.equal('speaking_alias' in mergedDone, false);
+  assert.equal('agreed_count' in mergedDone, false);
+  const doneBanner = computeHomeRoundtableBannerState({ overviews: [mergedDone], seenMap: {}, dismissedMap: {}, nowMs });
+  assert.equal(doneBanner.visible, true);
+  assert.equal(doneBanner.mode, 'done_unread', 'DONE background roundtable must immediately trigger emerald unread conclusion banner');
+  assert.match(doneBanner.queueSummaryText, /达成一致 1 项/);
+  assert.match(doneBanner.queueSummaryText, /争议待拍板 1 项/);
+  const doneBannerHtml = renderSidebarRoundtableBannerHtml(doneBanner);
+  assert.ok(doneBannerHtml.includes('tone-done'));
+
+  // STOPPED / TIMED_OUT must not trigger done_unread banner
+  const mergedStopped = mergeActiveRoundtableOverview(mergedRunning, { status: 'STOPPED', updated_at_ms: nowMs });
+  const stoppedBanner = computeHomeRoundtableBannerState({ overviews: [mergedStopped], nowMs });
+  assert.equal(stoppedBanner.visible, false);
+  const mergedTimeout = mergeActiveRoundtableOverview(mergedRunning, { status: 'TIMED_OUT', updated_at_ms: nowMs });
+  const timeoutBanner = computeHomeRoundtableBannerState({ overviews: [mergedTimeout], nowMs });
+  assert.equal(timeoutBanner.visible, false);
+
+  // (c) includeQueueBar: false omits duplicate in-stream .rt-queue-status-bar and .rt-converging-pill
+  const liveV3Rt = {
+    schema_version: 3,
+    roundtable_id: 'rt_dedup_bar',
+    topic: '去重验证',
+    status: 'RUNNING',
+    current_round: 1,
+    max_rounds: 3,
+    active_speaker_seat_id: 's1',
+    speak_queue: ['s2'],
+    seats: [
+      { seat_id: 's1', alias: '架构师', color_slot: 'indigo', state: 'speaking' },
+      { seat_id: 's2', alias: 'UI设计', color_slot: 'sky', state: 'queued_to_speak' }
+    ],
+    messages: []
+  };
+  const withQueueHtml = renderRoundtableMessagesHtml(liveV3Rt);
+  const withoutQueueHtml = renderRoundtableMessagesHtml(liveV3Rt, { includeQueueBar: false });
+  assert.ok(withQueueHtml.includes('class="rt-queue-status-bar"'), 'default includeQueueBar=true must keep backward compatibility');
+  assert.ok(!withoutQueueHtml.includes('class="rt-queue-status-bar"'), 'includeQueueBar=false must omit duplicate in-stream queue status bar');
+
+  const convRt = { ...liveV3Rt, status: 'CONVERGING', round_phase: 'converging' };
+  assert.ok(renderRoundtableMessagesHtml(convRt).includes('class="rt-converging-pill"'));
+  assert.ok(!renderRoundtableMessagesHtml(convRt, { includeQueueBar: false }).includes('class="rt-converging-pill"'));
+
+  // app.js wiring guards
+  assert.ok(appSrc.includes('mergeActiveRoundtableOverview('), 'app.js must use mergeActiveRoundtableOverview');
+  assert.ok(appSrc.includes('includeQueueBar: false'), 'app.js renderRoundtableStreamDom must pass includeQueueBar: false');
+  assert.ok(appSrc.includes("syncClearTabsForEndedRoundtable(id, 'DONE')"), 'handleRoundtableUpdatedEvent must pass DONE status so activeRoundtables preserves DONE overview');
+});

@@ -35,6 +35,8 @@ import {
   renderFourStateAttentionBarHtml,
   renderCommandDashboardHtml,
   isStatusFilterMatch,
+  buildMemberRoundtableChipModel,
+  stripRoundtableMachineNoise,
   buildToolGroupThreeSegmentSummary,
   sortToolsErrorsFirst,
   formatThinkingDurationSec,
@@ -1048,7 +1050,8 @@ export function matchesLocalFilter(item, q) {
   return hay.includes(low);
 }
 
-export function renderSidebarHtml(store) {
+export function renderSidebarHtml(store, opts = {}) {
+  const omitRoundtableList = Boolean(opts && opts.omitRoundtableList);
   const q = (store.globalSearch.query || '').trim();
   const dyn = store.prefs.dynamicSort;
   const activeConv = store.active.rootConversationId || store.active.conversationId;
@@ -1202,6 +1205,14 @@ export function renderSidebarHtml(store) {
     const aliasText = !isTermOnly ? String(item.alias || '').trim() : '';
     const aliasHtml = aliasText ? renderAliasPillHtml(aliasText, { shortCode: short, clickable: true }) : '';
     const roleHtml = !isTermOnly ? renderRolePillHtml(item.role, { clickable: true }) : '';
+    const rtChip = (!isTermOnly && !isHistory) ? buildMemberRoundtableChipModel(item) : null;
+    const rtChipHtml = (rtChip && rtChip.visible)
+      ? '<button type="button" class="rt-member-chip" data-rt-chip-act="open" data-rt-id="'
+        + escapeHtml(rtChip.roundtableId) + '" title="' + escapeHtml(rtChip.tooltip) + '">'
+        + '<span class="rt-member-chip-dot" aria-hidden="true"></span>'
+        + '<span>' + escapeHtml(rtChip.label) + '</span>'
+        + '</button>'
+      : '';
     const fedExpHtml = (!isTermOnly && !isHistory) ? renderFedExposurePillHtml(item.fed_exposure, { clickable: true }) : '';
     const teamHtml = renderTeamPillHtml(item.team, aliasByConvId);
     const taskHtml = !isHistory ? renderTaskPillHtml(item.active_tasks) : '';
@@ -1215,8 +1226,8 @@ export function renderSidebarHtml(store) {
     const metaTaskHtml = inlineTaskInStateBar ? '' : taskHtml;
     const metaTimerHtml = inlineTimerInStateBar ? '' : timerHtml;
 
-    // Scheme A+: Role -> @Alias -> Cross-Host Exposure -> Timer / Task / Team
-    const pillItems = [roleHtml, aliasHtml, fedExpHtml, metaTimerHtml, metaTaskHtml, teamHtml].filter(Boolean);
+    // Scheme A+: Role -> Roundtable In-Meeting Chip -> @Alias -> Cross-Host Exposure -> Timer / Task / Team
+    const pillItems = [roleHtml, rtChipHtml, aliasHtml, fedExpHtml, metaTimerHtml, metaTaskHtml, teamHtml].filter(Boolean);
     const pillsBarHtml = pillItems.length > 0
       ? '<div class="conv-pills">' + pillItems.join('') + '</div>'
       : '';
@@ -1325,8 +1336,8 @@ export function renderSidebarHtml(store) {
     html += '<div class="section-header"><span>正在检索历史消息...</span></div>';
   }
 
-  // Active Multi-Model Roundtables lightweight section (0 DOM when empty)
-  const rtList = Array.isArray(store.roundtables) ? store.roundtables : [];
+  // Active Multi-Model Roundtables lightweight section (omitted when single-slot #sidebarRoundtableBanner owns sidebar entry)
+  const rtList = omitRoundtableList ? [] : (Array.isArray(store.roundtables) ? store.roundtables : []);
   if (rtList.length > 0 && !activeRoleFilter && !activeStatusFilter) {
     const activeRtId = (store.activeRoundtable && store.activeRoundtable.roundtable_id) || '';
     const matchingRts = q
@@ -1337,15 +1348,16 @@ export function renderSidebarHtml(store) {
       html += matchingRts.map(r => {
         const isSel = activeRtId && r.roundtable_id === activeRtId;
         const st = String(r.status || 'RUNNING').toUpperCase();
-        const stLabel = st === 'RUNNING' ? ('第 ' + Number(r.current_round || 1) + '/' + Number(r.max_rounds || 2) + ' 轮')
+        const stLabel = st === 'RUNNING' ? ('第 ' + Number(r.current_round || 1) + '/' + Number(r.max_rounds || 3) + ' 轮')
           : (st === 'CONVERGING' ? '收敛中' : (st === 'DONE' ? '已收敛' : (st === 'STOPPED' ? '已暂停' : '部分超时')));
         const stCls = st === 'RUNNING' ? 'running' : (st === 'DONE' ? 'done' : (st === 'STOPPED' ? 'stopped' : 'warn'));
         const seatCnt = Array.isArray(r.seats) ? r.seats.length : 0;
+        const cleanTitle = stripRoundtableMachineNoise(r.topic || '') || '圆桌讨论';
         return '<button type="button" class="rt-sidebar-card' + (isSel ? ' selected' : '')
           + '" data-open-rt="' + escapeHtml(r.roundtable_id || '') + '">'
           + '<span class="rt-sb-top">'
           + '<span class="rt-sb-ico">' + W3_SVG_ROUNDTABLE + '</span>'
-          + '<span class="rt-sb-title">' + escapeHtml(r.topic || r.roundtable_id || '圆桌讨论') + '</span>'
+          + '<span class="rt-sb-title">' + escapeHtml(cleanTitle) + '</span>'
           + '<span class="rt-sb-badge state-' + stCls + ' tabular">' + escapeHtml(stLabel) + '</span>'
           + '</span>'
           + '<span class="rt-sb-meta">' + seatCnt + ' 位席位 · ' + escapeHtml(r.mode === 'brainstorm' ? '头脑风暴' : '只读评审') + '</span>'
@@ -1761,6 +1773,12 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
     && document.documentElement
     && document.documentElement.getAttribute('data-theme') === 'dark';
   const expandedProtos = (store.ui && store.ui.expandedProtocols) || null;
+  const expandedRtMsgs = (store.ui && store.ui.expandedRoundtableMsgs) || null;
+  const isProtoKeyExpanded = key => Boolean(
+    (expandedProtos && expandedProtos.has(key)) ||
+    (expandedRtMsgs && expandedRtMsgs.has(key))
+  );
+  const renderRtCardMd = mdText => renderMarkdown(mdText || '', { isDark: isDocDark });
 
   const entries = buildDisplayEntries(active.items);
   for (const entry of entries) {
@@ -1787,28 +1805,39 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
 
     if (it.role === 'user') {
       const parsedMeta = parseUserMessageMeta(it.content);
+      const explicitRtMeta = it.roundtable_meta || it.roundtableMeta || null;
       const isPlainProtocolCandidate = !parsedMeta.isVoice
         && !parsedMeta.quote
         && parsedMeta.images.length === 0
         && parsedMeta.localPaths.length === 0;
-      // Pass raw it.content (preserving trailing [iFlyTerm 别名映射: ...] footer) so footnotes & sender alias lookup work.
-      const proto = isPlainProtocolCandidate
+      // Pass raw it.content (preserving trailing [iFlyTerm 别名映射: ...] footer) and server roundtable_meta.
+      const proto = (explicitRtMeta || isPlainProtocolCandidate)
         ? parseAgentProtocolMessage(
-            { role: 'user', text: it.content },
-            { selfShortCode, aliasMap: protoAliasMap }
+            { role: 'user', text: it.content, roundtable_meta: explicitRtMeta },
+            { roundtableMeta: explicitRtMeta, role: 'user', selfShortCode, aliasMap: protoAliasMap }
           )
         : null;
       if (proto) {
+        const isRtCard = proto.theme === 'roundtable' || proto.themeKey === 'roundtable';
         const protoKey = 'proto_' + it.seq;
-        const isExpanded = !!(expandedProtos && expandedProtos.has(protoKey));
+        const isExpanded = isProtoKeyExpanded(protoKey);
+        const rtMetaSig = isRtCard
+          ? ('|rt:' + (proto.roundtableId || '') + ':' + Number(proto.round || 0) + ':' + fastTextSig(proto.topic || ''))
+          : '';
         const sig = 'p|' + it.seq + '|' + (isDocDark ? 'D' : 'L') + '|' + (isExpanded ? '1' : '0')
-          + '|' + (isHit ? '1' : '0') + '|' + proto.senderAlias + '|' + fastTextSig(it.content);
+          + '|' + (isHit ? '1' : '0') + '|' + (proto.senderAlias || '') + rtMetaSig + '|' + fastTextSig(it.content);
         nodes.push({
           key: 'seq_' + it.seq,
           sig,
-          renderHtml: () => '<div class="msg-row peer-proto-row' + (isHit ? ' highlight-hit' : '')
+          renderHtml: () => '<div class="msg-row peer-proto-row'
+            + (isRtCard ? ' is-roundtable-proto' : '')
+            + (isHit ? ' highlight-hit' : '')
             + '" data-seq="' + it.seq + '" data-proto-key="' + protoKey + '">'
-            + renderAgentProtocolCardHtml(proto, { isDark: isDocDark, expanded: isExpanded })
+            + renderAgentProtocolCardHtml(proto, {
+                isDark: isDocDark,
+                expanded: isExpanded,
+                renderMarkdown: isRtCard ? renderRtCardMd : undefined
+              })
             + '</div>'
         });
         continue;
@@ -1861,6 +1890,36 @@ export function buildMessageNodeSpecs(store, fileSizeCache) {
     }
 
     // Assistant or system bubble
+    if (it.role === 'assistant') {
+      const explicitRtMeta = it.roundtable_meta || it.roundtableMeta || null;
+      const rtAssistantProto = parseAgentProtocolMessage(
+        { role: 'assistant', text: it.content, roundtable_meta: explicitRtMeta },
+        { roundtableMeta: explicitRtMeta, role: 'assistant', selfShortCode, aliasMap: protoAliasMap }
+      );
+      if (rtAssistantProto && (rtAssistantProto.theme === 'roundtable' || rtAssistantProto.themeKey === 'roundtable')) {
+        const protoKey = 'proto_' + it.seq;
+        const isExpanded = isProtoKeyExpanded(protoKey);
+        const rtMetaSig = '|rt:' + (rtAssistantProto.roundtableId || '') + ':' + Number(rtAssistantProto.round || 0)
+          + ':' + fastTextSig(rtAssistantProto.topic || '');
+        const sig = 'pr|' + it.seq + '|' + (isDocDark ? 'D' : 'L') + '|' + (isExpanded ? '1' : '0')
+          + '|' + (isHit ? '1' : '0') + rtMetaSig + '|' + fastTextSig(it.content);
+        nodes.push({
+          key: 'seq_' + it.seq,
+          sig,
+          renderHtml: () => '<div class="msg-row peer-proto-row is-roundtable-proto is-rt-reply'
+            + (isHit ? ' highlight-hit' : '')
+            + '" data-seq="' + it.seq + '" data-proto-key="' + protoKey + '">'
+            + renderAgentProtocolCardHtml(rtAssistantProto, {
+                isDark: isDocDark,
+                expanded: isExpanded,
+                renderMarkdown: renderRtCardMd
+              })
+            + '</div>'
+        });
+        continue;
+      }
+    }
+
     const thinkKey = 'th_' + it.seq;
     const thinkOpen = store.ui.expandedThinkings.has(thinkKey);
     const isLastItem = active.items.length > 0 && active.items[active.items.length - 1].seq === it.seq;

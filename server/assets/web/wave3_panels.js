@@ -704,22 +704,511 @@ export function renderDoctorModalBodyHtml({
 }
 
 // ============================================================================
-// W3-C: Roundtable 2.0 ("Group Chat Multi-Model Meeting Room") UI & Logic
+// W3-C: Roundtable 3.0 ("Orderly Background Multi-Model Meeting Room") UI & Logic
 // ============================================================================
 
 export const ROUNDTABLE_MIN_SEATS = 2;
 export const ROUNDTABLE_MAX_SEATS = 5;
 export const ROUNDTABLE_REMOTE_WEB_MAX_SEATS = 2;
 export const ROUNDTABLE_MIN_ROUNDS = 1;
-export const ROUNDTABLE_MAX_ROUNDS = 3;
+export const ROUNDTABLE_MAX_ROUNDS = 4;
+export const ROUNDTABLE_V3_CREATE_MAX_ROUNDS = 4;
 export const ROUNDTABLE_REMOTE_WEB_MAX_ROUNDS = 1;
-export const ROUNDTABLE_DEFAULT_ROUNDS = 2;
+export const ROUNDTABLE_DEFAULT_ROUNDS = 3;
 export const ROUNDTABLE_HARD_MAX_ROUNDS = 6;
 export const ROUNDTABLE_MAX_INTERJECTS = 4;
 export const ROUNDTABLE_INTERJECT_MAX_BYTES = 4096;
 
-const RT_SETTLED_SEAT_STATES = new Set(['replied', 'failed', 'timed_out', 'stopped', 'skipped']);
-const RT_BUSY_SEAT_STATES = new Set(['pending', 'thinking', 'queued']);
+const RT_SETTLED_SEAT_STATES = new Set(['replied', 'spoken', 'failed', 'timed_out', 'stopped', 'skipped']);
+const RT_BUSY_SEAT_STATES = new Set(['pending', 'thinking', 'queued', 'queued_to_speak', 'speaking']);
+const RT_THINKING_BUCKET_STATES = new Set(['pending', 'queued', 'thinking']);
+const RT_RECENT_DONE_WINDOW_MS = 10 * 60 * 1000;
+
+export function isRoundtableV3(rt) {
+  if (!rt || typeof rt !== 'object') return false;
+  if (Number(rt.schema_version || 0) >= 3) return true;
+  if (Array.isArray(rt.speak_queue)) return true;
+  if (String(rt.active_speaker_seat_id || '').trim()) return true;
+  if (Array.isArray(rt.vote_proposals) && rt.vote_proposals.length > 0) return true;
+  const phase = String(rt.round_phase || '').trim().toLowerCase();
+  if (phase === 'preparing_vote' || phase === 'formal_vote') return true;
+  if (Number(rt.max_rounds || 0) >= 3) return true;
+  const seats = Array.isArray(rt.seats) ? rt.seats : [];
+  if (seats.some(s => {
+    if (!s) return false;
+    const st = String(s.state || '').trim().toLowerCase();
+    return st === 'queued_to_speak' || st === 'speaking' || st === 'spoken' || Number(s.speak_order || 0) > 0;
+  })) return true;
+  const msgs = Array.isArray(rt.messages) ? rt.messages : [];
+  if (msgs.some(m => m && (
+    String(m.kind || '').toLowerCase() === 'vote'
+    || Number(m.speak_order || 0) > 0
+    || (Array.isArray(m.stances) && m.stances.length > 0)
+    || (Array.isArray(m.votes) && m.votes.length > 0)
+    || Boolean(m.final_thought || m.final_view)
+  ))) return true;
+  const sc = rt.summary_card;
+  if (sc && typeof sc === 'object' && (
+    (Array.isArray(sc.vote_tally) && sc.vote_tally.length > 0)
+    || (Array.isArray(sc.agreed_items) && sc.agreed_items.length > 0)
+    || (Array.isArray(sc.disputed_items) && sc.disputed_items.length > 0)
+    || (Array.isArray(sc.rejected_items) && sc.rejected_items.length > 0)
+  )) return true;
+  return false;
+}
+
+// ============================================================================
+// Roundtable 3.0 Pure Text Cleaning, Formatting & Post-Meeting Review Helpers
+// ============================================================================
+
+const RT_HTML_COMMENT_RE = /<!--\s*RT(?:FF)?[\s\S]*?-->/gi;
+const RT_REPLY_FOOTER_LINE_RE = /^\s*回复首行请携带\s*\[?\s*DONE\s+(?:RT-[0-9A-Z_-]{4,32}-R\d+-S\d+(?:-T\d+)?|RTFF[A-Z0-9_-]*)\s*\]?\s*以便圆桌自动归集[。.]?\s*$/i;
+const RT_ALIAS_MAP_LINE_RE = /^\s*\[iFlyTerm\s*别名映射\s*[:：][^\]]*\]\s*$/;
+const RT_PROMPT_BANNER_LINE_RE = /^\s*(?:\[\s*(?:RT-[0-9A-Z_-]{4,32}-R\d+-S\d+(?:-T\d+)?|RTFF[A-Z0-9_-]*)\s*\]\s*)?【(?:iFlyTerm\s*多模型圆桌|圆桌会议)[^】\n]*】\s*$/i;
+const RT_LEADING_MACHINE_TAG_RE = /^\s*(?:\[\s*(?:DONE\s+)?(?:RT-[0-9A-Z_-]{4,32}-R\d+-S\d+(?:-T\d+)?|RTFF[A-Z0-9_-]*)\s*\]|(?:DONE\s+)?RT-[0-9A-Z_-]{4,32}-R\d+-S\d+(?:-T\d+)?|RTFF-[A-Z0-9_-]+)[：:\s]*/i;
+const RT_INLINE_MACHINE_TOKEN_RE = /\[?\s*(?:DONE\s+)?(?:RT-[0-9A-Z_-]{4,32}-R\d+-S\d+(?:-T\d+)?|RTFF[-_]?[A-Z0-9]{2,}[A-Z0-9_-]*)\s*\]?/gi;
+
+export function stripRoundtableMachineNoise(raw) {
+  const norm = String(raw || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+  if (!norm) return '';
+  const lines = norm.split('\n');
+  const out = [];
+  let inCodeFence = false;
+  let fenceChar = '';
+  let prevBlank = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
+    const trimmed = rawLine.trim();
+    const fenceMatch = /^(```+|~~~+)/.exec(trimmed);
+    if (fenceMatch) {
+      const ch = fenceMatch[1][0];
+      if (!inCodeFence) {
+        inCodeFence = true;
+        fenceChar = ch;
+      } else if (ch === fenceChar) {
+        inCodeFence = false;
+        fenceChar = '';
+      }
+      out.push(rawLine);
+      prevBlank = false;
+      continue;
+    }
+    if (inCodeFence) {
+      out.push(rawLine);
+      prevBlank = false;
+      continue;
+    }
+    if (RT_REPLY_FOOTER_LINE_RE.test(rawLine) || RT_ALIAS_MAP_LINE_RE.test(rawLine) || RT_PROMPT_BANNER_LINE_RE.test(rawLine)) {
+      continue;
+    }
+    let line = rawLine.replace(RT_HTML_COMMENT_RE, '');
+    if (i === 0 || RT_LEADING_MACHINE_TAG_RE.test(line)) {
+      line = line.replace(RT_LEADING_MACHINE_TAG_RE, '');
+    }
+    if (/RT-|RTFF/i.test(line)) {
+      line = line.replace(RT_INLINE_MACHINE_TOKEN_RE, '');
+    }
+    const cleanLine = line.replace(/[ \t]+$/, '');
+    if (!cleanLine.trim()) {
+      if (out.length === 0 || prevBlank) continue;
+      out.push('');
+      prevBlank = true;
+      continue;
+    }
+    out.push(cleanLine);
+    prevBlank = false;
+  }
+  while (out.length > 0 && !out[out.length - 1].trim()) {
+    out.pop();
+  }
+  return out.join('\n').trim();
+}
+
+export function formatRoundtableSpeakOrder(n) {
+  const num = Math.trunc(Number(n || 0));
+  return (Number.isFinite(num) && num > 0) ? ('#' + num) : '';
+}
+
+function normalizeEpochMs(tsMs) {
+  const num = Number(tsMs || 0);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return num < 1e12 ? Math.trunc(num * 1000) : Math.trunc(num);
+}
+
+export function formatRoundtableSpeakClock(tsMs, { refNowMs = 0, includeDateIfCrossDay = true } = {}) {
+  const ms = normalizeEpochMs(tsMs);
+  if (!ms) return '';
+  const d = new Date(ms);
+  if (!Number.isFinite(d.getTime())) return '';
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  const clock = hh + ':' + mm + ':' + ss;
+  const ref = normalizeEpochMs(refNowMs);
+  if (includeDateIfCrossDay && ref > 0) {
+    const r = new Date(ref);
+    if (d.getFullYear() !== r.getFullYear() || d.getMonth() !== r.getMonth() || d.getDate() !== r.getDate()) {
+      const mo = String(d.getMonth() + 1).padStart(2, '0');
+      const day = String(d.getDate()).padStart(2, '0');
+      return mo + '-' + day + ' ' + hh + ':' + mm;
+    }
+  }
+  return clock;
+}
+
+function formatRoundtableShortHM(tsMs) {
+  const ms = normalizeEpochMs(tsMs);
+  if (!ms) return '';
+  const d = new Date(ms);
+  if (!Number.isFinite(d.getTime())) return '';
+  return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+}
+
+export function formatRoundtableThinkingSec(ms) {
+  const num = Number(ms || 0);
+  if (!Number.isFinite(num) || num <= 0) return '';
+  const sec = Math.max(1, Math.round(num / 1000));
+  if (sec < 60) return '思考 ' + sec + 's';
+  const m = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return rem > 0 ? ('思考 ' + m + 'm ' + rem + 's') : ('思考 ' + m + 'm');
+}
+
+export function filterRoundtableMessagesBySeat(messages = [], seatId = '') {
+  const list = Array.isArray(messages) ? messages : [];
+  const target = String(seatId || '').trim();
+  if (!target) return list.slice();
+  const targetLow = target.toLowerCase();
+  return list.filter(m => {
+    if (!m) return false;
+    const kind = String(m.kind || '').toLowerCase();
+    if (kind === 'topic') return true;
+    const mid = String(m.seat_id || '').trim().toLowerCase();
+    const alias = String(m.alias || '').trim().toLowerCase();
+    return mid === targetLow || alias === targetLow;
+  });
+}
+
+// ============================================================================
+// Roundtable 3.0 Home Single-Slot Banner & Member Inline Chip
+// ============================================================================
+
+function readWatermarkFromMap(mapOrObj, key) {
+  if (!mapOrObj || !key) return 0;
+  if (mapOrObj instanceof Map) {
+    return Math.trunc(Number(mapOrObj.get(key) || 0));
+  }
+  if (typeof mapOrObj === 'object') {
+    return Math.trunc(Number(mapOrObj[key] || 0));
+  }
+  return 0;
+}
+
+function normalizeOverviewItem(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = String(raw.roundtable_id || '').trim();
+  if (!id) return null;
+  const status = String(raw.status || 'RUNNING').trim().toUpperCase();
+  const seats = Array.isArray(raw.seats) ? raw.seats : [];
+  const hasExplicitCounts = raw.thinking_count !== undefined || raw.queued_count !== undefined;
+  let thinkingCount = 0;
+  let queuedCount = 0;
+  if (hasExplicitCounts) {
+    // Strictly read mutually exclusive server counts; NEVER subtract queued_count from thinking_count!
+    thinkingCount = Math.max(0, Math.trunc(Number(raw.thinking_count || 0)));
+    queuedCount = Math.max(0, Math.trunc(Number(raw.queued_count || 0)));
+  } else {
+    for (const s of seats) {
+      if (!s) continue;
+      const st = String(s.state || '').trim().toLowerCase();
+      if (st === 'queued_to_speak') queuedCount++;
+      else if (RT_THINKING_BUCKET_STATES.has(st)) thinkingCount++;
+    }
+  }
+  let speakingAlias = String(raw.speaking_alias || '').trim();
+  if (!speakingAlias && seats.length > 0 && status === 'RUNNING') {
+    const activeId = String(raw.active_speaker_seat_id || '').trim();
+    const sp = activeId
+      ? seats.find(s => s && String(s.seat_id || '') === activeId)
+      : seats.find(s => s && String(s.state || '').toLowerCase() === 'speaking');
+    if (sp) speakingAlias = String(sp.alias || sp.short_code || sp.seat_id || '').trim();
+  }
+  const seatCount = Math.max(0, Math.trunc(Number(raw.seat_count || seats.length || 0)));
+  const currentRound = Math.max(1, Math.trunc(Number(raw.current_round || 1)));
+  const maxRounds = Math.max(currentRound, Math.trunc(Number(raw.max_rounds || raw.total_rounds || ROUNDTABLE_DEFAULT_ROUNDS)));
+  const sc = raw.summary_card && typeof raw.summary_card === 'object' ? raw.summary_card : null;
+  let agreedCount = Math.max(0, Math.trunc(Number(raw.agreed_count || 0)));
+  let disputedCount = Math.max(0, Math.trunc(Number(raw.disputed_count || 0)));
+  if (agreedCount === 0 && disputedCount === 0 && sc) {
+    if ((Array.isArray(sc.vote_tally) && sc.vote_tally.length > 0)
+      || (Array.isArray(sc.agreed_items) && sc.agreed_items.length > 0)
+      || (Array.isArray(sc.disputed_items) && sc.disputed_items.length > 0)) {
+      agreedCount = Array.isArray(sc.agreed_items) ? sc.agreed_items.length : 0;
+      disputedCount = Array.isArray(sc.disputed_items) ? sc.disputed_items.length : 0;
+    } else {
+      agreedCount = Array.isArray(sc.consensus) ? sc.consensus.filter(Boolean).length : 0;
+      disputedCount = Array.isArray(sc.dissents) ? sc.dissents.filter(Boolean).length : 0;
+    }
+  }
+  return {
+    roundtable_id: id,
+    topic: stripRoundtableMachineNoise(raw.topic || '') || '多模型圆桌讨论',
+    status,
+    current_round: currentRound,
+    max_rounds: maxRounds,
+    round_phase: String(raw.round_phase || '').trim().toLowerCase(),
+    speaking_alias: speakingAlias,
+    queued_count: queuedCount,
+    thinking_count: thinkingCount,
+    seat_count: seatCount,
+    agreed_count: agreedCount,
+    disputed_count: disputedCount,
+    updated_at_ms: Math.max(0, Math.trunc(Number(raw.updated_at_ms || raw.created_at_ms || 0)))
+  };
+}
+
+export function mergeActiveRoundtableOverview(prev, incoming) {
+  const base = (prev && typeof prev === 'object') ? { ...prev } : {};
+  const inc = (incoming && typeof incoming === 'object') ? incoming : {};
+  const merged = { ...base, ...inc };
+
+  if (Array.isArray(inc.seats)) {
+    merged.seats = inc.seats;
+    if (inc.seat_count === undefined) {
+      merged.seat_count = inc.seats.length;
+    }
+  }
+  if (Array.isArray(inc.speak_queue)) {
+    merged.speak_queue = inc.speak_queue.slice();
+  }
+  if (inc.active_speaker_seat_id !== undefined) {
+    merged.active_speaker_seat_id = String(inc.active_speaker_seat_id || '');
+  }
+
+  const nextStatus = String(merged.status || '').trim().toUpperCase();
+  const hasRawQueueUpdate = Array.isArray(inc.seats)
+    || Array.isArray(inc.speak_queue)
+    || inc.active_speaker_seat_id !== undefined;
+  const hasExplicitPrecomputedQueue = inc.speaking_alias !== undefined
+    || inc.queued_count !== undefined
+    || inc.thinking_count !== undefined;
+
+  if (
+    nextStatus === 'DONE'
+    || nextStatus === 'STOPPED'
+    || nextStatus === 'TIMED_OUT'
+    || (hasRawQueueUpdate && !hasExplicitPrecomputedQueue)
+  ) {
+    delete merged.speaking_alias;
+    delete merged.queued_count;
+    delete merged.thinking_count;
+  }
+
+  const hasExplicitConclusionCounts = inc.agreed_count !== undefined || inc.disputed_count !== undefined;
+  if (inc.summary_card && typeof inc.summary_card === 'object' && !hasExplicitConclusionCounts) {
+    delete merged.agreed_count;
+    delete merged.disputed_count;
+  }
+
+  return merged;
+}
+
+export function computeHomeRoundtableBannerState({
+  overviews = [],
+  seenMap = null,
+  dismissedMap = null,
+  nowMs = Date.now()
+} = {}) {
+  const list = Array.isArray(overviews) ? overviews.map(normalizeOverviewItem).filter(Boolean) : [];
+  if (list.length === 0) {
+    return {
+      visible: false,
+      mode: 'none',
+      activeCount: 0,
+      extraCount: 0,
+      primary: null,
+      roundLabel: '',
+      queueSummaryText: '',
+      dismissible: false,
+      updatedAtMs: 0
+    };
+  }
+
+  const activeList = list
+    .filter(x => x.status === 'RUNNING' || x.status === 'CONVERGING')
+    .sort((a, b) => {
+      const ra = a.status === 'RUNNING' ? 0 : 1;
+      const rb = b.status === 'RUNNING' ? 0 : 1;
+      if (ra !== rb) return ra - rb;
+      if (a.updated_at_ms !== b.updated_at_ms) return b.updated_at_ms - a.updated_at_ms;
+      return a.roundtable_id.localeCompare(b.roundtable_id);
+    });
+
+  if (activeList.length > 0) {
+    const primary = activeList[0];
+    const parts = [];
+    if (primary.seat_count > 0) parts.push(primary.seat_count + ' 位成员');
+    if (primary.status === 'CONVERGING' || primary.round_phase === 'converging') {
+      parts.push('正在收敛结论…');
+    } else if (primary.round_phase === 'preparing_vote') {
+      parts.push('正在提炼第 3 轮投票议案…');
+    } else {
+      if (primary.speaking_alias) parts.push('@' + primary.speaking_alias + ' 正在发言');
+      if (primary.queued_count > 0) parts.push(primary.queued_count + ' 人排队');
+      if (primary.thinking_count > 0) parts.push(primary.thinking_count + ' 人思考中');
+      if (!primary.speaking_alias && primary.queued_count === 0 && primary.thinking_count === 0) {
+        parts.push('本轮已就绪');
+      }
+    }
+    return {
+      visible: true,
+      mode: 'active',
+      activeCount: activeList.length,
+      extraCount: Math.max(0, activeList.length - 1),
+      primary,
+      roundLabel: '第 ' + primary.current_round + '/' + primary.max_rounds + ' 轮',
+      queueSummaryText: parts.join(' · '),
+      dismissible: false,
+      updatedAtMs: primary.updated_at_ms
+    };
+  }
+
+  const now = Number(nowMs || Date.now());
+  const doneCandidates = list
+    .filter(x => {
+      if (x.status !== 'DONE') return false;
+      if (x.updated_at_ms > 0 && now > 0 && (now - x.updated_at_ms) > RT_RECENT_DONE_WINDOW_MS) {
+        return false;
+      }
+      const wm = x.updated_at_ms > 0 ? x.updated_at_ms : 1;
+      const seenWm = readWatermarkFromMap(seenMap, x.roundtable_id);
+      const disWm = readWatermarkFromMap(dismissedMap, x.roundtable_id);
+      if (seenWm >= wm || disWm >= wm) return false;
+      return true;
+    })
+    .sort((a, b) => {
+      if (a.updated_at_ms !== b.updated_at_ms) return b.updated_at_ms - a.updated_at_ms;
+      return a.roundtable_id.localeCompare(b.roundtable_id);
+    });
+
+  if (doneCandidates.length > 0) {
+    const primary = doneCandidates[0];
+    const parts = [];
+    if (primary.agreed_count > 0) parts.push('达成一致 ' + primary.agreed_count + ' 项');
+    if (primary.disputed_count > 0) parts.push('争议待拍板 ' + primary.disputed_count + ' 项');
+    if (parts.length === 0) {
+      parts.push(primary.seat_count > 0 ? (primary.seat_count + ' 位成员已完成讨论') : '讨论已收敛，点击查看结论');
+    }
+    return {
+      visible: true,
+      mode: 'done_unread',
+      activeCount: 0,
+      extraCount: 0,
+      primary,
+      roundLabel: '共 ' + primary.current_round + ' 轮',
+      queueSummaryText: parts.join(' · '),
+      dismissible: true,
+      updatedAtMs: primary.updated_at_ms
+    };
+  }
+
+  return {
+    visible: false,
+    mode: 'none',
+    activeCount: 0,
+    extraCount: 0,
+    primary: null,
+    roundLabel: '',
+    queueSummaryText: '',
+    dismissible: false,
+    updatedAtMs: 0
+  };
+}
+
+export function renderSidebarRoundtableBannerHtml(bannerState) {
+  if (!bannerState || !bannerState.visible || !bannerState.primary) return '';
+  const p = bannerState.primary;
+  const isDone = bannerState.mode === 'done_unread';
+  const toneCls = isDone ? 'tone-done' : 'tone-active';
+  const titlePrefix = isDone ? '圆桌已出结论 · ' : '圆桌会议 · ';
+  const ctaText = isDone ? '查看结论 ›' : '进入 ›';
+  const extraBtn = (!isDone && bannerState.extraCount > 0)
+    ? '<button type="button" class="rt-banner-more-chip" data-rt-banner-act="hub" title="查看全部 '
+      + escapeHtml(String(bannerState.activeCount)) + ' 场进行中的圆桌会议">+' + escapeHtml(String(bannerState.extraCount)) + ' 场</button>'
+    : '';
+  const dismissBtn = (isDone && bannerState.dismissible)
+    ? '<button type="button" class="rt-banner-dismiss-btn" data-rt-banner-act="dismiss" data-rt-id="'
+      + escapeHtml(p.roundtable_id) + '" data-rt-updated-at="' + escapeHtml(String(p.updated_at_ms || 0))
+      + '" aria-label="关闭结论提醒" title="关闭结论提醒">✕\uFE0E</button>'
+    : '';
+
+  return '<div class="rt-home-banner ' + toneCls + '" data-rt-banner-mode="' + escapeHtml(bannerState.mode)
+    + '" data-rt-id="' + escapeHtml(p.roundtable_id) + '" role="region" aria-label="后台圆桌会议入口">'
+    + '<button type="button" class="rt-banner-main" data-rt-banner-act="open" data-rt-id="'
+    + escapeHtml(p.roundtable_id) + '" data-rt-updated-at="' + escapeHtml(String(p.updated_at_ms || 0)) + '">'
+    + '<span class="rt-banner-row1">'
+    + '<span class="rt-banner-ico" aria-hidden="true">' + W3_SVG_ROUNDTABLE + '</span>'
+    + '<span class="rt-banner-dot ' + (isDone ? 'is-done' : 'is-live') + '" aria-hidden="true"></span>'
+    + '<span class="rt-banner-title">' + escapeHtml(titlePrefix + p.topic) + '</span>'
+    + '<span class="rt-banner-round tabular">' + escapeHtml(bannerState.roundLabel) + '</span>'
+    + '</span>'
+    + '<span class="rt-banner-row2">'
+    + '<span class="rt-banner-summary">' + escapeHtml(bannerState.queueSummaryText) + '</span>'
+    + '<span class="rt-banner-cta">' + escapeHtml(ctaText) + '</span>'
+    + '</span>'
+    + '</button>'
+    + extraBtn
+    + dismissBtn
+    + '</div>';
+}
+
+export function buildMemberRoundtableChipModel(tab) {
+  if (!tab || typeof tab !== 'object') return null;
+  const inRt = Boolean(tab.in_roundtable || tab.inRoundtable);
+  const rtId = String(tab.active_roundtable_id || tab.activeRoundtableId || '').trim();
+  if (!inRt || !rtId) return null;
+  const activeCount = Math.max(1, Math.trunc(Number(tab.active_roundtable_count || tab.activeRoundtableCount || 1)));
+  const topic = stripRoundtableMachineNoise(tab.roundtable_topic || tab.roundtableTopic || '');
+  const round = Math.max(0, Math.trunc(Number(tab.roundtable_round || tab.roundtableRound || 0)));
+  const maxRounds = Math.max(0, Math.trunc(Number(tab.roundtable_max_rounds || tab.roundtableMaxRounds || 0)));
+  const phase = String(tab.roundtable_phase || tab.roundtablePhase || '').trim().toLowerCase();
+  const seatState = String(tab.roundtable_seat_state || tab.roundtableSeatState || '').trim().toLowerCase();
+  const seatStateLabelMap = {
+    speaking: '正在发言',
+    queued_to_speak: '排队待发言',
+    thinking: '思考中',
+    queued: '排队中',
+    replied: '已发言',
+    spoken: '已发言'
+  };
+  const seatStateLabel = seatStateLabelMap[seatState] || '会议中';
+  const rs = String(tab.run_state || tab.runState || '').trim().toLowerCase();
+  const hasUrgentPrimaryBadge = Boolean(
+    tab.has_pending_auth || tab.hasPendingAuth || rs === 'needs_review' || rs === 'error'
+  );
+  const roundPart = round > 0 ? (' · 第 ' + round + (maxRounds > 0 ? ('/' + maxRounds) : '') + ' 轮') : '';
+  return {
+    visible: true,
+    roundtableId: rtId,
+    activeCount,
+    topic,
+    round,
+    maxRounds,
+    phase,
+    seatState,
+    seatStateLabel,
+    label: activeCount > 1 ? ('会议中(' + activeCount + ')') : '会议中',
+    tooltip: '正在参与圆桌会议' + (topic ? (' · ' + topic) : '') + roundPart + '（' + seatStateLabel + '），点击进入圆桌',
+    placement: 'inline_meta',
+    yieldsToPrimaryBadge: true,
+    hasUrgentPrimaryBadge,
+    dataAttrs: {
+      'data-rt-chip-act': 'open',
+      'data-rt-id': rtId
+    }
+  };
+}
 
 export function validateRoundtableDraft({
   topic = '',
@@ -744,7 +1233,7 @@ export function validateRoundtableDraft({
   const rounds = Math.trunc(Number(maxRounds));
   const cleanMode = mode === 'brainstorm' ? 'brainstorm' : 'review';
   const maxSeatsAllowed = isRemoteWeb ? ROUNDTABLE_REMOTE_WEB_MAX_SEATS : ROUNDTABLE_MAX_SEATS;
-  const maxRoundsAllowed = isRemoteWeb ? ROUNDTABLE_REMOTE_WEB_MAX_ROUNDS : ROUNDTABLE_MAX_ROUNDS;
+  const maxRoundsAllowed = isRemoteWeb ? ROUNDTABLE_REMOTE_WEB_MAX_ROUNDS : ROUNDTABLE_V3_CREATE_MAX_ROUNDS;
   if (!cleanTopic) return { ok: false, error: '请输入圆桌讨论议题' };
   if (dedup.length < ROUNDTABLE_MIN_SEATS) {
     return { ok: false, error: '请至少选择 ' + ROUNDTABLE_MIN_SEATS + ' 位活跃协作者参与圆桌' };
@@ -944,12 +1433,36 @@ export function getRoundtablePhaseMeta(rt) {
       tone: 'timed_out'
     };
   }
-  if (phase === 'followup' || curRound >= 3) {
+  if (phase === 'preparing_vote') {
+    return {
+      key: 'preparing_vote',
+      label: '正在提炼第 3 轮投票议案…',
+      shortLabel: '提炼议案…',
+      tone: 'preparing_vote'
+    };
+  }
+  if (phase === 'formal_vote') {
+    return {
+      key: 'formal_vote',
+      label: '第 ' + curRound + ' 轮 · 投票表决',
+      shortLabel: '第 ' + curRound + ' 轮 · 投票',
+      tone: 'formal_vote'
+    };
+  }
+  if (phase === 'followup' || (!isRoundtableV3(rt) && curRound >= 3) || curRound >= 4) {
     return {
       key: 'followup',
       label: '第 ' + curRound + ' 轮 · 追问续聊',
       shortLabel: '第 ' + curRound + ' 轮 · 续聊',
       tone: 'followup'
+    };
+  }
+  if (isRoundtableV3(rt) && curRound === 3) {
+    return {
+      key: 'formal_vote',
+      label: '第 3 轮 · 投票表决',
+      shortLabel: '第 3 轮 · 投票',
+      tone: 'formal_vote'
     };
   }
   if (phase === 'cross_debate' || curRound === 2) {
@@ -975,7 +1488,12 @@ export function getRoundtableSeatStateMeta(seat) {
       return { state: 'queued', label: '排队中', isSettled: false, isBusy: true };
     case 'thinking':
       return { state: 'thinking', label: '思考中', isSettled: false, isBusy: true };
+    case 'queued_to_speak':
+      return { state: 'queued_to_speak', label: '排队待发言', isSettled: false, isBusy: true };
+    case 'speaking':
+      return { state: 'speaking', label: '发言中', isSettled: false, isBusy: true };
     case 'replied':
+    case 'spoken':
       return { state: 'replied', label: '已发言', isSettled: true, isBusy: false };
     case 'failed':
       return { state: 'failed', label: '投递失败', isSettled: true, isBusy: false };
@@ -990,6 +1508,228 @@ export function getRoundtableSeatStateMeta(seat) {
   }
 }
 
+export function computeRoundtableAgendaProgress(rt) {
+  if (!rt || typeof rt !== 'object') {
+    return {
+      steps: [],
+      currentStep: 0,
+      totalSteps: 0,
+      isPreparingVote: false,
+      isConverging: false,
+      isCompleted: false,
+      followupRound: 0,
+      subNotice: ''
+    };
+  }
+  const v3 = isRoundtableV3(rt);
+  const status = String(rt.status || 'RUNNING').toUpperCase();
+  const phase = String(rt.round_phase || '').trim().toLowerCase();
+  const curRound = Math.max(1, Math.trunc(Number(rt.current_round || 1)));
+  const maxRounds = Math.max(1, Math.trunc(Number(rt.max_rounds || (v3 ? ROUNDTABLE_DEFAULT_ROUNDS : 2))));
+
+  const allThree = [
+    { step: 1, key: 'initial_opinions', label: '独立观点' },
+    { step: 2, key: 'cross_debate', label: '互评表态' },
+    { step: 3, key: 'formal_vote', label: '投票表决' }
+  ];
+  let totalSteps = 3;
+  if (maxRounds === 1) totalSteps = 1;
+  else if (!v3 && maxRounds === 2) totalSteps = 2;
+  else if (maxRounds === 2 && phase !== 'preparing_vote' && phase !== 'formal_vote') totalSteps = 2;
+
+  const isPreparingVote = status === 'RUNNING' && phase === 'preparing_vote';
+  const isConverging = status === 'CONVERGING' || phase === 'converging';
+  const isCompleted = status === 'DONE' || phase === 'completed';
+  const isTerminated = status === 'STOPPED' || status === 'TIMED_OUT';
+  const followupRound = (phase === 'followup' || curRound > totalSteps) ? curRound : 0;
+
+  let currentStep = Math.min(curRound, totalSteps);
+  if (isPreparingVote) currentStep = Math.min(3, totalSteps);
+  else if (phase === 'formal_vote') currentStep = Math.min(3, totalSteps);
+  else if (phase === 'cross_debate') currentStep = Math.min(2, totalSteps);
+  else if (phase === 'initial_opinions') currentStep = 1;
+
+  const steps = allThree.slice(0, totalSteps).map(def => {
+    let state = 'pending';
+    if (isCompleted || isConverging) {
+      state = 'done';
+    } else if (followupRound > 0 && def.step <= totalSteps) {
+      state = 'done';
+    } else if (isPreparingVote) {
+      if (def.step < totalSteps) state = 'done';
+      else state = 'preparing';
+    } else if (def.step < currentStep) {
+      state = 'done';
+    } else if (def.step === currentStep) {
+      state = isTerminated ? 'paused' : 'active';
+    }
+    return { ...def, state };
+  });
+
+  let subNotice = '';
+  if (isPreparingVote) subNotice = '正在提炼第 3 轮投票议案…';
+  else if (isConverging) subNotice = '正在汇总结论卡…';
+  else if (followupRound > 0 && status === 'RUNNING') subNotice = '第 ' + followupRound + ' 轮追问续聊';
+
+  return {
+    steps,
+    currentStep,
+    totalSteps,
+    isPreparingVote,
+    isConverging,
+    isCompleted,
+    followupRound,
+    subNotice
+  };
+}
+
+export function renderRoundtableStepperHtml(rt) {
+  if (!rt || !rt.roundtable_id) return '';
+  const prog = computeRoundtableAgendaProgress(rt);
+  if (!prog.steps || prog.steps.length === 0) return '';
+
+  const nodesHtml = [];
+  prog.steps.forEach((st, idx) => {
+    const iconText = st.state === 'done' ? '✓\uFE0E' : String(st.step);
+    nodesHtml.push(
+      '<span class="rt-step-node state-' + escapeHtml(st.state) + '" data-step="' + st.step
+      + '" aria-current="' + (st.state === 'active' || st.state === 'preparing' ? 'step' : 'false') + '">'
+      + '<span class="rt-step-badge tabular" aria-hidden="true">' + escapeHtml(iconText) + '</span>'
+      + '<span class="rt-step-label">' + escapeHtml(st.label) + '</span>'
+      + '</span>'
+    );
+    if (idx < prog.steps.length - 1) {
+      const connDone = st.state === 'done';
+      nodesHtml.push(
+        '<span class="rt-step-connector ' + (connDone ? 'is-done' : 'is-pending') + '" aria-hidden="true"></span>'
+      );
+    }
+  });
+
+  const noticeHtml = prog.subNotice
+    ? '<span class="rt-step-notice' + (prog.isPreparingVote ? ' is-preparing' : '') + '">'
+      + escapeHtml(prog.subNotice) + '</span>'
+    : '';
+
+  return '<div class="rt-agenda-stepper" data-rt-id="' + escapeHtml(rt.roundtable_id)
+    + '" data-rt-preparing-vote="' + (prog.isPreparingVote ? '1' : '0')
+    + '" role="navigation" aria-label="圆桌三轮议程进度">'
+    + '<div class="rt-stepper-track">' + nodesHtml.join('') + '</div>'
+    + noticeHtml
+    + '</div>';
+}
+
+export function computeRoundtableSpeakQueue(rt) {
+  const seats = Array.isArray(rt && rt.seats) ? rt.seats : [];
+  const status = String((rt && rt.status) || 'RUNNING').toUpperCase();
+  const isRunning = status === 'RUNNING';
+  const byId = new Map();
+  for (const s of seats) {
+    if (s && s.seat_id) byId.set(String(s.seat_id), s);
+  }
+
+  // Enforce strict single-mic invariant: at most 1 seat may be `speaking` across the entire room.
+  let speakingSeat = null;
+  if (isRunning) {
+    const activeId = String((rt && rt.active_speaker_seat_id) || '').trim();
+    if (activeId && byId.has(activeId)) {
+      const cand = byId.get(activeId);
+      const st = String(cand.state || '').toLowerCase();
+      if (st !== 'replied' && st !== 'spoken' && st !== 'failed' && st !== 'timed_out' && st !== 'stopped') {
+        speakingSeat = cand;
+      }
+    }
+    if (!speakingSeat) {
+      speakingSeat = seats.find(s => s && String(s.state || '').toLowerCase() === 'speaking') || null;
+    }
+  }
+  const speakingId = speakingSeat ? String(speakingSeat.seat_id || '') : '';
+
+  const queuedSeats = [];
+  const queuedIds = new Set();
+  if (isRunning) {
+    const rawQueue = Array.isArray(rt && rt.speak_queue) ? rt.speak_queue : [];
+    for (const rawId of rawQueue) {
+      const id = String(rawId || '').trim();
+      if (!id || id === speakingId || queuedIds.has(id) || !byId.has(id)) continue;
+      const seat = byId.get(id);
+      const st = String(seat.state || '').toLowerCase();
+      if (st === 'replied' || st === 'spoken' || st === 'failed' || st === 'timed_out' || st === 'stopped') continue;
+      queuedIds.add(id);
+      queuedSeats.push(seat);
+    }
+    const extraQueued = seats
+      .filter(s => {
+        if (!s || !s.seat_id) return false;
+        const id = String(s.seat_id);
+        if (id === speakingId || queuedIds.has(id)) return false;
+        const st = String(s.state || '').toLowerCase();
+        // Any secondary 'speaking' seat in anomalous payloads is demoted to queued_to_speak.
+        return st === 'queued_to_speak' || st === 'speaking';
+      })
+      .sort((a, b) => {
+        const pa = Number(a.queue_position || 0) || 9999;
+        const pb = Number(b.queue_position || 0) || 9999;
+        if (pa !== pb) return pa - pb;
+        const ta = Number(a.thought_completed_at_ms || 0) || 0;
+        const tb = Number(b.thought_completed_at_ms || 0) || 0;
+        if (ta !== tb) return ta - tb;
+        return String(a.seat_id || '').localeCompare(String(b.seat_id || ''));
+      });
+    for (const s of extraQueued) {
+      queuedIds.add(String(s.seat_id));
+      queuedSeats.push(s);
+    }
+  }
+
+  const thinkingSeats = [];
+  const spokenSeats = [];
+  const failedSeats = [];
+  const effectiveStateBySeatId = new Map();
+  const queuePosBySeatId = new Map();
+
+  queuedSeats.forEach((s, idx) => {
+    const id = String(s.seat_id || '');
+    queuePosBySeatId.set(id, idx + 1);
+    effectiveStateBySeatId.set(id, 'queued_to_speak');
+  });
+  if (speakingId) {
+    effectiveStateBySeatId.set(speakingId, 'speaking');
+  }
+
+  for (const s of seats) {
+    if (!s) continue;
+    const id = String(s.seat_id || '');
+    if (id && effectiveStateBySeatId.has(id)) continue;
+    const st = String(s.state || 'pending').trim().toLowerCase();
+    if (st === 'replied' || st === 'spoken') {
+      spokenSeats.push(s);
+      if (id) effectiveStateBySeatId.set(id, 'replied');
+    } else if (st === 'failed' || st === 'timed_out') {
+      failedSeats.push(s);
+      if (id) effectiveStateBySeatId.set(id, st);
+    } else if (RT_THINKING_BUCKET_STATES.has(st)) {
+      if (isRunning) thinkingSeats.push(s);
+      if (id) effectiveStateBySeatId.set(id, st);
+    } else {
+      if (id) effectiveStateBySeatId.set(id, st || 'pending');
+    }
+  }
+
+  const nextSpeakOrder = spokenSeats.length + 1;
+  return {
+    speakingSeat,
+    queuedSeats,
+    thinkingSeats,
+    spokenSeats,
+    failedSeats,
+    effectiveStateBySeatId,
+    queuePosBySeatId,
+    nextSpeakOrder,
+    totalSeats: seats.length
+  };
+}
+
 export function renderRoundtableHeaderPhaseHtml(rt) {
   if (!rt || !rt.roundtable_id) return '';
   const phase = getRoundtablePhaseMeta(rt);
@@ -997,45 +1737,63 @@ export function renderRoundtableHeaderPhaseHtml(rt) {
     + '<span class="rt-phase-label-full">' + escapeHtml(phase.label) + '</span>'
     + '<span class="rt-phase-label-short">' + escapeHtml(phase.shortLabel) + '</span>'
     + '</span>'
-    + '<button type="button" class="rt-exit-btn" data-rt-act="exit" title="退出圆桌视图返回普通会话" aria-label="退出圆桌">退出</button>';
+    + '<button type="button" class="rt-exit-btn" data-rt-act="exit" title="退出圆桌视图返回普通会话（会议仍在后台继续）" aria-label="退出圆桌">退出</button>';
 }
 
-export function renderRoundtableSeatBarHtml(rt, nowMs = Date.now()) {
+export function renderRoundtableSeatBarHtml(rt, opts = {}) {
   if (!rt || !rt.roundtable_id) return '';
+  const options = typeof opts === 'number' ? { nowMs: opts } : (opts || {});
+  const selectedSeatId = String(options.selectedSeatId || '').trim();
   const seats = Array.isArray(rt.seats) ? rt.seats : [];
+  const status = String(rt.status || 'RUNNING').toUpperCase();
+  const isTerminal = status === 'DONE' || status === 'STOPPED' || status === 'TIMED_OUT';
+  const filterMode = options.filterMode !== undefined ? Boolean(options.filterMode) : (isTerminal && isRoundtableV3(rt));
   const phase = getRoundtablePhaseMeta(rt);
+  const queue = computeRoundtableSpeakQueue(rt);
 
   const seatChipsHtml = seats.map(s => {
     if (!s) return '';
     const slot = normalizeMorandiSlot(s.color_slot);
-    const sm = getRoundtableSeatStateMeta(s);
+    const id = String(s.seat_id || '');
+    const effState = (id && queue.effectiveStateBySeatId.has(id))
+      ? queue.effectiveStateBySeatId.get(id)
+      : String(s.state || 'pending').trim().toLowerCase();
+    const sm = getRoundtableSeatStateMeta({ ...s, state: effState });
+    const qPos = id ? Number(queue.queuePosBySeatId.get(id) || 0) : 0;
+    const isSelected = Boolean(selectedSeatId && (selectedSeatId === id || selectedSeatId === String(s.alias || '')));
     const initial = getSeatInitialChar(s.alias, s.role_badge, s.seat_id);
     const label = s.alias ? ('@' + s.alias) : (s.role_badge || s.short_code || s.seat_id || '席位');
     const hostSuffix = s.host_handle ? ('@' + s.host_handle) : '';
-    const subTag = sm.state === 'thinking'
-      ? ' · 思考中'
-      : (sm.state === 'queued'
-        ? ' · 排队中'
-        : (sm.state === 'failed'
-          ? ' · 失败'
-          : (sm.state === 'timed_out'
-            ? ' · 超时'
-            : (sm.state === 'skipped' ? ' · 未点名' : ''))));
+    let subTag = '';
+    if (sm.state === 'speaking') subTag = ' · 发言中';
+    else if (sm.state === 'queued_to_speak') subTag = qPos > 0 ? (' · 排队 #' + qPos) : ' · 排队待发';
+    else if (sm.state === 'thinking') subTag = ' · 思考中';
+    else if (sm.state === 'queued') subTag = ' · 排队中';
+    else if (sm.state === 'failed') subTag = ' · 失败';
+    else if (sm.state === 'timed_out') subTag = ' · 超时';
+    else if (sm.state === 'skipped') subTag = ' · 未点名';
+    else if (sm.state === 'replied' && isRoundtableV3(rt)) subTag = ' · 已发';
+
     const tipParts = [
       label + hostSuffix,
       s.role_badge && s.alias ? ('角色：' + s.role_badge) : '',
       s.short_code ? ('短码：' + s.short_code) : '',
       s.provider ? ('引擎：' + s.provider) : '',
-      '状态：' + sm.label,
+      '状态：' + (sm.state === 'queued_to_speak' && qPos > 0 ? ('排队 #' + qPos) : sm.label),
       s.error_reason ? ('原因：' + s.error_reason) : '',
       s.reply_count ? ('已发言 ' + s.reply_count + ' 次') : '',
-      '点击插入 @ 点名'
+      filterMode ? '点击按该成员筛选跨轮次发言' : '点击插入 @ 点名'
     ].filter(Boolean).join(' · ');
 
+    const actName = filterMode ? 'filter-seat' : 'mention-seat';
+
     return '<button type="button" class="rt-seat-chip role-color-' + slot + ' state-' + escapeHtml(sm.state)
-      + '" data-rt-act="mention-seat" data-seat-id="' + escapeHtml(s.seat_id || '')
-      + '" data-seat-alias="' + escapeHtml(s.alias || s.short_code || s.seat_id || '')
-      + '" title="' + escapeHtml(tipParts) + '">'
+      + (isSelected ? ' is-selected' : '')
+      + '" data-rt-act="' + actName + '" data-seat-id="' + escapeHtml(id)
+      + '" data-seat-alias="' + escapeHtml(s.alias || s.short_code || id) + '"'
+      + (qPos > 0 ? (' data-seat-queue-pos="' + qPos + '"') : '')
+      + (filterMode ? (' aria-pressed="' + (isSelected ? 'true' : 'false') + '"') : '')
+      + ' title="' + escapeHtml(tipParts) + '">'
       + '<span class="rt-avatar sm role-color-' + slot + '" aria-hidden="true">'
       + '<span class="rt-avatar-char">' + escapeHtml(initial) + '</span>'
       + '<span class="rt-avatar-dot state-' + escapeHtml(sm.state) + '"></span>'
@@ -1046,16 +1804,71 @@ export function renderRoundtableSeatBarHtml(rt, nowMs = Date.now()) {
       + '</button>';
   }).join('');
 
+  const clearFilterBtn = selectedSeatId
+    ? '<button type="button" class="rt-seat-filter-clear" data-rt-act="clear-seat-filter" title="恢复查看全部成员发言">查看全部</button>'
+    : '';
+
   return '<div class="rt-seatbar-inner" data-rt-id="' + escapeHtml(rt.roundtable_id)
-    + '" data-rt-phase="' + escapeHtml(phase.key) + '">'
-    + '<div class="rt-seats-scroll" role="list" aria-label="圆桌成员列表（点击可 @ 点名）">'
+    + '" data-rt-phase="' + escapeHtml(phase.key)
+    + '" data-rt-selected-seat="' + escapeHtml(selectedSeatId) + '">'
+    + '<div class="rt-seats-scroll" role="list" aria-label="'
+    + (filterMode ? '圆桌成员列表（点击按成员筛选发言）' : '圆桌成员列表（点击可 @ 点名）') + '">'
     + seatChipsHtml
+    + clearFilterBtn
     + '</div>'
+    + '</div>';
+}
+
+export function renderRoundtableQueueStatusBarHtml(rt) {
+  if (!rt || !rt.roundtable_id) return '';
+  const status = String(rt.status || 'RUNNING').toUpperCase();
+  const phase = String(rt.round_phase || '').trim().toLowerCase();
+  if (status === 'CONVERGING' || phase === 'converging') {
+    return '<div class="rt-queue-status-bar tone-converging" role="status" aria-live="polite" data-rt-id="'
+      + escapeHtml(rt.roundtable_id) + '">'
+      + '<span class="rt-queue-dot is-pulse" aria-hidden="true"></span>'
+      + '<span class="rt-queue-text">正在汇总结论卡与投票明细…</span>'
+      + '</div>';
+  }
+  if (status !== 'RUNNING') return '';
+  if (phase === 'preparing_vote') {
+    return '<div class="rt-queue-status-bar tone-preparing" role="status" aria-live="polite" data-rt-id="'
+      + escapeHtml(rt.roundtable_id) + '">'
+      + '<span class="rt-queue-dot is-pulse" aria-hidden="true"></span>'
+      + '<span class="rt-queue-text">正在提炼第 3 轮投票议案，完成后立即开始投票表决…</span>'
+      + '</div>';
+  }
+
+  const queue = computeRoundtableSpeakQueue(rt);
+  const nameOf = s => '@' + String((s && (s.alias || s.short_code || s.seat_id)) || '成员');
+  const segments = [];
+  if (queue.queuedSeats.length > 0) {
+    const baseOrder = queue.spokenSeats.length + (queue.speakingSeat ? 1 : 0);
+    const qText = queue.queuedSeats
+      .map((s, idx) => '#' + (baseOrder + idx + 1) + ' ' + nameOf(s))
+      .join(' → ');
+    segments.push('排队待发：' + qText);
+  }
+  if (queue.thinkingSeats.length > 0) {
+    const tNames = queue.thinkingSeats.map(nameOf);
+    if (!queue.speakingSeat && queue.queuedSeats.length === 0) {
+      segments.push('全员并行思考中（' + tNames.join('、') + '），先想好先发言…');
+    } else {
+      segments.push('思考中：' + tNames.join('、'));
+    }
+  }
+  if (segments.length === 0) return '';
+
+  return '<div class="rt-queue-status-bar" role="status" aria-live="polite" data-rt-id="'
+    + escapeHtml(rt.roundtable_id) + '">'
+    + '<span class="rt-queue-dot is-pulse" aria-hidden="true"></span>'
+    + '<span class="rt-queue-text">' + escapeHtml(segments.join('  ·  ')) + '</span>'
     + '</div>';
 }
 
 export function getRoundtableInterjectGuard(rt, { isRemoteWeb = false } = {}) {
   const status = String((rt && rt.status) || 'RUNNING').toUpperCase();
+  const phase = String((rt && rt.round_phase) || '').trim().toLowerCase();
   const seats = Array.isArray(rt && rt.seats) ? rt.seats : [];
   const curRound = Math.max(1, Number((rt && rt.current_round) || 1));
   const interjectCount = Math.max(0, Number((rt && rt.interject_count) || 0));
@@ -1075,6 +1888,20 @@ export function getRoundtableInterjectGuard(rt, { isRemoteWeb = false } = {}) {
       reason: '圆桌正在收敛结论中，请稍候完成后再插话',
       isBusySeats,
       allSettled
+    };
+  }
+  if (status === 'RUNNING' && phase === 'preparing_vote') {
+    return {
+      canSend: false,
+      triggerRound: false,
+      mode: 'preparing_vote',
+      modeLabel: '提炼议案中',
+      sendLabel: '提炼议案中',
+      placeholder: '正在提炼第 3 轮投票议案，请稍候…',
+      limitReached: false,
+      reason: '正在提炼第 3 轮投票议案，请稍候完成后再插话',
+      isBusySeats: true,
+      allSettled: false
     };
   }
   if (isRemoteWeb) {
@@ -1146,6 +1973,12 @@ export function mapRoundtableInterjectError(err) {
   const data = (err && err.data) || {};
   const code = String(data.code || data.error_code || (err && err.code) || '').trim().toLowerCase();
   const rawMsg = String(data.message || data.error || (err && err.message) || '').trim();
+  if (code === 'proposal_preparing' || (status === 409 && /提炼.*议案|proposal_preparing/i.test(rawMsg))) {
+    return {
+      code: 'proposal_preparing',
+      message: rawMsg || '正在提炼第 3 轮投票议案，请稍候片刻再操作。'
+    };
+  }
   if (code === 'round_in_progress' || (status === 409 && /in_progress|发言中/i.test(rawMsg))) {
     return {
       code: 'round_in_progress',
@@ -1221,22 +2054,28 @@ export function mapRoundtableInterjectError(err) {
 export function renderRoundtableDockCtrlHtml(rt, { nowMs = Date.now(), isRemoteWeb = false } = {}) {
   if (!rt || !rt.roundtable_id) return '';
   const status = String(rt.status || 'RUNNING').toUpperCase();
+  const phase = String(rt.round_phase || '').trim().toLowerCase();
   const seats = Array.isArray(rt.seats) ? rt.seats : [];
   const totalSeats = seats.length;
   const curRound = Math.max(1, Number(rt.current_round || 1));
   const maxRounds = Math.max(1, Number(rt.max_rounds || ROUNDTABLE_DEFAULT_ROUNDS));
-  const repliedCnt = seats.filter(s => s && s.state === 'replied').length;
+  const repliedCnt = seats.filter(s => s && (s.state === 'replied' || s.state === 'spoken')).length;
   const hasReplied = repliedCnt > 0;
   const guard = getRoundtableInterjectGuard(rt, { isRemoteWeb });
+  const isPreparingVote = status === 'RUNNING' && phase === 'preparing_vote';
 
-  const cd = status === 'RUNNING' ? formatRoundtableCountdown(rt.round_deadline_ms, nowMs) : '';
+  const cd = status === 'RUNNING' && !isPreparingVote ? formatRoundtableCountdown(rt.round_deadline_ms, nowMs) : '';
   let statusText = '';
   let dotCls = 'idle';
   if (status === 'CONVERGING') {
     statusText = '正在汇总共识、保留意见与待决策项…';
     dotCls = 'pulse';
+  } else if (isPreparingVote) {
+    statusText = '正在提炼第 3 轮投票议案…';
+    dotCls = 'pulse';
   } else if (status === 'RUNNING') {
-    statusText = '第 ' + curRound + ' 轮 · ' + repliedCnt + '/' + totalSeats + ' 已发言';
+    const unitWord = phase === 'formal_vote' ? '已亮票' : '已发言';
+    statusText = '第 ' + curRound + ' 轮 · ' + repliedCnt + '/' + totalSeats + ' ' + unitWord;
     dotCls = guard.isBusySeats ? 'pulse' : 'ready';
   } else if (status === 'DONE') {
     statusText = guard.limitReached
@@ -1253,8 +2092,8 @@ export function renderRoundtableDockCtrlHtml(rt, { nowMs = Date.now(), isRemoteW
     statusText = '第 ' + curRound + '/' + maxRounds + ' 轮';
   }
 
-  const canConverge = !isRemoteWeb && hasReplied && status !== 'CONVERGING' && status !== 'DONE' && status !== 'STOPPED';
-  const canNext = !isRemoteWeb && !guard.limitReached && !guard.isBusySeats && status !== 'CONVERGING' && (
+  const canConverge = !isRemoteWeb && (hasReplied || isPreparingVote) && status !== 'CONVERGING' && status !== 'DONE' && status !== 'STOPPED';
+  const canNext = !isRemoteWeb && !isPreparingVote && !guard.limitReached && !guard.isBusySeats && status !== 'CONVERGING' && (
     (status === 'RUNNING' && curRound < maxRounds)
     || (status === 'DONE' && curRound < ROUNDTABLE_HARD_MAX_ROUNDS)
     || (status === 'STOPPED' && hasReplied && curRound < ROUNDTABLE_HARD_MAX_ROUNDS)
@@ -1274,7 +2113,7 @@ export function renderRoundtableDockCtrlHtml(rt, { nowMs = Date.now(), isRemoteW
       ? '<button type="button" class="rt-ctrl-btn converge" data-rt-act="converge" title="立即汇总当前所有发言生成结论卡">提前总结</button>'
       : '')
     + (canNext
-      ? '<button type="button" class="rt-ctrl-btn next" data-rt-act="next" title="进入下一轮互评交锋">再聊一轮</button>'
+      ? '<button type="button" class="rt-ctrl-btn next" data-rt-act="next" title="进入下一轮讨论">再聊一轮</button>'
       : '')
     + (canStop
       ? '<button type="button" class="rt-stop-btn compact" data-rt-act="stop" title="立即停止本场圆桌并清理待发排队消息">'
@@ -1288,6 +2127,9 @@ export function renderRoundtableDockNoticeHtml(rt, { isRemoteWeb = false } = {})
   const guard = getRoundtableInterjectGuard(rt, { isRemoteWeb });
   if (guard.limitReached) {
     return '<div class="rt-interject-notice warn" role="status">' + escapeHtml(guard.reason) + '</div>';
+  }
+  if (guard.mode === 'preparing_vote') {
+    return '<div class="rt-interject-notice info" role="status">' + escapeHtml(guard.reason) + '</div>';
   }
   if (isRemoteWeb) {
     return '<div class="rt-interject-notice info" role="note">' + escapeHtml(guard.reason) + '</div>';
@@ -1504,6 +2346,396 @@ export function deriveRoundtableMessageMeta(msg, rt) {
   };
 }
 
+// ============================================================================
+// Roundtable 3.0 R2 Werewolf Stances, R3 Vote Badges & 3-Color Vote Tally Bar
+// ============================================================================
+
+function normalizeStancePosition(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'support' || s === 'agree' || s === 'approve' || /支持|赞同|认同|同意/.test(s)) return 'support';
+  if (s === 'oppose' || s === 'disagree' || s === 'reject' || /反驳|反对|不同意|质疑/.test(s)) return 'oppose';
+  return 'reserve';
+}
+
+function extractInlineFinalThought(content) {
+  const clean = stripRoundtableMachineNoise(content || '');
+  if (!clean) return '';
+  const m = /(?:^|\n)\s*(?:【我的最终想法】|【最终想法】|最终想法\s*[:：])\s*([\s\S]+?)(?=\n\s*【|$)/.exec(clean);
+  if (m && m[1]) return m[1].trim();
+  return '';
+}
+
+export function resolveRoundtableR2Meta(msg, rt) {
+  const rawStances = Array.isArray(msg && msg.stances) ? msg.stances : [];
+  const stances = [];
+  for (const st of rawStances) {
+    if (!st || typeof st !== 'object') continue;
+    const pos = normalizeStancePosition(st.position || st.stance || '');
+    const rawTarget = String(st.target_seat || st.target || '').replace(/^@+/, '').trim();
+    const reason = stripRoundtableMachineNoise(st.reason || '');
+    let cls = 'reserve';
+    let label = '保留意见';
+    if (pos === 'support') {
+      cls = 'agree';
+      label = rawTarget ? ('支持 @' + rawTarget) : '支持';
+    } else if (pos === 'oppose') {
+      cls = 'disagree';
+      label = rawTarget ? ('反驳 @' + rawTarget) : '反驳';
+    } else {
+      cls = 'reserve';
+      label = rawTarget ? ('保留 · @' + rawTarget) : '保留意见';
+    }
+    stances.push({
+      targetSeat: rawTarget,
+      position: pos,
+      cls,
+      label,
+      reason
+    });
+  }
+  const explicitFinal = stripRoundtableMachineNoise((msg && (msg.final_thought || msg.final_view)) || '');
+  const finalThought = explicitFinal || extractInlineFinalThought((msg && msg.content) || '');
+  const hasV3Stances = stances.length > 0 || Boolean(finalThought);
+  const fallbackMeta = deriveRoundtableMessageMeta(msg, rt);
+  return {
+    hasV3Stances,
+    stances,
+    finalThought,
+    fallbackMeta
+  };
+}
+
+function normalizeVoteChoice(rawChoice, rawStance = '') {
+  const combined = (String(rawChoice || '') + ' ' + String(rawStance || '')).trim().toLowerCase();
+  if (/^(approve|agree|support|yes)\b/.test(combined) || /赞成|同意|支持|通过/.test(combined)) return 'approve';
+  if (/^(reject|oppose|disagree|no)\b/.test(combined) || /反对|不同意|否决/.test(combined)) return 'reject';
+  return 'reserve';
+}
+
+export function resolveRoundtableVoteBadges(msg) {
+  const rawVotes = Array.isArray(msg && msg.votes) ? msg.votes : [];
+  const out = [];
+  for (const v of rawVotes) {
+    if (!v || typeof v !== 'object') continue;
+    const choice = normalizeVoteChoice(v.choice || v.ballot || '', v.raw_stance || '');
+    const proposalId = String(v.proposal_id || '').trim();
+    const title = stripRoundtableMachineNoise(v.title || v.proposal_title || '');
+    const reason = stripRoundtableMachineNoise(v.reason || '');
+    let symbol = '−';
+    let shortLabel = '保留';
+    if (choice === 'approve') {
+      symbol = '✓\uFE0E';
+      shortLabel = '赞成';
+    } else if (choice === 'reject') {
+      symbol = '✕\uFE0E';
+      shortLabel = '反对';
+    }
+    out.push({
+      proposalId,
+      title,
+      choice,
+      cls: choice,
+      symbol,
+      shortLabel,
+      label: symbol + ' ' + shortLabel,
+      reason
+    });
+  }
+  return out;
+}
+
+function normalizeTallyEntry(raw, seatsById, seatsByAlias, fallbackTotalVoters = 0) {
+  if (!raw || typeof raw !== 'object') return null;
+  const proposalId = String(raw.proposal_id || raw.proposalId || '').trim();
+  const topic = stripRoundtableMachineNoise(raw.topic || raw.title || proposalId || '表决议案');
+  const rawVoters = Array.isArray(raw.voters) ? raw.voters : (Array.isArray(raw.ballots) ? raw.ballots : []);
+  const voters = rawVoters.map(v => {
+    if (!v || typeof v !== 'object') return null;
+    const sid = String(v.seat_id || v.seatId || '').trim();
+    const seatObj = (sid && seatsById.get(sid)) || (v.alias && seatsByAlias.get(String(v.alias).toLowerCase())) || null;
+    const alias = String(v.alias || (seatObj && seatObj.alias) || sid || '成员').replace(/^@+/, '').trim();
+    const slot = normalizeMorandiSlot(v.color_slot || (seatObj && seatObj.color_slot) || 'slate');
+    const choice = normalizeVoteChoice(v.choice || v.ballot || '', v.raw_stance || '');
+    return {
+      seat_id: sid || (seatObj && seatObj.seat_id) || '',
+      alias,
+      color_slot: slot,
+      choice,
+      reason: stripRoundtableMachineNoise(v.reason || '')
+    };
+  }).filter(Boolean);
+
+  const approveCount = Math.max(0, Math.trunc(Number(
+    raw.approve_count !== undefined ? raw.approve_count : voters.filter(x => x.choice === 'approve').length
+  )));
+  const rejectCount = Math.max(0, Math.trunc(Number(
+    raw.reject_count !== undefined ? raw.reject_count : voters.filter(x => x.choice === 'reject').length
+  )));
+  const reserveCount = Math.max(0, Math.trunc(Number(
+    raw.reserve_count !== undefined
+      ? raw.reserve_count
+      : (raw.abstain_count !== undefined ? raw.abstain_count : voters.filter(x => x.choice === 'reserve').length)
+  )));
+  const votedCount = approveCount + rejectCount + reserveCount;
+  const totalVoters = Math.max(votedCount, Math.trunc(Number(raw.total_voters || fallbackTotalVoters || 0)));
+  const unvotedSeats = Array.isArray(raw.unvoted_seats) ? raw.unvoted_seats.filter(Boolean).map(String) : [];
+  const rawOutcome = String(raw.outcome || '').trim().toLowerCase();
+  let outcome = rawOutcome;
+  if (!outcome) {
+    if (votedCount === 0) outcome = 'voting';
+    else if (rejectCount === 0 && approveCount > totalVoters / 2 && approveCount >= 2) outcome = 'agreed';
+    else if (approveCount === 0 && rejectCount > totalVoters / 2) outcome = 'rejected';
+    else outcome = 'disputed';
+  }
+  const denom = votedCount > 0 ? votedCount : Math.max(1, totalVoters);
+  const approvePct = votedCount > 0 ? Math.round((approveCount / denom) * 1000) / 10 : 0;
+  const reservePct = votedCount > 0 ? Math.round((reserveCount / denom) * 1000) / 10 : 0;
+  const rejectPct = votedCount > 0 ? Math.round((rejectCount / denom) * 1000) / 10 : 0;
+  const positions = Array.isArray(raw.positions) ? raw.positions.filter(Boolean) : [];
+
+  return {
+    proposal_id: proposalId,
+    topic,
+    approve_count: approveCount,
+    reject_count: rejectCount,
+    reserve_count: reserveCount,
+    voted_count: votedCount,
+    total_voters: totalVoters,
+    unvoted_seats: unvotedSeats,
+    outcome,
+    outcome_reason: String(raw.outcome_reason || '').trim().toLowerCase(),
+    decision_prompt: stripRoundtableMachineNoise(raw.decision_prompt || raw.decision_note || ''),
+    voters,
+    positions,
+    approvePct,
+    reservePct,
+    rejectPct
+  };
+}
+
+export function computeLiveRoundtableVoteTallies(rt) {
+  if (!rt || typeof rt !== 'object') {
+    return { isFinal: false, votedSeatCount: 0, totalSeatCount: 0, proposals: [] };
+  }
+  const seats = Array.isArray(rt.seats) ? rt.seats.filter(Boolean) : [];
+  const totalSeatCount = seats.length;
+  const seatsById = new Map();
+  const seatsByAlias = new Map();
+  for (const s of seats) {
+    if (s.seat_id) seatsById.set(String(s.seat_id), s);
+    if (s.alias) seatsByAlias.set(String(s.alias).trim().toLowerCase(), s);
+  }
+
+  const sc = rt.summary_card && typeof rt.summary_card === 'object' ? rt.summary_card : null;
+  if (sc && Array.isArray(sc.vote_tally) && sc.vote_tally.length > 0) {
+    const proposals = sc.vote_tally
+      .map(t => normalizeTallyEntry(t, seatsById, seatsByAlias, totalSeatCount))
+      .filter(Boolean);
+    const votedSeatIds = new Set();
+    for (const p of proposals) {
+      for (const v of p.voters) {
+        if (v.seat_id || v.alias) votedSeatIds.add(v.seat_id || v.alias);
+      }
+    }
+    const maxVoted = proposals.reduce((acc, p) => Math.max(acc, p.voted_count), 0);
+    return {
+      isFinal: true,
+      votedSeatCount: Math.max(votedSeatIds.size, maxVoted),
+      totalSeatCount: Math.max(totalSeatCount, maxVoted),
+      proposals
+    };
+  }
+
+  const propMap = new Map();
+  const propOrder = [];
+  const ensureProp = (pid, title) => {
+    const cleanId = String(pid || '').trim() || ('P' + (propOrder.length + 1));
+    const key = cleanId.toLowerCase();
+    if (!propMap.has(key)) {
+      propMap.set(key, {
+        proposal_id: cleanId,
+        topic: stripRoundtableMachineNoise(title || cleanId),
+        ballotsBySeat: new Map()
+      });
+      propOrder.push(key);
+    } else if (title && propMap.get(key).topic === propMap.get(key).proposal_id) {
+      propMap.get(key).topic = stripRoundtableMachineNoise(title);
+    }
+    return propMap.get(key);
+  };
+
+  for (const vp of (Array.isArray(rt.vote_proposals) ? rt.vote_proposals : [])) {
+    if (!vp) continue;
+    ensureProp(vp.proposal_id || vp.id, vp.title || vp.topic || vp.summary);
+  }
+
+  const msgs = Array.isArray(rt.messages) ? rt.messages : [];
+  const votedSeatsGlobal = new Set();
+  for (const m of msgs) {
+    if (!m) continue;
+    const badges = resolveRoundtableVoteBadges(m);
+    if (badges.length === 0) continue;
+    const seatKey = String(m.seat_id || m.alias || m.msg_id || '').trim();
+    if (seatKey) votedSeatsGlobal.add(seatKey);
+    const seatObj = (m.seat_id && seatsById.get(String(m.seat_id)))
+      || (m.alias && seatsByAlias.get(String(m.alias).toLowerCase()))
+      || null;
+    const alias = String(m.alias || (seatObj && seatObj.alias) || m.seat_id || '成员').replace(/^@+/, '').trim();
+    const colorSlot = normalizeMorandiSlot(m.color_slot || (seatObj && seatObj.color_slot) || 'slate');
+
+    for (const b of badges) {
+      const pid = b.proposalId || (propOrder.length === 1 ? propMap.get(propOrder[0]).proposal_id : (b.title || 'P1'));
+      const prop = ensureProp(pid, b.title || pid);
+      prop.ballotsBySeat.set(seatKey || alias, {
+        seat_id: String(m.seat_id || (seatObj && seatObj.seat_id) || ''),
+        alias,
+        color_slot: colorSlot,
+        choice: b.choice,
+        reason: b.reason
+      });
+    }
+  }
+
+  const proposals = propOrder.map(key => {
+    const p = propMap.get(key);
+    const voters = Array.from(p.ballotsBySeat.values());
+    const votedIds = new Set(voters.map(v => String(v.seat_id || v.alias).toLowerCase()));
+    const unvotedSeats = seats
+      .filter(s => {
+        const sid = String(s.seat_id || '').toLowerCase();
+        const sal = String(s.alias || '').toLowerCase();
+        return !(sid && votedIds.has(sid)) && !(sal && votedIds.has(sal));
+      })
+      .map(s => String(s.alias || s.short_code || s.seat_id || ''));
+    const status = String(rt.status || 'RUNNING').toUpperCase();
+    return normalizeTallyEntry({
+      proposal_id: p.proposal_id,
+      topic: p.topic,
+      voters,
+      total_voters: totalSeatCount,
+      unvoted_seats: unvotedSeats,
+      outcome: status === 'RUNNING' ? 'voting' : ''
+    }, seatsById, seatsByAlias, totalSeatCount);
+  }).filter(Boolean);
+
+  return {
+    isFinal: String(rt.status || '').toUpperCase() === 'DONE',
+    votedSeatCount: votedSeatsGlobal.size,
+    totalSeatCount,
+    proposals
+  };
+}
+
+function renderVoterMiniAvatarsHtml(voters) {
+  if (!Array.isArray(voters) || voters.length === 0) return '';
+  return '<span class="rt-vote-avatars">' + voters.map(v => {
+    const slot = normalizeMorandiSlot(v.color_slot);
+    const ch = getSeatInitialChar(v.alias, '', v.seat_id);
+    return '<span class="rt-avatar xs role-color-' + slot + '" title="' + escapeHtml('@' + v.alias + (v.reason ? ('：' + v.reason) : ''))
+      + '" aria-label="' + escapeHtml('@' + v.alias) + '">' + escapeHtml(ch) + '</span>';
+  }).join('') + '</span>';
+}
+
+export function renderRoundtableVoteTallyHtml(tallyInput) {
+  if (!tallyInput) return '';
+  let proposals = [];
+  let isFinal = false;
+  let votedSeatCount = 0;
+  let totalSeatCount = 0;
+
+  if (Array.isArray(tallyInput)) {
+    proposals = tallyInput.map(t => normalizeTallyEntry(t, new Map(), new Map())).filter(Boolean);
+    isFinal = proposals.some(p => p.outcome && p.outcome !== 'voting');
+  } else if (Array.isArray(tallyInput.proposals)) {
+    proposals = tallyInput.proposals.map(t => normalizeTallyEntry(t, new Map(), new Map())).filter(Boolean);
+    isFinal = Boolean(tallyInput.isFinal);
+    votedSeatCount = Math.max(0, Math.trunc(Number(tallyInput.votedSeatCount || 0)));
+    totalSeatCount = Math.max(0, Math.trunc(Number(tallyInput.totalSeatCount || 0)));
+  } else if (typeof tallyInput === 'object') {
+    const single = normalizeTallyEntry(tallyInput, new Map(), new Map());
+    if (single) {
+      proposals = [single];
+      isFinal = Boolean(single.outcome && single.outcome !== 'voting');
+      votedSeatCount = single.voted_count;
+      totalSeatCount = single.total_voters;
+    }
+  }
+  if (proposals.length === 0) return '';
+
+  const rowsHtml = proposals.map(p => {
+    const segs = [];
+    if (p.approve_count > 0) {
+      segs.push({ cls: 'approve', pct: p.approvePct, label: '赞成 ' + p.approve_count + ' 票' });
+    }
+    if (p.reserve_count > 0) {
+      segs.push({ cls: 'reserve', pct: p.reservePct, label: '保留 ' + p.reserve_count + ' 票' });
+    }
+    if (p.reject_count > 0) {
+      segs.push({ cls: 'reject', pct: p.rejectPct, label: '反对 ' + p.reject_count + ' 票' });
+    }
+
+    // Insert explicit 2px gap spacer between adjacent non-zero segments for color-blind accessibility.
+    let barInnerHtml = '';
+    if (segs.length === 0) {
+      barInnerHtml = '<span class="rt-vote-seg is-empty" style="flex:1 1 100%" title="等待成员亮票"></span>';
+    } else {
+      barInnerHtml = segs.map((seg, idx) => {
+        const piece = '<span class="rt-vote-seg tone-' + seg.cls + '" style="flex:' + seg.pct + ' 1 0%" title="'
+          + escapeHtml(seg.label) + '" aria-label="' + escapeHtml(seg.label) + '"></span>';
+        if (idx > 0) {
+          return '<span class="rt-vote-bar-gap" style="width:2px" aria-hidden="true"></span>' + piece;
+        }
+        return piece;
+      }).join('');
+    }
+
+    const approveVoters = p.voters.filter(v => v.choice === 'approve');
+    const reserveVoters = p.voters.filter(v => v.choice === 'reserve');
+    const rejectVoters = p.voters.filter(v => v.choice === 'reject');
+
+    const outcomeLabelMap = {
+      agreed: '达成一致',
+      disputed: '争议待拍板',
+      rejected: '未通过',
+      voting: '亮票中'
+    };
+    const outcomeText = outcomeLabelMap[p.outcome] || '表决中';
+    const propPrefix = p.proposal_id ? (p.proposal_id + ' · ') : '';
+
+    return '<div class="rt-vote-tally-item outcome-' + escapeHtml(p.outcome)
+      + '" data-proposal-id="' + escapeHtml(p.proposal_id) + '">'
+      + '<div class="rt-vote-tally-head">'
+      + '<span class="rt-vote-tally-topic">' + escapeHtml(propPrefix + p.topic) + '</span>'
+      + '<span class="rt-vote-outcome-pill outcome-' + escapeHtml(p.outcome) + '">' + escapeHtml(outcomeText) + '</span>'
+      + '</div>'
+      + '<div class="rt-vote-bar" data-has-gap="' + (segs.length > 1 ? '1' : '0')
+      + '" role="img" aria-label="' + escapeHtml('赞成 ' + p.approve_count + ' 票，保留 ' + p.reserve_count + ' 票，反对 ' + p.reject_count + ' 票') + '">'
+      + barInnerHtml
+      + '</div>'
+      + '<div class="rt-vote-counts-row">'
+      + '<span class="rt-vote-cnt tone-approve tabular">✓\uFE0E 赞成 ' + p.approve_count + ' 票' + renderVoterMiniAvatarsHtml(approveVoters) + '</span>'
+      + '<span class="rt-vote-cnt tone-reserve tabular">− 保留 ' + p.reserve_count + ' 票' + renderVoterMiniAvatarsHtml(reserveVoters) + '</span>'
+      + '<span class="rt-vote-cnt tone-reject tabular">✕\uFE0E 反对 ' + p.reject_count + ' 票' + renderVoterMiniAvatarsHtml(rejectVoters) + '</span>'
+      + '</div>'
+      + (p.unvoted_seats.length > 0 && !isFinal
+        ? '<div class="rt-vote-unvoted">待亮票：' + escapeHtml(p.unvoted_seats.map(a => '@' + a.replace(/^@+/, '')).join('、')) + '</div>'
+        : '')
+      + '</div>';
+  }).join('');
+
+  const headMeta = totalSeatCount > 0
+    ? (votedSeatCount + '/' + totalSeatCount + ' 已亮票' + (isFinal ? ' · 已定稿' : ' · 实时统计'))
+    : (isFinal ? '已定稿' : '实时统计');
+
+  return '<section class="rt-vote-tally-card" aria-label="第 3 轮投票表决明细">'
+    + '<div class="rt-vote-tally-card-head">'
+    + '<span class="rt-vote-tally-card-title">第 3 轮投票表决明细</span>'
+    + '<span class="rt-vote-tally-card-meta tabular">' + escapeHtml(headMeta) + '</span>'
+    + '</div>'
+    + '<div class="rt-vote-tally-list">' + rowsHtml + '</div>'
+    + '</section>';
+}
+
 function getRoundtableSummaryDecisions(card) {
   if (!card || typeof card !== 'object') return [];
   if (Array.isArray(card.decisions_needed) && card.decisions_needed.length > 0) {
@@ -1576,20 +2808,106 @@ function mergeRoundtableSummaryDisagreements(dissents = [], divergences = []) {
   return Array.from(groups.values()).filter(g => g.rows.length > 0 || g.point);
 }
 
+export function buildRoundtableConclusionPartition(rt) {
+  const card = (rt && rt.summary_card && typeof rt.summary_card === 'object') ? rt.summary_card : null;
+  if (!card) {
+    return {
+      hasVotePartition: false,
+      voteTally: [],
+      agreedItems: [],
+      disputedItems: [],
+      rejectedItems: [],
+      consensus: [],
+      mergedDisagreements: [],
+      decisions: [],
+      nextAction: '',
+      generatedBy: ''
+    };
+  }
+  const seats = Array.isArray(rt.seats) ? rt.seats.filter(Boolean) : [];
+  const seatsById = new Map();
+  const seatsByAlias = new Map();
+  for (const s of seats) {
+    if (s.seat_id) seatsById.set(String(s.seat_id), s);
+    if (s.alias) seatsByAlias.set(String(s.alias).trim().toLowerCase(), s);
+  }
+  const normList = arr => (Array.isArray(arr) ? arr.map(x => normalizeTallyEntry(x, seatsById, seatsByAlias, seats.length)).filter(Boolean) : []);
+  const voteTally = normList(card.vote_tally);
+  let agreedItems = normList(card.agreed_items);
+  let disputedItems = normList(card.disputed_items);
+  let rejectedItems = normList(card.rejected_items);
+
+  if (voteTally.length > 0 && agreedItems.length === 0 && disputedItems.length === 0 && rejectedItems.length === 0) {
+    agreedItems = voteTally.filter(x => x.outcome === 'agreed');
+    disputedItems = voteTally.filter(x => x.outcome === 'disputed');
+    rejectedItems = voteTally.filter(x => x.outcome === 'rejected');
+  }
+
+  const hasVotePartition = agreedItems.length > 0 || disputedItems.length > 0 || rejectedItems.length > 0 || voteTally.length > 0;
+
+  const enrichDisputed = item => {
+    const targetAliases = [];
+    const seen = new Set();
+    const pushAlias = raw => {
+      const a = String(raw || '').replace(/^@+/, '').trim();
+      if (!a || seen.has(a.toLowerCase())) return;
+      seen.add(a.toLowerCase());
+      targetAliases.push(a);
+    };
+    for (const v of item.voters) {
+      if (v.choice === 'reject' || v.choice === 'reserve') pushAlias(v.alias);
+    }
+    if (targetAliases.length === 0) {
+      for (const v of item.voters) pushAlias(v.alias);
+    }
+    const reasonLabel = item.outcome_reason === 'insufficient_votes'
+      ? '赞成票不足过半'
+      : (item.outcome_reason === 'has_rejection' ? '存在反对意见' : '存在分歧');
+    return {
+      ...item,
+      reasonLabel,
+      suggestedTargetAliases: targetAliases
+    };
+  };
+
+  const consensus = Array.isArray(card.consensus) ? card.consensus.filter(Boolean).map(x => stripRoundtableMachineNoise(x)) : [];
+  const dissents = Array.isArray(card.dissents) ? card.dissents.filter(Boolean) : [];
+  const divergences = Array.isArray(card.divergences) ? card.divergences.filter(Boolean) : [];
+  const mergedDisagreements = mergeRoundtableSummaryDisagreements(dissents, divergences);
+  const decisions = getRoundtableSummaryDecisions(card).map(x => stripRoundtableMachineNoise(x));
+  const nextAction = stripRoundtableMachineNoise(card.recommended_next_action || '');
+
+  return {
+    hasVotePartition,
+    voteTally,
+    agreedItems: agreedItems.map(item => ({
+      ...item,
+      ratioLabel: item.total_voters > 0
+        ? (item.approve_count === item.total_voters
+          ? (item.approve_count + '/' + item.total_voters + ' 全票通过')
+          : (item.approve_count + '/' + item.total_voters + ' 赞成'))
+        : ('赞成 ' + item.approve_count + ' 票')
+    })),
+    disputedItems: disputedItems.map(enrichDisputed),
+    rejectedItems,
+    consensus,
+    mergedDisagreements,
+    decisions,
+    nextAction,
+    generatedBy: String(card.generated_by || '').trim()
+  };
+}
+
 export function renderRoundtableSummaryCardHtml(rt, { isRemoteWeb = false } = {}) {
   if (!rt || !rt.summary_card || typeof rt.summary_card !== 'object') return '';
-  const card = rt.summary_card;
-  const consensus = Array.isArray(card.consensus) ? card.consensus.filter(Boolean) : [];
-  const divergences = Array.isArray(card.divergences) ? card.divergences.filter(Boolean) : [];
-  const dissents = Array.isArray(card.dissents) ? card.dissents.filter(Boolean) : [];
-  const decisions = getRoundtableSummaryDecisions(card);
-  const nextAct = String(card.recommended_next_action || '').trim();
-  const genBy = String(card.generated_by || '').trim();
+  const partition = buildRoundtableConclusionPartition(rt);
+  const genBy = partition.generatedBy;
   const fallbackTag = genBy === 'rule_fallback'
     ? '规则要点提取'
-    : (genBy === 'markdown_fallback' ? '结构化提取' : '');
+    : (genBy === 'markdown_fallback' ? '结构化提取' : (genBy === 'vote_tally' ? '投票定稿' : ''));
   const curRound = Math.max(1, Number(rt.current_round || 1));
   const seatCnt = Array.isArray(rt.seats) ? rt.seats.length : 0;
+  const endHm = formatRoundtableShortHM(rt.updated_at_ms);
   const guard = getRoundtableInterjectGuard(rt, { isRemoteWeb });
   const canDiscussDivergence = !isRemoteWeb
     && !guard.limitReached
@@ -1598,62 +2916,170 @@ export function renderRoundtableSummaryCardHtml(rt, { isRemoteWeb = false } = {}
 
   let bodyHtml = '';
 
-  // Segment 1: Consensus
-  if (consensus.length > 0) {
-    bodyHtml += '<section class="rt-sum-section is-consensus">'
-      + '<div class="rt-sum-sec-pill consensus">1. 达成共识（统一结论）</div>'
-      + '<ul class="rt-sum-list">' + consensus.map(x => '<li>' + escapeHtml(String(x)) + '</li>').join('') + '</ul>'
-      + '</section>';
-  }
+  if (partition.hasVotePartition) {
+    // v3 Vote-driven Conclusion Card: Strong separation between Agreed vs Disputed (needs user decision) vs Rejected
+    if (partition.agreedItems.length > 0 || partition.consensus.length > 0) {
+      const agreedRows = partition.agreedItems.length > 0
+        ? partition.agreedItems.map((item, idx) =>
+          '<li class="rt-agreed-item">'
+          + '<span class="rt-agreed-num tabular">' + (idx + 1) + '.</span>'
+          + '<span class="rt-agreed-text">' + escapeHtml(item.topic) + '</span>'
+          + '<span class="rt-agreed-ratio tabular">' + escapeHtml(item.ratioLabel) + '</span>'
+          + '</li>'
+        ).join('')
+        : partition.consensus.map((c, idx) =>
+          '<li class="rt-agreed-item">'
+          + '<span class="rt-agreed-num tabular">' + (idx + 1) + '.</span>'
+          + '<span class="rt-agreed-text">' + escapeHtml(c) + '</span>'
+          + '</li>'
+        ).join('');
+      const headRatio = partition.agreedItems.length > 0
+        ? (partition.agreedItems.length + ' 项达成一致')
+        : (partition.consensus.length + ' 项共识');
+      bodyHtml += '<section class="rt-sum-section is-consensus is-agreed">'
+        + '<div class="rt-sum-sec-head">'
+        + '<span class="rt-sum-sec-pill consensus">✓\uFE0E 达成一致（可直接执行）</span>'
+        + '<span class="rt-sum-sec-meta tabular">' + escapeHtml(headRatio) + '</span>'
+        + '</div>'
+        + '<ol class="rt-agreed-list">' + agreedRows + '</ol>'
+        + '</section>';
+    }
 
-  // Segment 2: Dissents + Divergences (tuple-deduplicated by point+seat+stance/reason; never swallows same-point peers)
-  const mergedGroups = mergeRoundtableSummaryDisagreements(dissents, divergences);
-  if (mergedGroups.length > 0) {
-    const dissentCardsHtml = mergedGroups.map(g => {
-      const rowsHtml = g.rows.map(row => {
-        const dispSeat = row.seat ? (row.seat.startsWith('@') ? row.seat : ('@' + row.seat)) : '@成员';
-        const initial = getSeatInitialChar(row.seat, '', '');
-        const badgeText = row.isDissent ? (dispSeat + ' · 保留意见') : dispSeat;
-        return '<div class="rt-div-pos">'
-          + '<span class="rt-avatar xs role-color-' + row.slot + '" aria-hidden="true">' + escapeHtml(initial) + '</span>'
-          + '<span class="rt-div-seat role-color-' + row.slot + '">' + escapeHtml(badgeText) + '</span>'
-          + '<span class="rt-div-stance">' + escapeHtml(row.text) + '</span>'
+    if (partition.disputedItems.length > 0) {
+      const dispCards = partition.disputedItems.map(item => {
+        const votePill = '赞成 ' + item.approve_count + ' · 反对 ' + item.reject_count + ' · 保留 ' + item.reserve_count;
+        const posRows = (item.voters.length > 0
+          ? item.voters.map(v => {
+            const chLabel = v.choice === 'approve' ? '赞成' : (v.choice === 'reject' ? '反对' : '保留');
+            const initial = getSeatInitialChar(v.alias, '', v.seat_id);
+            return '<div class="rt-div-pos">'
+              + '<span class="rt-avatar xs role-color-' + v.color_slot + '" aria-hidden="true">' + escapeHtml(initial) + '</span>'
+              + '<span class="rt-div-seat role-color-' + v.color_slot + '">@' + escapeHtml(v.alias) + '</span>'
+              + '<span class="rt-vote-mini-tag tone-' + escapeHtml(v.choice) + '">' + escapeHtml(chLabel) + '</span>'
+              + '<span class="rt-div-stance">' + escapeHtml(v.reason || ('投了' + chLabel + '票')) + '</span>'
+              + '</div>';
+          })
+          : item.positions.map(p => {
+            const slot = normalizeMorandiSlot(p.color_slot);
+            const seatStr = String(p.seat || '成员').replace(/^@+/, '');
+            return '<div class="rt-div-pos">'
+              + '<span class="rt-avatar xs role-color-' + slot + '" aria-hidden="true">' + escapeHtml(getSeatInitialChar(seatStr, '', '')) + '</span>'
+              + '<span class="rt-div-seat role-color-' + slot + '">@' + escapeHtml(seatStr) + '</span>'
+              + '<span class="rt-div-stance">' + escapeHtml(String(p.stance || '')) + '</span>'
+              + '</div>';
+          })
+        ).join('');
+
+        const targetsAttr = item.suggestedTargetAliases.join(',');
+        const decisionBtns = !isRemoteWeb
+          ? '<div class="rt-disputed-actions">'
+            + '<button type="button" class="rt-decision-btn is-adopt" data-rt-decision-act="adopt" data-proposal-id="'
+            + escapeHtml(item.proposal_id) + '" data-proposal-topic="' + escapeHtml(item.topic) + '">采纳多数意见</button>'
+            + (canDiscussDivergence
+              ? '<button type="button" class="rt-decision-btn is-followup" data-rt-decision-act="followup" data-proposal-id="'
+                + escapeHtml(item.proposal_id) + '" data-proposal-topic="' + escapeHtml(item.topic)
+                + '" data-target-aliases="' + escapeHtml(targetsAttr) + '">点名追问分歧</button>'
+              : '')
+            + '<button type="button" class="rt-decision-btn is-reject" data-rt-decision-act="reject" data-proposal-id="'
+            + escapeHtml(item.proposal_id) + '" data-proposal-topic="' + escapeHtml(item.topic) + '">否决此项</button>'
+            + '</div>'
+          : '';
+
+        return '<div class="rt-disputed-card" data-proposal-id="' + escapeHtml(item.proposal_id) + '">'
+          + '<div class="rt-disputed-head">'
+          + '<span class="rt-disputed-topic">' + escapeHtml(item.topic) + '</span>'
+          + '<span class="rt-disputed-tally tabular">' + escapeHtml(votePill) + '</span>'
+          + '</div>'
+          + '<div class="rt-disputed-reason-bar">' + escapeHtml(item.reasonLabel) + (item.decision_prompt ? (' · ' + escapeHtml(item.decision_prompt)) : '') + '</div>'
+          + '<div class="rt-disputed-positions">' + posRows + '</div>'
+          + decisionBtns
           + '</div>';
       }).join('');
-      return '<div class="rt-div-item">'
-        + (g.point ? '<div class="rt-div-point">' + escapeHtml(g.point) + '</div>' : '')
-        + rowsHtml
-        + '</div>';
-    });
-    bodyHtml += '<section class="rt-sum-section is-divergence">'
-      + '<div class="rt-sum-sec-pill divergence">2. 保留意见与分歧</div>'
-      + '<div class="rt-div-list">' + dissentCardsHtml.join('') + '</div>'
-      + '</section>';
+
+      bodyHtml += '<section class="rt-sum-section is-divergence is-disputed">'
+        + '<div class="rt-sum-sec-head">'
+        + '<span class="rt-sum-sec-pill divergence">争议保留 · 待你拍板</span>'
+        + '<span class="rt-sum-sec-meta tabular">' + partition.disputedItems.length + ' 项待定</span>'
+        + '</div>'
+        + '<div class="rt-disputed-list">' + dispCards + '</div>'
+        + '</section>';
+    }
+
+    if (partition.rejectedItems.length > 0) {
+      const rejRows = partition.rejectedItems.map(item =>
+        '<li class="rt-rejected-item">'
+        + '<span class="rt-rejected-topic">' + escapeHtml(item.topic) + '</span>'
+        + '<span class="rt-rejected-meta tabular">反对 ' + item.reject_count + '/' + item.total_voters + '</span>'
+        + '</li>'
+      ).join('');
+      bodyHtml += '<section class="rt-sum-section is-rejected">'
+        + '<div class="rt-sum-sec-pill rejected">✕\uFE0E 未通过项</div>'
+        + '<ul class="rt-rejected-list">' + rejRows + '</ul>'
+        + '</section>';
+    }
+
+    if (partition.nextAction) {
+      bodyHtml += '<div class="rt-next-action"><strong>推荐行动：</strong>' + escapeHtml(partition.nextAction) + '</div>';
+    }
+  } else {
+    // Legacy v2 or 0-vote fallback three-segment conclusion card (never renders empty card)
+    if (partition.consensus.length > 0) {
+      bodyHtml += '<section class="rt-sum-section is-consensus">'
+        + '<div class="rt-sum-sec-pill consensus">1. 达成共识（统一结论）</div>'
+        + '<ul class="rt-sum-list">' + partition.consensus.map(x => '<li>' + escapeHtml(String(x)) + '</li>').join('') + '</ul>'
+        + '</section>';
+    }
+    if (partition.mergedDisagreements.length > 0) {
+      const dissentCardsHtml = partition.mergedDisagreements.map(g => {
+        const rowsHtml = g.rows.map(row => {
+          const dispSeat = row.seat ? (row.seat.startsWith('@') ? row.seat : ('@' + row.seat)) : '@成员';
+          const initial = getSeatInitialChar(row.seat, '', '');
+          const badgeText = row.isDissent ? (dispSeat + ' · 保留意见') : dispSeat;
+          return '<div class="rt-div-pos">'
+            + '<span class="rt-avatar xs role-color-' + row.slot + '" aria-hidden="true">' + escapeHtml(initial) + '</span>'
+            + '<span class="rt-div-seat role-color-' + row.slot + '">' + escapeHtml(badgeText) + '</span>'
+            + '<span class="rt-div-stance">' + escapeHtml(row.text) + '</span>'
+            + '</div>';
+        }).join('');
+        return '<div class="rt-div-item">'
+          + (g.point ? '<div class="rt-div-point">' + escapeHtml(g.point) + '</div>' : '')
+          + rowsHtml
+          + '</div>';
+      });
+      bodyHtml += '<section class="rt-sum-section is-divergence">'
+        + '<div class="rt-sum-sec-pill divergence">2. 保留意见与分歧</div>'
+        + '<div class="rt-div-list">' + dissentCardsHtml.join('') + '</div>'
+        + '</section>';
+    }
+    if (partition.decisions.length > 0 || partition.nextAction) {
+      bodyHtml += '<section class="rt-sum-section is-decision">'
+        + '<div class="rt-sum-sec-pill decision">3. 待你决策</div>'
+        + '<div class="rt-sum-decision-box">'
+        + (partition.decisions.length > 0
+          ? '<ol class="rt-sum-ol">' + partition.decisions.map(d => '<li>' + escapeHtml(String(d)) + '</li>').join('') + '</ol>'
+          : '')
+        + (partition.nextAction
+          ? '<div class="rt-next-action"><strong>推荐行动：</strong>' + escapeHtml(partition.nextAction) + '</div>'
+          : '')
+        + '</div>'
+        + '</section>';
+    }
   }
 
-  // Segment 3: Decisions Needed
-  if (decisions.length > 0 || nextAct) {
-    bodyHtml += '<section class="rt-sum-section is-decision">'
-      + '<div class="rt-sum-sec-pill decision">3. 待你决策</div>'
-      + '<div class="rt-sum-decision-box">'
-      + (decisions.length > 0
-        ? '<ol class="rt-sum-ol">' + decisions.map(d => '<li>' + escapeHtml(String(d)) + '</li>').join('') + '</ol>'
-        : '')
-      + (nextAct
-        ? '<div class="rt-next-action"><strong>推荐行动：</strong>' + escapeHtml(nextAct) + '</div>'
-        : '')
-      + '</div>'
-      + '</section>';
-  }
+  const metaSummaryText = '共 ' + curRound + ' 轮 · ' + seatCnt + ' 位成员' + (endHm ? (' · ' + endHm) : '');
+  const copyMinutesBtn = isRoundtableV3(rt)
+    ? '<button type="button" class="btn-secondary rt-foot-btn rt-copy-btn" data-rt-act="copy-full-minutes">'
+      + W3_SVG_ROUNDTABLE_COPY + '<span>复制完整纪要</span></button>'
+    : '';
 
   return '<div class="rt-phase-divider"><span>已生成圆桌讨论结论</span></div>'
-    + '<section class="rt-summary-card" data-rt-id="' + escapeHtml(rt.roundtable_id || '') + '" aria-label="圆桌讨论结论">'
+    + '<section class="rt-summary-card" data-rt-id="' + escapeHtml(rt.roundtable_id || '') + '" aria-label="圆桌会议结论">'
     + '<div class="rt-summary-head">'
     + '<span class="rt-summary-title">' + W3_SVG_ROUNDTABLE
-    + '<span>圆桌讨论结论</span></span>'
+    + '<span>' + (partition.hasVotePartition ? '圆桌会议结论' : '圆桌讨论结论') + '</span></span>'
     + '<span class="rt-summary-meta-right">'
     + (fallbackTag ? '<span class="rt-fallback-tag">' + escapeHtml(fallbackTag) + '</span>' : '')
-    + '<span class="rt-summary-meta tabular">共 ' + curRound + ' 轮 · ' + seatCnt + ' 位成员</span>'
+    + '<span class="rt-summary-meta tabular">' + escapeHtml(metaSummaryText) + '</span>'
     + '</span>'
     + '</div>'
     + '<div class="rt-summary-body">' + bodyHtml + '</div>'
@@ -1662,6 +3088,7 @@ export function renderRoundtableSummaryCardHtml(rt, { isRemoteWeb = false } = {}
       ? '<button type="button" class="btn-secondary rt-foot-btn" data-rt-act="discuss-divergence">就分歧再聊一轮</button>'
       : '')
     + '<button type="button" class="btn-primary rt-foot-btn" data-rt-act="adopt-summary">采纳共识并执行</button>'
+    + copyMinutesBtn
     + '<button type="button" class="btn-secondary rt-foot-btn rt-copy-btn" data-rt-act="copy-summary">'
     + W3_SVG_ROUNDTABLE_COPY + '<span>复制结论</span></button>'
     + '</div>'
@@ -1670,39 +3097,70 @@ export function renderRoundtableSummaryCardHtml(rt, { isRemoteWeb = false } = {}
 
 export function buildRoundtableAdoptDraft(rt) {
   if (!rt || !rt.summary_card) return '';
-  const card = rt.summary_card;
+  const partition = buildRoundtableConclusionPartition(rt);
   const lines = [];
-  if (rt.topic) lines.push('【圆桌共识结论】' + String(rt.topic).trim());
-  const consensus = Array.isArray(card.consensus) ? card.consensus.filter(Boolean) : [];
-  if (consensus.length > 0) {
+  const cleanTopic = stripRoundtableMachineNoise(rt.topic || '');
+  if (cleanTopic) lines.push('【圆桌共识结论】' + cleanTopic);
+  const agreedTexts = partition.agreedItems.length > 0
+    ? partition.agreedItems.map(x => x.topic + '（' + x.ratioLabel + '）')
+    : partition.consensus;
+  if (agreedTexts.length > 0) {
     lines.push('达成共识：');
-    consensus.forEach((c, idx) => lines.push((idx + 1) + '. ' + String(c).trim()));
+    agreedTexts.forEach((c, idx) => lines.push((idx + 1) + '. ' + String(c).trim()));
   }
-  const nextAct = String(card.recommended_next_action || '').trim();
-  if (nextAct) {
-    lines.push('下一步行动：' + nextAct);
+  if (partition.nextAction) {
+    lines.push('下一步行动：' + partition.nextAction);
   }
   return lines.join('\n').trim();
 }
 
 export function buildRoundtableSummaryMarkdown(rt) {
   if (!rt || !rt.summary_card) return '';
-  const card = rt.summary_card;
+  const partition = buildRoundtableConclusionPartition(rt);
   const lines = [];
-  lines.push('# 圆桌讨论结论：' + String(rt.topic || rt.roundtable_id || '圆桌讨论').trim());
+  const cleanTopic = stripRoundtableMachineNoise(rt.topic || '') || '圆桌讨论';
+  lines.push('# 圆桌讨论结论：' + cleanTopic);
   lines.push('');
-  const consensus = Array.isArray(card.consensus) ? card.consensus.filter(Boolean) : [];
-  if (consensus.length > 0) {
+  if (partition.hasVotePartition) {
+    if (partition.agreedItems.length > 0) {
+      lines.push('## 1. 达成一致（可直接执行）');
+      partition.agreedItems.forEach((item, idx) => {
+        lines.push((idx + 1) + '. ' + item.topic + '（' + item.ratioLabel + '）');
+      });
+      lines.push('');
+    }
+    if (partition.disputedItems.length > 0) {
+      lines.push('## 2. 争议保留 · 待你拍板');
+      for (const item of partition.disputedItems) {
+        lines.push('- **' + item.topic + '**（赞成 ' + item.approve_count + ' · 反对 ' + item.reject_count + ' · 保留 ' + item.reserve_count + '）');
+        for (const v of item.voters) {
+          const ch = v.choice === 'approve' ? '赞成' : (v.choice === 'reject' ? '反对' : '保留');
+          lines.push('  - @' + v.alias + '（' + ch + '）：' + (v.reason || ch));
+        }
+        if (item.decision_prompt) lines.push('  - 待拍板：' + item.decision_prompt);
+      }
+      lines.push('');
+    }
+    if (partition.rejectedItems.length > 0) {
+      lines.push('## 3. 未通过项');
+      partition.rejectedItems.forEach((item, idx) => {
+        lines.push((idx + 1) + '. ' + item.topic + '（反对 ' + item.reject_count + '/' + item.total_voters + '）');
+      });
+      lines.push('');
+    }
+    if (partition.nextAction) {
+      lines.push('- **推荐行动**：' + partition.nextAction);
+    }
+    return lines.join('\n').trim();
+  }
+  if (partition.consensus.length > 0) {
     lines.push('## 1. 达成共识（统一结论）');
-    consensus.forEach((c, idx) => lines.push((idx + 1) + '. ' + String(c).trim()));
+    partition.consensus.forEach((c, idx) => lines.push((idx + 1) + '. ' + String(c).trim()));
     lines.push('');
   }
-  const dissents = Array.isArray(card.dissents) ? card.dissents.filter(Boolean) : [];
-  const divergences = Array.isArray(card.divergences) ? card.divergences.filter(Boolean) : [];
-  const mergedGroups = mergeRoundtableSummaryDisagreements(dissents, divergences);
-  if (mergedGroups.length > 0) {
+  if (partition.mergedDisagreements.length > 0) {
     lines.push('## 2. 保留意见与分歧');
-    for (const g of mergedGroups) {
+    for (const g of partition.mergedDisagreements) {
       if (g.point) lines.push('- **' + g.point + '**');
       for (const row of g.rows) {
         const disp = row.seat ? (row.seat.startsWith('@') ? row.seat : ('@' + row.seat)) : '@成员';
@@ -1711,13 +3169,138 @@ export function buildRoundtableSummaryMarkdown(rt) {
     }
     lines.push('');
   }
-  const decisions = getRoundtableSummaryDecisions(card);
-  const nextAct = String(card.recommended_next_action || '').trim();
-  if (decisions.length > 0 || nextAct) {
+  if (partition.decisions.length > 0 || partition.nextAction) {
     lines.push('## 3. 待你决策');
-    decisions.forEach((d, idx) => lines.push((idx + 1) + '. ' + String(d).trim()));
-    if (nextAct) lines.push('- **推荐行动**：' + nextAct);
+    partition.decisions.forEach((d, idx) => lines.push((idx + 1) + '. ' + String(d).trim()));
+    if (partition.nextAction) lines.push('- **推荐行动**：' + partition.nextAction);
   }
+  return lines.join('\n').trim();
+}
+
+export function buildRoundtableFullMinutesMarkdown(rt) {
+  if (!rt || typeof rt !== 'object') return '';
+  const cleanTopic = stripRoundtableMachineNoise(rt.topic || '') || '多模型圆桌会议';
+  const modeLabel = rt.mode === 'brainstorm' ? '头脑风暴' : '只读评审';
+  const seats = Array.isArray(rt.seats) ? rt.seats.filter(Boolean) : [];
+  const msgs = Array.isArray(rt.messages) ? rt.messages.filter(Boolean) : [];
+  const curRound = Math.max(1, Number(rt.current_round || 1));
+  const startClock = formatRoundtableSpeakClock(rt.created_at_ms, { includeDateIfCrossDay: false });
+  const endClock = formatRoundtableSpeakClock(rt.updated_at_ms, { includeDateIfCrossDay: false });
+
+  const lines = [];
+  lines.push('# 圆桌会议纪要：' + cleanTopic);
+  lines.push('');
+  const metaItems = [
+    '模式：' + modeLabel,
+    '共 ' + curRound + ' 轮',
+    '参会成员：' + (seats.length > 0
+      ? seats.map(s => '@' + (s.alias || s.short_code || s.seat_id) + (s.role_badge && s.role_badge !== s.alias ? ('（' + s.role_badge + '）') : '')).join('、')
+      : '无')
+  ];
+  if (startClock) {
+    metaItems.push('时间：' + startClock + (endClock && endClock !== startClock ? (' – ' + endClock) : ''));
+  }
+  lines.push('> ' + metaItems.join(' ｜ '));
+  lines.push('');
+
+  const roundHeading = r => {
+    if (r === 1) return '## 第 1 轮 · 独立观点';
+    if (r === 2) return '## 第 2 轮 · 互评表态';
+    if (r === 3 && isRoundtableV3(rt)) return '## 第 3 轮 · 正式投票表决';
+    return '## 第 ' + r + ' 轮 · 追问续聊';
+  };
+
+  let lastRound = 0;
+  for (const m of msgs) {
+    const kind = String(m.kind || 'opinion').toLowerCase();
+    if (kind === 'topic') continue;
+    if (kind === 'summary') continue;
+    const r = Math.max(1, Number(m.round || 1));
+    if (r !== lastRound && kind !== 'system') {
+      lastRound = r;
+      lines.push(roundHeading(r));
+      lines.push('');
+    }
+    const clock = formatRoundtableSpeakClock(m.spoken_at_ms || m.created_at_ms, { includeDateIfCrossDay: false });
+    if (kind === 'system') {
+      const cleanSys = stripRoundtableMachineNoise(m.content || '');
+      if (cleanSys) lines.push('- *系统记录' + (clock ? (' [' + clock + ']') : '') + '*：' + cleanSys);
+      lines.push('');
+      continue;
+    }
+    if (kind === 'user_interject' || kind === 'user') {
+      const cleanUser = stripRoundtableMachineNoise(m.content || '');
+      lines.push('### 主持人插话' + (clock ? (' · ' + clock) : ''));
+      lines.push('');
+      lines.push(cleanUser);
+      lines.push('');
+      continue;
+    }
+
+    const orderStr = formatRoundtableSpeakOrder(m.speak_order);
+    const thinkStr = formatRoundtableThinkingSec(m.thinking_duration_ms);
+    const speaker = m.alias ? ('@' + m.alias) : (m.role_badge || m.seat_id || '席位');
+    const rolePart = (m.role_badge && m.alias && m.role_badge !== m.alias) ? ('（' + m.role_badge + '）') : '';
+    const headParts = [
+      (orderStr ? (orderStr + ' ') : '') + speaker + rolePart,
+      clock,
+      thinkStr
+    ].filter(Boolean);
+    lines.push('### ' + headParts.join(' · '));
+    lines.push('');
+
+    if (kind === 'vote' || (Array.isArray(m.votes) && m.votes.length > 0)) {
+      const votes = resolveRoundtableVoteBadges(m);
+      for (const v of votes) {
+        const titlePart = v.title ? (v.title + '：') : (v.proposalId ? (v.proposalId + '：') : '');
+        lines.push('- **' + v.shortLabel + '** · ' + titlePart + (v.reason || v.shortLabel));
+      }
+      lines.push('');
+    } else if (kind === 'rebuttal' || (Array.isArray(m.stances) && m.stances.length > 0) || m.final_thought || m.final_view) {
+      const r2 = resolveRoundtableR2Meta(m, rt);
+      if (r2.stances.length > 0) {
+        for (const st of r2.stances) {
+          lines.push('- **' + st.label + '**' + (st.reason ? ('：' + st.reason) : ''));
+        }
+        lines.push('');
+      }
+      if (r2.finalThought) {
+        lines.push('> **最终想法**：' + r2.finalThought);
+        lines.push('');
+      }
+    }
+
+    const cleanBody = stripRoundtableMachineNoise(m.content || '');
+    if (cleanBody) {
+      lines.push(cleanBody);
+      lines.push('');
+    }
+  }
+
+  const liveTally = computeLiveRoundtableVoteTallies(rt);
+  if (liveTally.proposals.length > 0) {
+    lines.push('## 投票结果统计');
+    lines.push('');
+    lines.push('| 议案 | 赞成 | 保留 | 反对 | 结论 |');
+    lines.push('| --- | :---: | :---: | :---: | --- |');
+    const outcomeText = { agreed: '达成一致', disputed: '争议待拍板', rejected: '未通过', voting: '表决中' };
+    for (const p of liveTally.proposals) {
+      const safeTopic = p.topic.replace(/\|/g, '\\|');
+      lines.push('| ' + safeTopic + ' | ' + p.approve_count + ' | ' + p.reserve_count + ' | ' + p.reject_count + ' | ' + (outcomeText[p.outcome] || '表决中') + ' |');
+    }
+    lines.push('');
+  }
+
+  if (rt.summary_card) {
+    const sumMd = buildRoundtableSummaryMarkdown(rt);
+    if (sumMd) {
+      // Strip top H1 since minutes already have H1
+      lines.push('## 最终结论');
+      lines.push('');
+      lines.push(sumMd.replace(/^#\s+[^\n]+\n*/m, '').trim());
+    }
+  }
+
   return lines.join('\n').trim();
 }
 
@@ -1725,6 +3308,10 @@ export function buildRoundtableDivergencePrompt(rt) {
   if (!rt || !rt.summary_card) return '请各位针对尚未收敛的分歧点继续展开一轮深入讨论并给出明确建议。';
   const card = rt.summary_card;
   const points = [];
+  for (const item of (Array.isArray(card.disputed_items) ? card.disputed_items : [])) {
+    const pt = stripRoundtableMachineNoise((item && (item.topic || item.title)) || '');
+    if (pt && !points.includes(pt)) points.push(pt);
+  }
   for (const d of (Array.isArray(card.dissents) ? card.dissents : [])) {
     if (d && d.point && !points.includes(d.point)) points.push(String(d.point).trim());
   }
@@ -1740,8 +3327,14 @@ export function buildRoundtableDivergencePrompt(rt) {
   return '请各位重点围绕以下分歧与待决策点再讨论一轮，给出可落地取舍建议：' + points.slice(0, 3).join('；');
 }
 
-function getRoundDividerText(round, seatCnt) {
+function getRoundDividerText(round, seatCnt, v3 = false) {
   const r = Math.max(1, Number(round || 1));
+  if (v3) {
+    if (r === 1) return '第 1 轮 · 独立观点（各自独立作答 · 先想先发）';
+    if (r === 2) return '第 2 轮 · 互评表态（互评点名 · 给出最终想法）';
+    if (r === 3) return '第 3 轮 · 正式投票表决（每人投出一票并说明理由）';
+    return '第 ' + r + ' 轮 · 追问续聊（围绕最新插话深入讨论）';
+  }
   if (r === 1) {
     return '第 1 轮 · 各抒己见' + (seatCnt > 0 ? ('（' + seatCnt + ' 位成员并发发表独立观点）') : '');
   }
@@ -1755,26 +3348,53 @@ export function renderRoundtableMessagesHtml(rt, {
   isDark = false,
   nowMs = Date.now(),
   isRemoteWeb = false,
-  thinkingSinceBySeat = null
+  thinkingSinceBySeat = null,
+  selectedSeatId = '',
+  includeQueueBar = true
 } = {}) {
   if (!rt || !rt.roundtable_id) return '';
+  const v3 = isRoundtableV3(rt);
   const modeLabel = rt.mode === 'brainstorm' ? '头脑风暴' : '只读评审';
-  const msgs = Array.isArray(rt.messages) ? rt.messages : [];
+  const allMsgs = Array.isArray(rt.messages) ? rt.messages : [];
+  const cleanSelectedSeatId = String(selectedSeatId || '').trim();
+  const msgs = cleanSelectedSeatId ? filterRoundtableMessagesBySeat(allMsgs, cleanSelectedSeatId) : allMsgs;
   const seats = Array.isArray(rt.seats) ? rt.seats : [];
   const seatCnt = seats.length;
   const status = String(rt.status || 'RUNNING').toUpperCase();
   const curRound = Math.max(1, Number(rt.current_round || 1));
   const sinceMap = thinkingSinceBySeat instanceof Map ? thinkingSinceBySeat : null;
+  const queue = computeRoundtableSpeakQueue(rt);
+
+  const cleanTopic = v3
+    ? (stripRoundtableMachineNoise(rt.topic || '') || '多模型圆桌讨论')
+    : String(rt.topic || '');
+  const startHm = formatRoundtableShortHM(rt.created_at_ms);
+  const endHm = formatRoundtableShortHM(rt.updated_at_ms);
+  const timeRangeText = startHm
+    ? (endHm && endHm !== startHm && status !== 'RUNNING' ? (startHm + ' – ' + endHm) : formatRelativeTime(new Date(normalizeEpochMs(rt.created_at_ms)).toISOString()))
+    : '';
+  const topicMetaSpan = '共 ' + curRound + ' 轮 · ' + seatCnt + ' 位成员';
+
+  let filterBannerHtml = '';
+  if (cleanSelectedSeatId) {
+    const selSeat = seats.find(s => s && (String(s.seat_id || '') === cleanSelectedSeatId || String(s.alias || '') === cleanSelectedSeatId));
+    const selLabel = selSeat ? ('@' + (selSeat.alias || selSeat.short_code || selSeat.seat_id)) : cleanSelectedSeatId;
+    filterBannerHtml = '<div class="rt-seat-filter-banner" role="status">'
+      + '<span>正在筛选 <strong>' + escapeHtml(selLabel) + '</strong> 的跨轮次发言</span>'
+      + '<button type="button" class="rt-seat-filter-clear" data-rt-act="clear-seat-filter">查看全部</button>'
+      + '</div>';
+  }
 
   let html = '<div class="chat-messages-inner rt-stream-wrap">'
     + '<div class="rt-topic-card">'
     + '<div class="rt-topic-meta">'
     + '<span class="rt-mode-tag">' + escapeHtml(modeLabel) + '</span>'
-    + '<span class="rt-id-tag mono">' + escapeHtml(rt.roundtable_id) + '</span>'
-    + (rt.created_at_ms ? '<span class="rt-time-tag">' + escapeHtml(formatRelativeTime(new Date(rt.created_at_ms).toISOString())) + '</span>' : '')
+    + '<span class="rt-round-meta-tag tabular">' + escapeHtml(topicMetaSpan) + '</span>'
+    + (timeRangeText ? '<span class="rt-time-tag tabular">' + escapeHtml(timeRangeText) + '</span>' : '')
     + '</div>'
-    + '<div class="rt-topic-text">' + escapeHtml(rt.topic || '') + '</div>'
-    + '</div>';
+    + '<div class="rt-topic-text">' + escapeHtml(cleanTopic) + '</div>'
+    + '</div>'
+    + filterBannerHtml;
 
   let lastRoundShown = 0;
 
@@ -1785,26 +3405,29 @@ export function renderRoundtableMessagesHtml(rt, {
 
     if (kind === 'summary') {
       const mRound = Number(m.round || 0);
-      // Skip duplicate current-round summary text when structured summary_card is rendered below,
-      // while preserving historical round summary records in the group timeline.
       if (rt.summary_card && (mRound === 0 || mRound >= curRound)) continue;
-      html += '<div class="rt-system-pill is-history-summary">' + escapeHtml(m.content || '') + '</div>';
+      const sumText = v3 ? stripRoundtableMachineNoise(m.content || '') : String(m.content || '');
+      if (sumText) html += '<div class="rt-system-pill is-history-summary">' + escapeHtml(sumText) + '</div>';
       continue;
     }
 
     if (kind === 'system') {
-      html += '<div class="rt-system-pill">' + escapeHtml(m.content || '') + '</div>';
+      const sysText = v3 ? stripRoundtableMachineNoise(m.content || '') : String(m.content || '');
+      if (sysText) html += '<div class="rt-system-pill">' + escapeHtml(sysText) + '</div>';
       continue;
     }
 
     if (kind === 'user_interject' || kind === 'user') {
-      const timeStr = m.created_at_ms ? formatRelativeTime(new Date(m.created_at_ms).toISOString()) : '';
+      const timeStr = v3
+        ? formatRoundtableSpeakClock(m.created_at_ms, { refNowMs: nowMs })
+        : (m.created_at_ms ? formatRelativeTime(new Date(m.created_at_ms).toISOString()) : '');
+      const userText = v3 ? stripRoundtableMachineNoise(m.content || '') : String(m.content || '');
       html += '<div class="rt-chat-row is-user" data-rt-msg-id="' + escapeHtml(m.msg_id || '') + '">'
         + '<div class="rt-chat-user-col">'
         + '<div class="rt-bubble is-user">'
-        + '<div class="rt-user-text">' + escapeHtml(m.content || '').replace(/\n/g, '<br>') + '</div>'
+        + '<div class="rt-user-text">' + escapeHtml(userText).replace(/\n/g, '<br>') + '</div>'
         + '</div>'
-        + (timeStr ? '<div class="rt-user-time">' + escapeHtml(timeStr) + '</div>' : '')
+        + (timeStr ? '<div class="rt-user-time tabular">' + escapeHtml(timeStr) + '</div>' : '')
         + '</div>'
         + '</div>';
       continue;
@@ -1813,26 +3436,51 @@ export function renderRoundtableMessagesHtml(rt, {
     const msgRound = Math.max(1, Number(m.round || 1));
     if (msgRound !== lastRoundShown) {
       lastRoundShown = msgRound;
-      html += '<div class="rt-phase-divider"><span>' + escapeHtml(getRoundDividerText(msgRound, seatCnt)) + '</span></div>';
+      html += '<div class="rt-phase-divider"><span>' + escapeHtml(getRoundDividerText(msgRound, seatCnt, v3)) + '</span></div>';
     }
 
     const slot = normalizeMorandiSlot(m.color_slot);
     const speaker = m.alias ? ('@' + m.alias) : (m.role_badge || m.seat_id || '席位');
     const initial = getSeatInitialChar(m.alias, m.role_badge, m.seat_id);
-    const meta = deriveRoundtableMessageMeta(m, rt);
+    const orderChip = formatRoundtableSpeakOrder(m.speak_order);
+    const thinkChip = formatRoundtableThinkingSec(m.thinking_duration_ms);
+    const clockStr = formatRoundtableSpeakClock(m.spoken_at_ms || m.created_at_ms, { refNowMs: nowMs });
+    const timeStr = v3
+      ? clockStr
+      : (clockStr || (m.created_at_ms ? formatRelativeTime(new Date(m.created_at_ms).toISOString()) : ''));
+
+    const isVoteMsg = kind === 'vote' || (Array.isArray(m.votes) && m.votes.length > 0);
+    const voteBadges = isVoteMsg ? resolveRoundtableVoteBadges(m) : [];
+    const r2Meta = (!isVoteMsg && (kind === 'rebuttal' || (Array.isArray(m.stances) && m.stances.length > 0) || m.final_thought || m.final_view))
+      ? resolveRoundtableR2Meta(m, rt)
+      : null;
+    const meta = (r2Meta && r2Meta.fallbackMeta) ? r2Meta.fallbackMeta : deriveRoundtableMessageMeta(m, rt);
+
     const roleChip = (m.role_badge && m.alias && m.role_badge !== m.alias)
       ? '<span class="rt-voice-role">' + escapeHtml(m.role_badge) + '</span>'
       : '';
     const providerChip = meta.providerLabel
       ? '<span class="rt-voice-provider">' + escapeHtml(meta.providerLabel) + '</span>'
       : '';
-    const badgesHtml = meta.badges.map(b =>
-      '<span class="rt-stance-tag tone-' + escapeHtml(b.cls) + '">' + escapeHtml(b.label) + '</span>'
-    ).join('');
-    const timeStr = m.created_at_ms ? formatRelativeTime(new Date(m.created_at_ms).toISOString()) : '';
+
+    let badgesHtml = '';
+    if (isVoteMsg && voteBadges.length > 0) {
+      badgesHtml = voteBadges.map(vb =>
+        '<span class="rt-vote-badge tone-' + escapeHtml(vb.cls) + '" title="' + escapeHtml(vb.title || vb.shortLabel) + '">'
+        + escapeHtml(vb.label) + '</span>'
+      ).join('');
+    } else if (r2Meta && r2Meta.stances.length > 0) {
+      badgesHtml = r2Meta.stances.map(st =>
+        '<span class="rt-stance-tag tone-' + escapeHtml(st.cls) + '">' + escapeHtml(st.label) + '</span>'
+      ).join('');
+    } else {
+      badgesHtml = meta.badges.map(b =>
+        '<span class="rt-stance-tag tone-' + escapeHtml(b.cls) + '">' + escapeHtml(b.label) + '</span>'
+      ).join('');
+    }
 
     let quoteHtml = '';
-    if (meta.quote && meta.quote.text) {
+    if (!isVoteMsg && meta.quote && meta.quote.text) {
       quoteHtml = '<div class="rt-bubble-quote">'
         + (meta.quote.target ? ('回应 ' + escapeHtml(meta.quote.target) + '：') : '引用：')
         + escapeHtml(meta.quote.text)
@@ -1840,7 +3488,38 @@ export function renderRoundtableMessagesHtml(rt, {
     }
 
     let bodyContentHtml = '';
-    if (meta.hasSections && meta.sections) {
+    if (isVoteMsg && voteBadges.length > 0) {
+      const voteRows = voteBadges.map(vb =>
+        '<div class="rt-vote-msg-row tone-' + escapeHtml(vb.cls) + '">'
+        + '<span class="rt-vote-badge tone-' + escapeHtml(vb.cls) + '">' + escapeHtml(vb.label) + '</span>'
+        + '<span class="rt-vote-msg-detail">'
+        + (vb.title ? ('<strong>' + escapeHtml(vb.title) + '</strong>' + (vb.reason ? '：' : '')) : '')
+        + escapeHtml(vb.reason || '')
+        + '</span>'
+        + '</div>'
+      ).join('');
+      const cleanExtra = stripRoundtableMachineNoise(m.content || '');
+      bodyContentHtml = '<div class="rt-vote-msg-list">' + voteRows + '</div>'
+        + (cleanExtra ? '<div class="rt-voice-body md-body is-vote-extra">' + renderMarkdown(cleanExtra, { isDark }) + '</div>' : '');
+    } else if (r2Meta && r2Meta.hasV3Stances) {
+      const stanceListHtml = r2Meta.stances.length > 0
+        ? '<div class="rt-r2-stance-list">' + r2Meta.stances.map(st =>
+          '<div class="rt-r2-stance-row tone-' + escapeHtml(st.cls) + '">'
+          + '<span class="rt-stance-tag tone-' + escapeHtml(st.cls) + '">' + escapeHtml(st.label) + '</span>'
+          + (st.reason ? '<span class="rt-r2-stance-reason">' + escapeHtml(st.reason) + '</span>' : '')
+          + '</div>'
+        ).join('') + '</div>'
+        : '';
+      const cleanBody = stripRoundtableMachineNoise(m.content || '');
+      const bodyMd = cleanBody ? ('<div class="rt-voice-body md-body">' + renderMarkdown(cleanBody, { isDark }) + '</div>') : '';
+      const finalBarHtml = r2Meta.finalThought
+        ? '<div class="rt-final-thought-bar">'
+          + '<span class="rt-final-thought-label">最终想法</span>'
+          + '<div class="rt-final-thought-text">' + escapeHtml(r2Meta.finalThought) + '</div>'
+          + '</div>'
+        : '';
+      bodyContentHtml = stanceListHtml + bodyMd + finalBarHtml;
+    } else if (meta.hasSections && meta.sections) {
       const secBlocks = [];
       if (meta.sections.agrees.length > 0) {
         secBlocks.push(
@@ -1868,11 +3547,14 @@ export function renderRoundtableMessagesHtml(rt, {
       }
       bodyContentHtml = '<div class="rt-structured-sections">' + secBlocks.join('') + '</div>';
     } else {
-      const displayContent = stripRoundtableDoneReceiptPrefix(m.content || '');
+      const displayContent = v3
+        ? stripRoundtableMachineNoise(m.content || '')
+        : stripRoundtableDoneReceiptPrefix(m.content || '');
       bodyContentHtml = '<div class="rt-voice-body md-body">' + renderMarkdown(displayContent, { isDark }) + '</div>';
     }
 
-    html += '<article class="rt-chat-row is-agent role-color-' + slot + '" data-rt-msg-id="' + escapeHtml(m.msg_id || '') + '">'
+    html += '<article class="rt-chat-row is-agent role-color-' + slot + '" data-rt-msg-id="' + escapeHtml(m.msg_id || '')
+      + '" data-seat-id="' + escapeHtml(m.seat_id || '') + '">'
       + '<button type="button" class="rt-avatar md role-color-' + slot + '" data-rt-act="mention-seat" data-seat-id="' + escapeHtml(m.seat_id || '')
       + '" data-seat-alias="' + escapeHtml(m.alias || m.seat_id || '')
       + '" title="点击在底栏 @ ' + escapeHtml(m.alias || m.seat_id || '') + '">'
@@ -1880,12 +3562,14 @@ export function renderRoundtableMessagesHtml(rt, {
       + '</button>'
       + '<div class="rt-chat-col">'
       + '<div class="rt-chat-head">'
+      + (orderChip ? '<span class="rt-speak-order tabular">' + escapeHtml(orderChip) + '</span>' : '')
       + '<span class="rt-chat-name">' + escapeHtml(speaker) + '</span>'
       + '<span class="rt-voice-round tabular">R' + msgRound + '</span>'
       + providerChip
       + roleChip
       + badgesHtml
-      + (timeStr ? '<span class="rt-voice-time">' + escapeHtml(timeStr) + '</span>' : '')
+      + (thinkChip ? '<span class="rt-think-dur tabular">' + escapeHtml(thinkChip) + '</span>' : '')
+      + (timeStr ? '<span class="rt-voice-time tabular">' + escapeHtml(timeStr) + '</span>' : '')
       + '</div>'
       + '<div class="rt-bubble is-agent">'
       + quoteHtml
@@ -1896,65 +3580,98 @@ export function renderRoundtableMessagesHtml(rt, {
   }
 
   // Ensure active round divider appears even before the first reply arrives
-  if (status === 'RUNNING' && curRound > lastRoundShown) {
-    html += '<div class="rt-phase-divider"><span>' + escapeHtml(getRoundDividerText(curRound, seatCnt)) + '</span></div>';
+  if (!cleanSelectedSeatId && status === 'RUNNING' && curRound > lastRoundShown) {
+    html += '<div class="rt-phase-divider"><span>' + escapeHtml(getRoundDividerText(curRound, seatCnt, v3)) + '</span></div>';
   }
 
-  // Live thinking / queued / pending seat placeholder bubbles
-  if (status === 'RUNNING') {
-    for (const s of seats) {
-      if (!s) continue;
-      const st = String(s.state || '').toLowerCase();
-      if (st !== 'thinking' && st !== 'queued' && st !== 'pending') continue;
-      const slot = normalizeMorandiSlot(s.color_slot);
-      const initial = getSeatInitialChar(s.alias, s.role_badge, s.seat_id);
-      const speaker = s.alias ? ('@' + s.alias) : (s.role_badge || s.short_code || s.seat_id || '席位');
-      const provChip = formatProviderShortLabel(s.provider)
-        ? '<span class="rt-voice-provider">' + escapeHtml(formatProviderShortLabel(s.provider)) + '</span>'
-        : '';
-      const sinceKey = String(rt.roundtable_id || '') + ':' + curRound + ':' + String(s.seat_id || s.alias || '');
-      const sinceMs = Number(
-        (sinceMap && sinceMap.get(sinceKey))
-        || s.thinking_started_at_ms
-        || rt.round_started_at_ms
-        || rt.updated_at_ms
-        || rt.created_at_ms
-        || nowMs
-      );
-      const elapsedStr = formatRoundtableElapsed(sinceMs, nowMs);
-      const bubbleHtml = st === 'thinking'
-        ? '<div class="rt-bubble is-thinking">'
-          + '<span class="rt-typing-dots" aria-hidden="true"><span></span><span></span><span></span></span>'
-          + '<span class="rt-thinking-text">正在阅读群内观点并思考…</span>'
-          + '<span class="rt-think-elapsed tabular" data-rt-think-since="' + escapeHtml(String(sinceMs)) + '">' + escapeHtml(elapsedStr) + '</span>'
-          + '</div>'
-        : '<div class="rt-bubble is-queued">'
-          + '<span class="rt-queued-dot" aria-hidden="true"></span>'
-          + '<span class="rt-queued-text">'
-          + (st === 'pending' ? '正在准备派发本轮发言指令…' : '目标会话正忙，发言指令已安全排队等待出队…')
+  // Active speaking / thinking presentation:
+  // - v3: single-mic highlight bubble ONLY for the unique speakingSeat + compact single-line queue status bar (zero placeholder spam)
+  // - legacy v2: keep per-seat thinking/queued/pending bubbles for backward compatibility
+  if (!cleanSelectedSeatId && status === 'RUNNING') {
+    if (v3) {
+      if (queue.speakingSeat) {
+        const sp = queue.speakingSeat;
+        const slot = normalizeMorandiSlot(sp.color_slot);
+        const initial = getSeatInitialChar(sp.alias, sp.role_badge, sp.seat_id);
+        const speaker = sp.alias ? ('@' + sp.alias) : (sp.role_badge || sp.short_code || sp.seat_id || '席位');
+        const provChip = formatProviderShortLabel(sp.provider)
+          ? '<span class="rt-voice-provider">' + escapeHtml(formatProviderShortLabel(sp.provider)) + '</span>'
+          : '';
+        const speakOrderLabel = formatRoundtableSpeakOrder(sp.speak_order || queue.nextSpeakOrder);
+        html += '<div class="rt-chat-row is-agent is-speaking role-color-' + slot + '" data-rt-seat-id="' + escapeHtml(sp.seat_id || '') + '">'
+          + '<span class="rt-avatar md role-color-' + slot + '" aria-hidden="true">'
+          + '<span class="rt-avatar-char">' + escapeHtml(initial) + '</span>'
+          + '<span class="rt-avatar-dot state-speaking"></span>'
           + '</span>'
+          + '<div class="rt-chat-col">'
+          + '<div class="rt-chat-head">'
+          + (speakOrderLabel ? '<span class="rt-speak-order is-live tabular">' + escapeHtml(speakOrderLabel + ' 发言中') + '</span>' : '<span class="rt-speak-order is-live">发言中</span>')
+          + '<span class="rt-chat-name">' + escapeHtml(speaker) + '</span>'
+          + provChip
+          + '</div>'
+          + '<div class="rt-bubble is-speaking">'
+          + '<span class="rt-typing-dots" aria-hidden="true"><span></span><span></span><span></span></span>'
+          + '<span class="rt-speaking-live-text">正在公开发言…</span>'
+          + '</div>'
+          + '</div>'
           + '</div>';
-      html += '<div class="rt-chat-row is-agent is-' + escapeHtml(st) + ' role-color-' + slot + '" data-rt-seat-id="' + escapeHtml(s.seat_id || '') + '">'
-        + '<span class="rt-avatar md role-color-' + slot + '" aria-hidden="true">'
-        + '<span class="rt-avatar-char">' + escapeHtml(initial) + '</span>'
-        + '<span class="rt-avatar-dot state-' + escapeHtml(st) + '"></span>'
-        + '</span>'
-        + '<div class="rt-chat-col">'
-        + '<div class="rt-chat-head">'
-        + '<span class="rt-chat-name">' + escapeHtml(speaker) + '</span>'
-        + provChip
-        + '</div>'
-        + bubbleHtml
-        + '</div>'
-        + '</div>';
+      }
+      if (includeQueueBar) {
+        html += renderRoundtableQueueStatusBarHtml(rt);
+      }
+    } else {
+      for (const s of seats) {
+        if (!s) continue;
+        const st = String(s.state || '').toLowerCase();
+        if (st !== 'thinking' && st !== 'queued' && st !== 'pending') continue;
+        const slot = normalizeMorandiSlot(s.color_slot);
+        const initial = getSeatInitialChar(s.alias, s.role_badge, s.seat_id);
+        const speaker = s.alias ? ('@' + s.alias) : (s.role_badge || s.short_code || s.seat_id || '席位');
+        const provChip = formatProviderShortLabel(s.provider)
+          ? '<span class="rt-voice-provider">' + escapeHtml(formatProviderShortLabel(s.provider)) + '</span>'
+          : '';
+        const sinceKey = String(rt.roundtable_id || '') + ':' + curRound + ':' + String(s.seat_id || s.alias || '');
+        const sinceMs = Number(
+          (sinceMap && sinceMap.get(sinceKey))
+          || s.thinking_started_at_ms
+          || rt.round_started_at_ms
+          || rt.updated_at_ms
+          || rt.created_at_ms
+          || nowMs
+        );
+        const elapsedStr = formatRoundtableElapsed(sinceMs, nowMs);
+        const bubbleHtml = st === 'thinking'
+          ? '<div class="rt-bubble is-thinking">'
+            + '<span class="rt-typing-dots" aria-hidden="true"><span></span><span></span><span></span></span>'
+            + '<span class="rt-thinking-text">正在阅读群内观点并思考…</span>'
+            + '<span class="rt-think-elapsed tabular" data-rt-think-since="' + escapeHtml(String(sinceMs)) + '">' + escapeHtml(elapsedStr) + '</span>'
+            + '</div>'
+          : '<div class="rt-bubble is-queued">'
+            + '<span class="rt-queued-dot" aria-hidden="true"></span>'
+            + '<span class="rt-queued-text">'
+            + (st === 'pending' ? '正在准备派发本轮发言指令…' : '目标会话正忙，发言指令已安全排队等待出队…')
+            + '</span>'
+            + '</div>';
+        html += '<div class="rt-chat-row is-agent is-' + escapeHtml(st) + ' role-color-' + slot + '" data-rt-seat-id="' + escapeHtml(s.seat_id || '') + '">'
+          + '<span class="rt-avatar md role-color-' + slot + '" aria-hidden="true">'
+          + '<span class="rt-avatar-char">' + escapeHtml(initial) + '</span>'
+          + '<span class="rt-avatar-dot state-' + escapeHtml(st) + '"></span>'
+          + '</span>'
+          + '<div class="rt-chat-col">'
+          + '<div class="rt-chat-head">'
+          + '<span class="rt-chat-name">' + escapeHtml(speaker) + '</span>'
+          + provChip
+          + '</div>'
+          + bubbleHtml
+          + '</div>'
+          + '</div>';
+      }
     }
   }
 
-  // Per-seat delivery failed / timed_out bubbles with state-aware recovery action:
-  // - CONVERGING: disabled/hidden (avoid 409 already_converging)
-  // - DONE: targeted followup via POST /interject ("单独追问此席", avoid /retry 409)
-  // - RUNNING / STOPPED / TIMED_OUT: direct single-seat retry via POST /seats/{id}/retry ("重试此席")
+  // Per-seat delivery failed / timed_out bubbles with state-aware recovery action
   const interjectGuard = getRoundtableInterjectGuard(rt, { isRemoteWeb });
+  const isPreparingVote = status === 'RUNNING' && String(rt.round_phase || '').trim().toLowerCase() === 'preparing_vote';
   for (const s of seats) {
     if (!s) continue;
     const st = String(s.state || '').toLowerCase();
@@ -1965,7 +3682,7 @@ export function renderRoundtableMessagesHtml(rt, {
     const reason = String(s.error_reason || '').trim()
       || (st === 'timed_out' ? '本轮响应超时，不阻塞其余席位' : '目标会话离线或暂时忙碌');
     let actionBtnHtml = '';
-    if (!isRemoteWeb && status !== 'CONVERGING') {
+    if (!isRemoteWeb && status !== 'CONVERGING' && !isPreparingVote) {
       if (status === 'DONE') {
         if (!interjectGuard.limitReached) {
           actionBtnHtml = '<button type="button" class="rt-retry-seat-btn" data-rt-act="followup-seat" data-seat-id="' + escapeHtml(s.seat_id || '')
@@ -1994,7 +3711,15 @@ export function renderRoundtableMessagesHtml(rt, {
       + '</div>';
   }
 
-  if (status === 'CONVERGING') {
+  // Live / final Round 3 vote tally bar card
+  if (!cleanSelectedSeatId && v3) {
+    const liveTallies = computeLiveRoundtableVoteTallies(rt);
+    if (liveTallies.proposals.length > 0) {
+      html += renderRoundtableVoteTallyHtml(liveTallies);
+    }
+  }
+
+  if (includeQueueBar && status === 'CONVERGING') {
     html += '<div class="rt-converging-pill" role="status">'
       + '<span class="rt-typing-dots" aria-hidden="true"><span></span><span></span><span></span></span>'
       + '<span>正在汇总各方共识、保留意见与待决策项…</span>'
@@ -2009,7 +3734,8 @@ export function renderRoundtableMessagesHtml(rt, {
 }
 
 // Merge incremental WS `roundtable_updated` frame with monotonic event_seq deduplication.
-// Backward-compatible with v1 servers that omit event_seq / latest_message / round_phase.
+// Supports Roundtable 3.0 speak_queue / active_speaker_seat_id / vote_proposals / schema_version / updated_at_ms
+// while remaining backward-compatible with v1/v2 servers.
 export function mergeRoundtableUpdateFrame(currentRt, frame, lastEventSeq = 0) {
   if (!frame || typeof frame !== 'object') {
     return { applied: false, nextRt: currentRt, nextEventSeq: Number(lastEventSeq || 0), needsDetailSync: false };
@@ -2025,6 +3751,8 @@ export function mergeRoundtableUpdateFrame(currentRt, frame, lastEventSeq = 0) {
   }
 
   const next = { ...currentRt };
+  if (frame.schema_version !== undefined) next.schema_version = Number(frame.schema_version);
+  if (frame.topic !== undefined && String(frame.topic).trim()) next.topic = String(frame.topic);
   if (frame.status) next.status = frame.status;
   if (frame.round_phase !== undefined) next.round_phase = frame.round_phase;
   if (frame.current_round !== undefined) next.current_round = Number(frame.current_round);
@@ -2035,6 +3763,11 @@ export function mergeRoundtableUpdateFrame(currentRt, frame, lastEventSeq = 0) {
   else next.updated_at_ms = Date.now();
   if (incomingSeq > 0) next.event_seq = incomingSeq;
   if (Array.isArray(frame.seats)) next.seats = frame.seats;
+  if (Array.isArray(frame.speak_queue)) next.speak_queue = frame.speak_queue.slice();
+  if (frame.active_speaker_seat_id !== undefined) {
+    next.active_speaker_seat_id = String(frame.active_speaker_seat_id || '');
+  }
+  if (Array.isArray(frame.vote_proposals)) next.vote_proposals = frame.vote_proposals.slice();
 
   let needsDetailSync = prevSeq > 0 && incomingSeq > prevSeq + 1;
   const msgs = Array.isArray(currentRt.messages) ? currentRt.messages.slice() : [];
